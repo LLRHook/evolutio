@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Evolutio</title>
+  <style>
+    :root {
+      --field: #E6EBEA;
+      --ink: #17302F;
+    }
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--field);
+      color: var(--ink);
+      font-family: sans-serif;
+    }
+    #game-frame {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      border: 0;
+    }
+    #bar {
+      position: fixed;
+      left: 50%;
+      bottom: 1.25rem;
+      transform: translateX(-50%);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.5rem 0.9rem;
+      border-radius: 999px;
+      background: rgba(0, 0, 0, 0.22);
+      color: #fff;
+      z-index: 10;
+    }
+    #bar input, #bar button {
+      font: inherit;
+      border: none;
+      border-radius: 999px;
+      padding: 0.4rem 0.85rem;
+    }
+    #bar input {
+      min-width: 240px;
+      background: rgba(255, 255, 255, 0.9);
+      color: #17302F;
+    }
+    #bar button {
+      background: rgba(255, 255, 255, 0.22);
+      color: #fff;
+      cursor: pointer;
+    }
+    #say-line {
+      position: fixed;
+      left: 50%;
+      bottom: 4.4rem;
+      transform: translateX(-50%);
+      padding: 0.25rem 0.75rem;
+      border-radius: 999px;
+      background: rgba(0, 0, 0, 0.35);
+      color: #fff;
+      font-size: 0.95rem;
+      z-index: 10;
+    }
+    #say-line:empty { display: none; }
+    #litter-overlay {
+      position: fixed;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      gap: 1.5rem;
+      background: rgba(0, 0, 0, 0.75);
+      z-index: 20;
+    }
+    #litter-overlay.open { display: flex; }
+    .dish {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 0.5rem;
+      color: #fff;
+    }
+    .dish iframe {
+      width: 240px;
+      height: 240px;
+      border: 0;
+      border-radius: 50%;
+      background: #111;
+    }
+    #trial-host {
+      position: fixed;
+      left: -9999px;
+      top: 0;
+      width: 320px;
+      height: 320px;
+      opacity: 0;
+      pointer-events: none;
+    }
+    #trial-host iframe {
+      width: 320px;
+      height: 320px;
+      border: 0;
+    }
+  </style>
+</head>
+<body>
+  <iframe id="game-frame" src="/game/" title="Evolutio game"></iframe>
+  <div id="say-line" aria-live="polite"></div>
+  <form id="bar">
+    <input id="wish-input" type="text" placeholder="Make a wish...">
+    <button type="submit" id="wish-btn">Wish</button>
+    <button type="button" id="litter-btn">Three</button>
+    <button type="button" id="stop-btn">Stop</button>
+    <button type="button" id="keeper-btn">Keeper</button>
+  </form>
+  <div id="litter-overlay" aria-label="Litter choices"></div>
+  <div id="trial-host" aria-hidden="true"></div>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>

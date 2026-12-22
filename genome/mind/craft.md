@@ -1,0 +1,26 @@
+# Craft and look
+
+## Visual language: Rheinberg illumination
+
+Evolutio is seen through a microscope lit by coloured filters. Every world wears a **filter pair** stored in `game/laws.json`: one strong **field** colour (the water) and one luminous **specimen** colour (life and text).
+
+- Blank field before first light: `#E6EBEA` with `#17302F` ink.
+- First filter pair: field `#5B1033` (deep wine, shaded `#6E1640` at the optical centre to `#3C0820` at the edge) and specimen `#B9F3DA` (pale mint).
+- Other pairs for eras and moods: `#0B3F5E`/`#FFC48A`, `#1E4D2B`/`#FFB3C7`, `#3A2A6B`/`#F3E48B`, `#7A2E0E`/`#A9E4F5`.
+- Keep specimen text on field at least 4.5:1 contrast. Call `evo.filter({ field, specimen })` when you change the palette so the frame matches the world.
+- Draw creatures as translucent, wet bodies lit from behind: soft inner organelles, a bright refractive rim, and subtle colour fringe. Never flat opaque blobs and never neon glow on pure black.
+
+## Typography, space and motion
+
+- Use **Familjen Grotesk** (or inherit the frame's font) in sentence case. No ALL-CAPS labels, no wide-tracked captions, no monospace accents, no emoji.
+- No cards, boxes, borders, or drop shadows. Place text directly on the field; if busy life moves behind text, darken the water softly behind it.
+- Curves and lenses are round. Lines are clean 2px strokes with round caps.
+- Motion grows, unrolls, or divides (200 to 450 ms, ease-out). Nothing slides in from an edge or bounces. Honour `prefers-reduced-motion`.
+- Sound starts muted until the player's first gesture, then uses gentle procedural WebAudio (soft water, pitched drops) with one mute control.
+
+## Keeping the world alive across changes
+
+- Before a new version is born, the kernel triggers `evo.onSave(fn)`. Always keep `evo.onSave` wired so the running simulation saves its snapshot before reload.
+- On startup, load `await evo.load()` and restore the snapshot (`Vita.restore(bytes, laws)`) before falling back to a fresh world.
+- When adding new keys to `game/laws.json` or saved state, always provide sensible defaults so older saves load without errors.
+- Avoid throwing if optional assets are absent, and always draw continuously with `requestAnimationFrame` so the trial probe sees live frames.

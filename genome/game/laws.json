@@ -1,0 +1,19 @@
+{
+  "filter": {
+    "field": "#5B1033",
+    "fieldCenter": "#6E1640",
+    "fieldEdge": "#3C0820",
+    "specimen": "#B9F3DA"
+  },
+  "blank": {
+    "field": "#E6EBEA",
+    "specimen": "#17302F"
+  },
+  "world": {
+    "width": 800,
+    "height": 600,
+    "light": 1.0,
+    "drag": 0.04,
+    "mutationRate": 0.08
+  }
+}

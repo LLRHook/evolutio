@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Evolutio</title>
+  <style>
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #E6EBEA;
+      color: #17302F;
+      font-family: sans-serif;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    #caption {
+      position: fixed;
+      left: 50%;
+      bottom: 5.5rem;
+      transform: translateX(-50%);
+      margin: 0;
+      font-size: 1rem;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="field"></canvas>
+  <p id="caption">This is alive. What should it become?</p>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>
