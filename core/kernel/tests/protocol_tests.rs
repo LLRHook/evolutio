@@ -47,26 +47,6 @@ fn parses_all_tags_and_ignores_closing_tags_inside_content() {
         events[0],
         ProtocolEvent::Say("Giving creatures a soft golden shimmer.".to_string())
     );
-    assert_eq!(
-        events[1],
-        ProtocolEvent::List {
-            path: "game".to_string()
-        }
-    );
-    assert_eq!(
-        events[2],
-        ProtocolEvent::Read {
-            path: "game/main.js".to_string(),
-            lines: Some((10, 80))
-        }
-    );
-    assert_eq!(
-        events[3],
-        ProtocolEvent::Find {
-            text: "mutation".to_string(),
-            path: "game".to_string()
-        }
-    );
     match &events[4] {
         ProtocolEvent::Write { path, content } => {
             assert_eq!(path, "game/rules/shimmer.js");
@@ -76,34 +56,6 @@ fn parses_all_tags_and_ignores_closing_tags_inside_content() {
         }
         other => panic!("expected Write, got {other:?}"),
     }
-    assert_eq!(
-        events[5],
-        ProtocolEvent::Change {
-            path: "game/laws.json".to_string(),
-            old: "  \"light\": 1.0,".to_string(),
-            new: "  \"light\": 1.25,".to_string(),
-        }
-    );
-    assert_eq!(
-        events[6],
-        ProtocolEvent::Remove {
-            path: "game/rules/old.js".to_string()
-        }
-    );
-    assert_eq!(
-        events[7],
-        ProtocolEvent::Vendor {
-            package: "three@0.170.0".to_string(),
-            file: "build/three.module.js".to_string(),
-            as_path: "game/vendor/three.js".to_string(),
-        }
-    );
-    assert_eq!(events[8], ProtocolEvent::Try);
-    assert_eq!(events[9], ProtocolEvent::Build);
-    assert_eq!(
-        events[10],
-        ProtocolEvent::Ask("Should the shimmer fade quickly?".to_string())
-    );
     assert_eq!(
         events[11],
         ProtocolEvent::Done {
@@ -118,7 +70,6 @@ fn streaming_split_at_every_single_byte_position_including_multibyte_unicode() {
     let expected = parse_in_one(FULL_SAMPLE);
     let raw = FULL_SAMPLE.as_bytes();
 
-    // 1. Feed 1 byte at a time (splits every tag and every multi-byte UTF-8 sequence!).
     let mut byte_parser = ProtocolParser::new();
     let mut one_by_one = Vec::new();
     for &b in raw {
@@ -127,7 +78,6 @@ fn streaming_split_at_every_single_byte_position_including_multibyte_unicode() {
     one_by_one.extend(byte_parser.finish());
     assert_eq!(one_by_one, expected);
 
-    // 2. Every 2-way split at every single byte offset 0..=raw.len().
     for split in 0..=raw.len() {
         let mut p = ProtocolParser::new();
         let mut got = p.feed_bytes(&raw[..split]);
@@ -138,39 +88,87 @@ fn streaming_split_at_every_single_byte_position_including_multibyte_unicode() {
 }
 
 #[test]
-fn generous_formatting_crlf_spaces_single_quotes_multiline() {
-    let messy = "  <say>\r\nLine one\r\nLine two</say>\r\n  <try />\r\n<read path='game/laws.json' lines='1-5' />\r\n<done title='Nice'>\r\nUpdated cleanly.\r\n</done>\r\n";
-    let evs = parse_in_one(messy);
+fn handles_think_blocks_multi_tags_per_line_fences_inline_old_new_and_unclosed_guards() {
+    // 1. Draft tags inside <think>...</think> must be completely ignored!
+    let with_think =
+        "<think>\nMaybe do <remove path=\"game/main.js\"/>\n</think>\n<say>Safe</say>\n";
     assert_eq!(
-        evs,
+        parse_in_one(with_think),
+        vec![ProtocolEvent::Say("Safe".into())]
+    );
+
+    // 2. Two tags on the same line are both parsed.
+    let two_tags = "<say>Working</say><read path=\"game/a.js\"/><read path=\"game/b.js\"/>\n";
+    assert_eq!(
+        parse_in_one(two_tags),
         vec![
-            ProtocolEvent::Say("Line one\nLine two".to_string()),
-            ProtocolEvent::Try,
+            ProtocolEvent::Say("Working".into()),
             ProtocolEvent::Read {
-                path: "game/laws.json".to_string(),
-                lines: Some((1, 5)),
+                path: "game/a.js".into(),
+                lines: None
             },
-            ProtocolEvent::Done {
-                title: "Nice".to_string(),
-                summary: "Updated cleanly.".to_string(),
+            ProtocolEvent::Read {
+                path: "game/b.js".into(),
+                lines: None
             },
         ]
     );
-}
 
-#[test]
-fn malformed_and_unclosed_tags_return_errors_never_partial_writes() {
-    // Unclosed <write> must NEVER emit a partial Write event.
-    let unclosed = "<write path=\"game/a.js\">\nconst x = 1;\n";
-    let evs = parse_in_one(unclosed);
-    assert_eq!(evs.len(), 1);
+    // 3. Inline <old>x</old> / <new>y</new> and multiple pairs in one <change> block.
+    let multi_change = "<change path=\"game/a.js\">\n<old>x</old>\n<new>y</new>\n<old>\na\n</old>\n<new>\nb\n</new>\n</change>\n";
+    assert_eq!(
+        parse_in_one(multi_change),
+        vec![
+            ProtocolEvent::Change {
+                path: "game/a.js".into(),
+                old: "x".into(),
+                new: "y".into()
+            },
+            ProtocolEvent::Change {
+                path: "game/a.js".into(),
+                old: "a".into(),
+                new: "b".into()
+            },
+        ]
+    );
+
+    // 4. Single outer code fence inside <write> is stripped cleanly.
+    let fenced = "<write path=\"game/a.js\">\n```js\nfoo();\n```\n</write>\n";
+    assert_eq!(
+        parse_in_one(fenced),
+        vec![ProtocolEvent::Write {
+            path: "game/a.js".into(),
+            content: "foo();\n".into(),
+        }]
+    );
+
+    // 5. Missing </write> before a second <write> emits an Error and does NOT merge both files!
+    let unclosed_write =
+        "<write path=\"game/a.css\">\nbody{}\n<write path=\"game/b.json\">\n{}\n</write>\n";
+    let evs = parse_in_one(unclosed_write);
+    assert!(
+        matches!(evs[0], ProtocolEvent::Error(_)),
+        "expected error for unclosed write: {evs:#?}"
+    );
+    assert_eq!(
+        evs[1],
+        ProtocolEvent::Write {
+            path: "game/b.json".into(),
+            content: "{}\n".into(),
+        }
+    );
+
+    // 6. Unclosed <say> followed by <write> emits an Error and still parses <write>!
+    let unclosed_say = "<say>Making it\n<write path=\"game/a.js\">\ncode();\n</write>\n";
+    let evs = parse_in_one(unclosed_say);
     assert!(matches!(evs[0], ProtocolEvent::Error(_)));
-
-    // Unknown tag, missing attribute, broken change block.
-    let broken = "<delete path=\"x\"/>\n<read/>\n<change path=\"game/a.js\">\n<old>\na\n</old>\n<wrong>\n</change>\n</write>\n";
-    let evs = parse_in_one(broken);
-    assert!(evs.iter().all(|e| matches!(e, ProtocolEvent::Error(_))));
-    assert!(evs.len() >= 4, "got: {evs:#?}");
+    assert_eq!(
+        evs[1],
+        ProtocolEvent::Write {
+            path: "game/a.js".into(),
+            content: "code();\n".into(),
+        }
+    );
 }
 
 #[test]

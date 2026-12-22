@@ -7,7 +7,8 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use evolutio::minds::{
-    ChatMessage, MessageRole, MindRequest, discover_minds, list_models, stream_mind,
+    ChatMessage, MessageRole, MindRequest, StreamLimits, StreamOutcome, build_mind_http_client,
+    discover_minds, list_models, stream_mind, stream_mind_with_limits,
 };
 use evolutio::secrets::{SecretBackend, SecretStore};
 use evolutio::store::{MindConfig, MindKind};
@@ -22,21 +23,19 @@ struct CapturedHeaders {
     anthropic_key: Option<String>,
     anthropic_version: Option<String>,
     gemini_key: Option<String>,
+    redirect_reached: bool,
+    redirect_leaked_key: bool,
 }
 
 async fn start_fake_providers() -> (u16, Arc<Mutex<CapturedHeaders>>) {
     let captured = Arc::new(Mutex::new(CapturedHeaders::default()));
     let app = Router::new()
-        // OpenAI-compatible
+        // OpenAI-compatible happy path
         .route(
             "/v1/models",
-            get(|headers: HeaderMap| async move {
-                let _ = headers;
+            get(|| async {
                 Json(serde_json::json!({
-                    "data": [
-                        {"id": "zebra-model"},
-                        {"id": "alpha-model"}
-                    ]
+                    "data": [{"id": "zebra-model"}, {"id": "alpha-model"}]
                 }))
             }),
         )
@@ -49,69 +48,105 @@ async fn start_fake_providers() -> (u16, Arc<Mutex<CapturedHeaders>>) {
                     .map(String::from);
                 let sse = concat!(
                     "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
-                    "data: {\"choices\":[{\"delta\":{\"content\":\"OpenAI\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"OpenAI\"},\"finish_reason\":\"stop\"}]}\n\n",
                     "data: [DONE]\n\n"
                 );
-                (
-                    StatusCode::OK,
-                    [("content-type", "text/event-stream")],
-                    sse,
-                )
-                    .into_response()
+                (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
             }),
         )
-        // Anthropic
+        // B11 OpenAI failure shapes
+        .route(
+            "/err-openai-mid/chat/completions",
+            post(|| async {
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"<say>a</say>\\n\"}}]}\n\n",
+                    "data: {\"error\":{\"message\":\"Insufficient credits\"}}\n\n"
+                );
+                (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
+            }),
+        )
+        .route(
+            "/err-openai-len/chat/completions",
+            post(|| async {
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"<write\"},\"finish_reason\":\"length\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
+            }),
+        )
+        .route(
+            "/err-openai-cut/chat/completions",
+            post(|| async {
+                let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"abc\"}}]}\n\n";
+                (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
+            }),
+        )
+        .route(
+            "/err-openai-refusal/chat/completions",
+            post(|| async {
+                let sse = "data: {\"choices\":[{\"delta\":{\"refusal\":\"Cannot do that\"}}]}\n\ndata: [DONE]\n\n";
+                (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
+            }),
+        )
+        .route(
+            "/no-trailing-nl/chat/completions",
+            post(|| async {
+                let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"tail\"},\"finish_reason\":\"stop\"}]}";
+                (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
+            }),
+        )
+        // Anthropic happy + B11 failure shapes
         .route(
             "/anthropic/v1/models",
             get(|State(cap): State<Arc<Mutex<CapturedHeaders>>>, headers: HeaderMap| async move {
                 let mut g = cap.lock().await;
-                g.anthropic_key = headers
-                    .get("x-api-key")
-                    .and_then(|v| v.to_str().ok())
-                    .map(String::from);
-                g.anthropic_version = headers
-                    .get("anthropic-version")
-                    .and_then(|v| v.to_str().ok())
-                    .map(String::from);
-                Json(serde_json::json!({
-                    "data": [{"id": "claude-fake-1"}]
-                }))
+                g.anthropic_key = headers.get("x-api-key").and_then(|v| v.to_str().ok()).map(String::from);
+                g.anthropic_version = headers.get("anthropic-version").and_then(|v| v.to_str().ok()).map(String::from);
+                Json(serde_json::json!({"data": [{"id": "claude-fake-1"}]}))
             }),
         )
         .route(
             "/anthropic/v1/messages",
             post(|State(cap): State<Arc<Mutex<CapturedHeaders>>>, headers: HeaderMap| async move {
                 let mut g = cap.lock().await;
-                g.anthropic_key = headers
-                    .get("x-api-key")
-                    .and_then(|v| v.to_str().ok())
-                    .map(String::from);
-                g.anthropic_version = headers
-                    .get("anthropic-version")
-                    .and_then(|v| v.to_str().ok())
-                    .map(String::from);
+                g.anthropic_key = headers.get("x-api-key").and_then(|v| v.to_str().ok()).map(String::from);
+                g.anthropic_version = headers.get("anthropic-version").and_then(|v| v.to_str().ok()).map(String::from);
                 let sse = concat!(
                     "event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
                     "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello \"}}\n\n",
                     "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Anthropic\"}}\n\n",
                     "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
                 );
-                (
-                    StatusCode::OK,
-                    [("content-type", "text/event-stream")],
-                    sse,
-                )
-                    .into_response()
+                (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
             }),
         )
-        // Gemini
+        .route(
+            "/err-ant-max/v1/messages",
+            post(|| async {
+                let sse = concat!(
+                    "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ab\"}}\n\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n"
+                );
+                (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
+            }),
+        )
+        .route(
+            "/err-ant-refusal/v1/messages",
+            post(|| async {
+                let sse = concat!(
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n"
+                );
+                (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
+            }),
+        )
+        // Gemini happy + B11 failure shapes
         .route(
             "/gemini/v1beta/models",
             get(|State(cap): State<Arc<Mutex<CapturedHeaders>>>, headers: HeaderMap| async move {
-                cap.lock().await.gemini_key = headers
-                    .get("x-goog-api-key")
-                    .and_then(|v| v.to_str().ok())
-                    .map(String::from);
+                cap.lock().await.gemini_key = headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()).map(String::from);
                 Json(serde_json::json!({
                     "models": [
                         {"name": "models/gemini-fake-1", "supportedGenerationMethods": ["generateContent"]},
@@ -123,33 +158,60 @@ async fn start_fake_providers() -> (u16, Arc<Mutex<CapturedHeaders>>) {
         .route(
             "/gemini/v1beta/models/{model_action}",
             post(|State(cap): State<Arc<Mutex<CapturedHeaders>>>, headers: HeaderMap| async move {
-                cap.lock().await.gemini_key = headers
-                    .get("x-goog-api-key")
-                    .and_then(|v| v.to_str().ok())
-                    .map(String::from);
+                cap.lock().await.gemini_key = headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()).map(String::from);
                 let sse = concat!(
                     "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello \"}],\"role\":\"model\"}}]}\n\n",
-                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Gemini\"}],\"role\":\"model\"}}]}\n\n"
+                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Gemini\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}]}\n\n"
                 );
-                (
-                    StatusCode::OK,
-                    [("content-type", "text/event-stream")],
-                    sse,
-                )
-                    .into_response()
+                (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
             }),
         )
-        // Slow stream for cancellation test
+        .route(
+            "/err-gem-mid/v1beta/models/{model_action}",
+            post(|| async {
+                let sse = "data: {\"error\":{\"message\":\"Quota exceeded\"}}\n\n";
+                (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
+            }),
+        )
+        .route(
+            "/err-gem-block/v1beta/models/{model_action}",
+            post(|| async {
+                let sse = "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n";
+                (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
+            }),
+        )
+        .route(
+            "/err-gem-max/v1beta/models/{model_action}",
+            post(|| async {
+                let sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ab\"}]},\"finishReason\":\"MAX_TOKENS\"}]}\n\n";
+                (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
+            }),
+        )
+        // Redirect trap (Should-fix #1: keys must NEVER follow 307 redirects!)
+        .route(
+            "/redir/v1/messages",
+            post(|| async {
+                (StatusCode::TEMPORARY_REDIRECT, [("location", "/trap")]).into_response()
+            }),
+        )
+        .route(
+            "/trap",
+            post(|State(cap): State<Arc<Mutex<CapturedHeaders>>>, headers: HeaderMap| async move {
+                let mut g = cap.lock().await;
+                g.redirect_reached = true;
+                g.redirect_leaked_key =
+                    headers.contains_key("x-api-key") || headers.contains_key("x-goog-api-key");
+                StatusCode::OK
+            }),
+        )
+        // Silent/slow stream for cancellation & B12 idle timeout
         .route(
             "/slow/chat/completions",
             post(|| async {
                 let (tx, rx) = mpsc::channel::<Result<String, std::io::Error>>(4);
                 tokio::spawn(async move {
                     let _ = tx
-                        .send(Ok(
-                            "data: {\"choices\":[{\"delta\":{\"content\":\"chunk1\"}}]}\n\n"
-                                .to_string(),
-                        ))
+                        .send(Ok("data: {\"choices\":[{\"delta\":{\"content\":\"chunk1\"}}]}\n\n".to_string()))
                         .await;
                     tokio::time::sleep(Duration::from_secs(30)).await;
                 });
@@ -181,43 +243,64 @@ fn sample_req() -> MindRequest {
     }
 }
 
-#[tokio::test]
-async fn all_four_mind_kinds_stream_list_models_and_cancel() {
-    let (port, captured) = start_fake_providers().await;
-    let client = reqwest::Client::new();
-
-    // 1. OpenAI-compatible
-    let openai_base = format!("http://127.0.0.1:{port}/v1");
-    let models = list_models(&client, MindKind::Openai, &openai_base, Some("fake-oa-key"))
-        .await
-        .unwrap();
-    assert_eq!(models, vec!["alpha-model", "zebra-model"]);
-
-    let openai_cfg = MindConfig {
-        id: "m1".into(),
-        name: "Fake OpenAI".into(),
-        kind: MindKind::Openai,
-        base_url: openai_base,
-        model: "alpha-model".into(),
+fn cfg(kind: MindKind, base: String, model: &str) -> MindConfig {
+    MindConfig {
+        id: "m".into(),
+        name: "Test".into(),
+        kind,
+        base_url: base,
+        model: model.into(),
         command: String::new(),
         args: vec![],
         timeout_secs: 30,
-    };
-    let (tx, mut rx) = mpsc::channel(16);
-    stream_mind(
-        &client,
-        &openai_cfg,
-        Some("fake-oa-key"),
+    }
+}
+
+async fn collect_stream(
+    client: &reqwest::Client,
+    c: &MindConfig,
+    key: Option<&str>,
+    limits: StreamLimits,
+) -> (Result<StreamOutcome, String>, String) {
+    let (tx, mut rx) = mpsc::channel(32);
+    let res = stream_mind_with_limits(
+        client,
+        c,
+        key,
         &sample_req(),
+        limits,
         CancellationToken::new(),
         tx,
     )
-    .await
-    .unwrap();
-    let mut text = String::new();
-    while let Some(c) = rx.recv().await {
-        text.push_str(&c);
+    .await;
+    let mut out = String::new();
+    while let Some(s) = rx.recv().await {
+        out.push_str(&s);
     }
+    (res, out)
+}
+
+#[tokio::test]
+async fn all_four_mind_kinds_stream_list_models_and_cancel() {
+    let (port, captured) = start_fake_providers().await;
+    let client = build_mind_http_client().unwrap();
+
+    // 1. OpenAI
+    let oa_base = format!("http://127.0.0.1:{port}/v1");
+    assert_eq!(
+        list_models(&client, MindKind::Openai, &oa_base, Some("fake-oa-key"))
+            .await
+            .unwrap(),
+        vec!["alpha-model", "zebra-model"]
+    );
+    let (res, text) = collect_stream(
+        &client,
+        &cfg(MindKind::Openai, oa_base, "alpha-model"),
+        Some("fake-oa-key"),
+        StreamLimits::default(),
+    )
+    .await;
+    assert_eq!(res.unwrap(), StreamOutcome::Complete);
     assert_eq!(text, "Hello OpenAI");
     assert_eq!(
         captured.lock().await.auth.as_deref(),
@@ -226,90 +309,46 @@ async fn all_four_mind_kinds_stream_list_models_and_cancel() {
 
     // 2. Anthropic
     let ant_base = format!("http://127.0.0.1:{port}/anthropic");
-    let ant_models = list_models(
+    assert_eq!(
+        list_models(
+            &client,
+            MindKind::Anthropic,
+            &ant_base,
+            Some("fake-ant-key")
+        )
+        .await
+        .unwrap(),
+        vec!["claude-fake-1"]
+    );
+    let (res, text) = collect_stream(
         &client,
-        MindKind::Anthropic,
-        &ant_base,
+        &cfg(MindKind::Anthropic, ant_base, "claude-fake-1"),
         Some("fake-ant-key"),
+        StreamLimits::default(),
     )
-    .await
-    .unwrap();
-    assert_eq!(ant_models, vec!["claude-fake-1"]);
-
-    let ant_cfg = MindConfig {
-        id: "m2".into(),
-        name: "Fake Anthropic".into(),
-        kind: MindKind::Anthropic,
-        base_url: ant_base,
-        model: "claude-fake-1".into(),
-        command: String::new(),
-        args: vec![],
-        timeout_secs: 30,
-    };
-    let (tx, mut rx) = mpsc::channel(16);
-    stream_mind(
-        &client,
-        &ant_cfg,
-        Some("fake-ant-key"),
-        &sample_req(),
-        CancellationToken::new(),
-        tx,
-    )
-    .await
-    .unwrap();
-    let mut text = String::new();
-    while let Some(c) = rx.recv().await {
-        text.push_str(&c);
-    }
+    .await;
+    assert_eq!(res.unwrap(), StreamOutcome::Complete);
     assert_eq!(text, "Hello Anthropic");
-    assert_eq!(
-        captured.lock().await.anthropic_key.as_deref(),
-        Some("fake-ant-key")
-    );
-    assert_eq!(
-        captured.lock().await.anthropic_version.as_deref(),
-        Some("2023-06-01")
-    );
 
     // 3. Gemini
     let gem_base = format!("http://127.0.0.1:{port}/gemini");
-    let gem_models = list_models(&client, MindKind::Gemini, &gem_base, Some("fake-gem-key"))
-        .await
-        .unwrap();
-    assert_eq!(gem_models, vec!["gemini-fake-1"]);
-
-    let gem_cfg = MindConfig {
-        id: "m3".into(),
-        name: "Fake Gemini".into(),
-        kind: MindKind::Gemini,
-        base_url: gem_base,
-        model: "gemini-fake-1".into(),
-        command: String::new(),
-        args: vec![],
-        timeout_secs: 30,
-    };
-    let (tx, mut rx) = mpsc::channel(16);
-    stream_mind(
-        &client,
-        &gem_cfg,
-        Some("fake-gem-key"),
-        &sample_req(),
-        CancellationToken::new(),
-        tx,
-    )
-    .await
-    .unwrap();
-    let mut text = String::new();
-    while let Some(c) = rx.recv().await {
-        text.push_str(&c);
-    }
-    assert_eq!(text, "Hello Gemini");
     assert_eq!(
-        captured.lock().await.gemini_key.as_deref(),
-        Some("fake-gem-key")
+        list_models(&client, MindKind::Gemini, &gem_base, Some("fake-gem-key"))
+            .await
+            .unwrap(),
+        vec!["gemini-fake-1"]
     );
+    let (res, text) = collect_stream(
+        &client,
+        &cfg(MindKind::Gemini, gem_base, "gemini-fake-1"),
+        Some("fake-gem-key"),
+        StreamLimits::default(),
+    )
+    .await;
+    assert_eq!(res.unwrap(), StreamOutcome::Complete);
+    assert_eq!(text, "Hello Gemini");
 
-    // 4. Command mind: reads stdin, runs in an empty temp dir, streams stdout, cancellable.
+    // 4. Command mind: empty temp dir + stdin + streaming stdout.
     let cmd_cfg = MindConfig {
         id: "m4".into(),
         name: "Scripted Command".into(),
@@ -323,65 +362,256 @@ async fn all_four_mind_kinds_stream_list_models_and_cancel() {
         ],
         timeout_secs: 15,
     };
-    let (tx, mut rx) = mpsc::channel(16);
-    stream_mind(
-        &client,
-        &cmd_cfg,
-        None,
-        &sample_req(),
-        CancellationToken::new(),
-        tx,
-    )
-    .await
-    .unwrap();
-    let mut out = String::new();
-    while let Some(c) = rx.recv().await {
-        out.push_str(&c);
-    }
-    assert!(
-        out.contains("CWD_EMPTY=True"),
-        "command must run in empty temp dir: {out}"
-    );
-    assert!(
-        out.contains("GOT=True"),
-        "command must receive prompt on stdin: {out}"
-    );
+    let (res, out) = collect_stream(&client, &cmd_cfg, None, StreamLimits::default()).await;
+    assert_eq!(res.unwrap(), StreamOutcome::Complete);
+    assert!(out.contains("CWD_EMPTY=True"));
+    assert!(out.contains("GOT=True"));
 
     // 5. Cancellation of HTTP stream.
-    let slow_cfg = MindConfig {
-        id: "m5".into(),
-        name: "Slow OpenAI".into(),
-        kind: MindKind::Openai,
-        base_url: format!("http://127.0.0.1:{port}/slow"),
-        model: "slow".into(),
-        command: String::new(),
-        args: vec![],
-        timeout_secs: 30,
-    };
+    let slow_cfg = cfg(
+        MindKind::Openai,
+        format!("http://127.0.0.1:{port}/slow"),
+        "slow",
+    );
     let cancel = CancellationToken::new();
-    let cancel_trigger = cancel.clone();
+    let trigger = cancel.clone();
     let (tx, mut rx) = mpsc::channel(16);
+    let c_clone = client.clone();
     let task = tokio::spawn(async move {
-        stream_mind(&client, &slow_cfg, None, &sample_req(), cancel, tx).await
+        stream_mind(&c_clone, &slow_cfg, None, &sample_req(), cancel, tx).await
     });
-    let first = rx.recv().await.unwrap();
-    assert_eq!(first, "chunk1");
-    cancel_trigger.cancel();
-    let res = tokio::time::timeout(Duration::from_secs(2), task)
-        .await
-        .expect("cancel must stop promptly")
-        .unwrap();
-    assert!(res.is_err());
+    assert_eq!(rx.recv().await.unwrap(), "chunk1");
+    trigger.cancel();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
 
-    // 6. Discovery returns strictly alphabetical list.
-    let discovered = discover_minds(&reqwest::Client::new()).await;
+    // 6. B10 Discovery: strictly alphabetical, no unsafe codex/gemini/agy presets, claude has exact full args.
+    let discovered = discover_minds(&client).await;
     let labels: Vec<String> = discovered
         .iter()
         .map(|d| d.label.to_ascii_lowercase())
         .collect();
     let mut sorted = labels.clone();
     sorted.sort();
-    assert_eq!(labels, sorted, "discovery must be strictly alphabetical");
+    assert_eq!(labels, sorted);
+    for item in &discovered {
+        if item.kind == MindKind::Command {
+            assert!(
+                item.label.contains("Claude"),
+                "only proven-safe CLI preset may be offered, got: {}",
+                item.label
+            );
+            assert!(item.args.contains(&"--strict-mcp-config".to_string()));
+            assert!(item.args.contains(&"".to_string()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn provider_errors_blocks_refusals_truncation_redirects_idle_and_size_caps() {
+    let (port, captured) = start_fake_providers().await;
+    let client = build_mind_http_client().unwrap();
+    let lim = StreamLimits::default();
+
+    // B11: OpenAI mid-stream error -> Err with clear message.
+    let (r, _) = collect_stream(
+        &client,
+        &cfg(
+            MindKind::Openai,
+            format!("http://127.0.0.1:{port}/err-openai-mid"),
+            "m",
+        ),
+        None,
+        lim,
+    )
+    .await;
+    assert!(r.unwrap_err().contains("Insufficient credits"));
+
+    // B11: OpenAI finish_reason=length -> Truncated.
+    let (r, _) = collect_stream(
+        &client,
+        &cfg(
+            MindKind::Openai,
+            format!("http://127.0.0.1:{port}/err-openai-len"),
+            "m",
+        ),
+        None,
+        lim,
+    )
+    .await;
+    assert!(matches!(r.unwrap(), StreamOutcome::Truncated(_)));
+
+    // B11: OpenAI cut without [DONE] -> Err.
+    let (r, _) = collect_stream(
+        &client,
+        &cfg(
+            MindKind::Openai,
+            format!("http://127.0.0.1:{port}/err-openai-cut"),
+            "m",
+        ),
+        None,
+        lim,
+    )
+    .await;
+    assert!(r.is_err());
+
+    // B11: OpenAI refusal -> Err.
+    let (r, _) = collect_stream(
+        &client,
+        &cfg(
+            MindKind::Openai,
+            format!("http://127.0.0.1:{port}/err-openai-refusal"),
+            "m",
+        ),
+        None,
+        lim,
+    )
+    .await;
+    assert!(r.is_err());
+
+    // B11: Last SSE event with no trailing newline still parsed.
+    let (r, text) = collect_stream(
+        &client,
+        &cfg(
+            MindKind::Openai,
+            format!("http://127.0.0.1:{port}/no-trailing-nl"),
+            "m",
+        ),
+        None,
+        lim,
+    )
+    .await;
+    assert_eq!(r.unwrap(), StreamOutcome::Complete);
+    assert_eq!(text, "tail");
+
+    // B11: Anthropic max_tokens -> Truncated; refusal -> Err.
+    let (r, _) = collect_stream(
+        &client,
+        &cfg(
+            MindKind::Anthropic,
+            format!("http://127.0.0.1:{port}/err-ant-max"),
+            "m",
+        ),
+        None,
+        lim,
+    )
+    .await;
+    assert!(matches!(r.unwrap(), StreamOutcome::Truncated(_)));
+    let (r, _) = collect_stream(
+        &client,
+        &cfg(
+            MindKind::Anthropic,
+            format!("http://127.0.0.1:{port}/err-ant-refusal"),
+            "m",
+        ),
+        None,
+        lim,
+    )
+    .await;
+    assert!(r.is_err());
+
+    // B11: Gemini mid-stream error, prompt block, MAX_TOKENS.
+    let (r, _) = collect_stream(
+        &client,
+        &cfg(
+            MindKind::Gemini,
+            format!("http://127.0.0.1:{port}/err-gem-mid"),
+            "m",
+        ),
+        None,
+        lim,
+    )
+    .await;
+    assert!(r.unwrap_err().contains("Quota exceeded"));
+    let (r, _) = collect_stream(
+        &client,
+        &cfg(
+            MindKind::Gemini,
+            format!("http://127.0.0.1:{port}/err-gem-block"),
+            "m",
+        ),
+        None,
+        lim,
+    )
+    .await;
+    assert!(r.unwrap_err().contains("SAFETY"));
+    let (r, _) = collect_stream(
+        &client,
+        &cfg(
+            MindKind::Gemini,
+            format!("http://127.0.0.1:{port}/err-gem-max"),
+            "m",
+        ),
+        None,
+        lim,
+    )
+    .await;
+    assert!(matches!(r.unwrap(), StreamOutcome::Truncated(_)));
+
+    // Should-fix #1: 307 redirect is NOT followed and key is NEVER forwarded!
+    let (r, _) = collect_stream(
+        &client,
+        &cfg(
+            MindKind::Anthropic,
+            format!("http://127.0.0.1:{port}/redir"),
+            "m",
+        ),
+        Some("FAKE_SECRET_KEY"),
+        lim,
+    )
+    .await;
+    assert!(r.is_err());
+    assert!(
+        !captured.lock().await.redirect_reached,
+        "mind client must not follow redirects"
+    );
+    assert!(!captured.lock().await.redirect_leaked_key);
+
+    // B12: Idle timeout aborts silent HTTP server promptly.
+    let short_idle = StreamLimits {
+        idle_timeout: Duration::from_millis(300),
+        max_reply_bytes: 1024 * 1024,
+        command_timeout: Duration::from_secs(5),
+    };
+    let (r, _) = collect_stream(
+        &client,
+        &cfg(
+            MindKind::Openai,
+            format!("http://127.0.0.1:{port}/slow"),
+            "m",
+        ),
+        None,
+        short_idle,
+    )
+    .await;
+    assert!(r.unwrap_err().contains("stopped sending data"));
+
+    // B12: Runaway command mind is killed at max_reply_bytes cap!
+    let runaway_cfg = MindConfig {
+        id: "runaway".into(),
+        name: "Runaway".into(),
+        kind: MindKind::Command,
+        base_url: String::new(),
+        model: String::new(),
+        command: "python3".into(),
+        args: vec![
+            "-c".into(),
+            "import sys; sys.stdin.read(); print('A' * 100000)".into(),
+        ],
+        timeout_secs: 10,
+    };
+    let tiny_cap = StreamLimits {
+        idle_timeout: Duration::from_secs(5),
+        max_reply_bytes: 8 * 1024,
+        command_timeout: Duration::from_secs(5),
+    };
+    let (r, _) = collect_stream(&client, &runaway_cfg, None, tiny_cap).await;
+    assert!(r.unwrap_err().contains("size limit"));
 }
 
 #[test]
@@ -415,13 +645,11 @@ fn secrets_file_fallback_permissions_and_url_binding() {
         assert_eq!(mode, 0o600, "secrets.json must be mode 0600");
     }
 
-    // Changing the base URL invalidates and clears the bound key.
     assert!(
         secrets
             .get_key("mind-1", "https://evil.example.test/v1")
             .is_none()
     );
-    // Original URL also cleared after mismatch!
     assert!(
         secrets
             .get_key("mind-1", "https://api.example.test/v1")

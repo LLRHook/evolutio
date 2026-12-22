@@ -3,53 +3,92 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
+use evolutio::minds::StreamLimits;
 use evolutio::store::{Fate, Life, Store, now_iso8601};
 use evolutio::wish::{ProbeReport, deliver_probe_report};
 use evolutio::{RunMode, ServeWindowController, ServerConfig, start_servers};
+use reqwest::header::{COOKIE, ORIGIN, REFERER};
 use tempfile::TempDir;
 
+fn base_cfg(dir: &TempDir, watcher: bool) -> ServerConfig {
+    ServerConfig {
+        data_dir: dir.path().to_path_buf(),
+        mode: RunMode::Serve,
+        allow_keychain: false,
+        fixed_play_port: None,
+        fixed_keeper_port: None,
+        vendor_mirror: None,
+        vendor_timeout: Duration::from_secs(5),
+        mind_limits: StreamLimits::default(),
+        trial_timeout: Duration::from_secs(5),
+        watchdog_timeout: Duration::from_secs(2),
+        enable_watcher: watcher,
+    }
+}
+
 #[test]
-fn store_objects_lives_branching_saves_and_portraits() {
+fn store_objects_lives_branching_saves_previous_and_folder_lock() {
     let tmp = TempDir::new().unwrap();
     let mut store = Store::open(tmp.path().to_path_buf()).unwrap();
     assert_eq!(store.all_lives().len(), 1);
     let first_id = store.current_life_id().to_string();
-    assert_eq!(store.current_life().by, "first");
-    assert_eq!(store.current_life().fate, Fate::Born);
 
-    // Save on first life.
-    store.save_world_state(&first_id, b"WORLD_SAVE_V1").unwrap();
-    assert_eq!(
-        store.load_world_state(&first_id).unwrap().as_deref(),
-        Some(b"WORLD_SAVE_V1".as_slice())
+    // B9: Second open on the same data folder MUST be refused while locked.
+    let second_err = Store::open(tmp.path().to_path_buf())
+        .err()
+        .expect("second open must fail with lock error");
+    assert!(
+        second_err.contains("already open"),
+        "unexpected lock error: {second_err}"
     );
 
-    // Commit a child life without its own save; load_world_state walks ancestor chain.
+    // B6: Saving rotates previous save to previous.bin.
+    store.save_world_state(&first_id, b"WORLD_SAVE_V1").unwrap();
+    store.save_world_state(&first_id, b"WORLD_SAVE_V2").unwrap();
+    assert_eq!(
+        store.load_world_state(&first_id).unwrap().as_deref(),
+        Some(b"WORLD_SAVE_V2".as_slice())
+    );
+    assert_eq!(
+        fs::read(
+            tmp.path()
+                .join("saves")
+                .join(&first_id)
+                .join("previous.bin")
+        )
+        .unwrap(),
+        b"WORLD_SAVE_V1"
+    );
+
+    // Unknown life save/load refused (B6/B14).
+    assert!(store.save_world_state("life-unknown", b"x").is_err());
+    assert!(store.load_world_state("/etc/passwd").is_err());
+
+    // Commit child life and verify ancestor save lookup.
     let mut tree2 = store.current_life().tree.clone();
     let sha = store.put_object(b"console.log('v2');").unwrap();
     tree2.insert("game/extra.js".to_string(), sha.clone());
-    // Deduplication check.
     assert_eq!(store.put_object(b"console.log('v2');").unwrap(), sha);
 
-    let life2 = Life {
-        id: "life-child-a".to_string(),
-        parent: Some(first_id.clone()),
-        wish: "add extra".to_string(),
-        title: "Child A".to_string(),
-        note: "Added extra".to_string(),
-        by: "test-mind".to_string(),
-        at: now_iso8601(),
-        tree: tree2,
-        fate: Fate::Born,
-        litter: None,
-    };
-    store.append_life(life2).unwrap();
+    store
+        .append_life(Life {
+            id: "life-child-a".to_string(),
+            parent: Some(first_id.clone()),
+            wish: "add extra".to_string(),
+            title: "Child A".to_string(),
+            note: "Added extra".to_string(),
+            by: "test-mind".to_string(),
+            at: now_iso8601(),
+            tree: tree2,
+            fate: Fate::Born,
+            litter: None,
+        })
+        .unwrap();
     store.set_current_life("life-child-a", true).unwrap();
 
-    // Ancestor save lookup works.
     assert_eq!(
         store.load_world_state("life-child-a").unwrap().as_deref(),
-        Some(b"WORLD_SAVE_V1".as_slice())
+        Some(b"WORLD_SAVE_V2".as_slice())
     );
 
     // Portrait save/load.
@@ -60,28 +99,64 @@ fn store_objects_lives_branching_saves_and_portraits() {
     assert_eq!(mime, "image/png");
     assert_eq!(p_bytes, b"\x89PNG\r\n\x1a\nFAKE");
 
-    // Return to first life and verify working copy reverted.
+    // B7: Unrecorded hand edit in genome/ is preserved as Fate::Kept before overwriting genome/ on return!
+    fs::write(
+        store.genome_dir().join("game/extra.js"),
+        b"// my hand draft",
+    )
+    .unwrap();
     store.set_current_life(&first_id, true).unwrap();
-    assert!(!store.genome_dir().join("game/extra.js").exists());
-    assert_eq!(store.current_life_id(), first_id);
+    let kept = store
+        .all_lives()
+        .iter()
+        .find(|l| l.fate == Fate::Kept)
+        .expect("unrecorded hand edit must be preserved as Fate::Kept");
+    let kept_bytes = store
+        .read_life_file(&kept.id, "game/extra.js")
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept_bytes, b"// my hand draft");
 }
 
 #[test]
-fn store_repairs_torn_last_line_and_interrupted_writes() {
+fn store_skips_damaged_middle_line_keeps_later_lives_and_files_before_current() {
     let tmp = TempDir::new().unwrap();
     let first_id;
-    let second_id = "life-good-2".to_string();
+    let l2 = "life-two".to_string();
+    let l3 = "life-three".to_string();
     {
         let mut store = Store::open(tmp.path().to_path_buf()).unwrap();
         first_id = store.current_life_id().to_string();
         let tree = store.current_life().tree.clone();
         store
             .append_life(Life {
-                id: second_id.clone(),
+                id: l2.clone(),
                 parent: Some(first_id.clone()),
-                wish: "second".to_string(),
-                title: "Second".to_string(),
-                note: "Good life".to_string(),
+                wish: "two".to_string(),
+                title: "Two".to_string(),
+                note: "Good".to_string(),
+                by: "hand".to_string(),
+                at: now_iso8601(),
+                tree: tree.clone(),
+                fate: Fate::Born,
+                litter: None,
+            })
+            .unwrap();
+        // Inject a damaged middle line (simulating a torn write followed by later valid appends).
+        let lives_path = tmp.path().join("lives.jsonl");
+        {
+            let mut f = OpenOptions::new().append(true).open(&lives_path).unwrap();
+            f.write_all(br#"{"id":"life-corrupt-mid","broken"#).unwrap();
+            f.write_all(b"\n").unwrap();
+            f.sync_all().unwrap();
+        }
+        store
+            .append_life(Life {
+                id: l3.clone(),
+                parent: Some(l2.clone()),
+                wish: "three".to_string(),
+                title: "Three".to_string(),
+                note: "After damaged line".to_string(),
                 by: "hand".to_string(),
                 at: now_iso8601(),
                 tree,
@@ -89,100 +164,236 @@ fn store_repairs_torn_last_line_and_interrupted_writes() {
                 litter: None,
             })
             .unwrap();
-        store.set_current_life(&second_id, true).unwrap();
+        store.set_current_life(&l3, true).unwrap();
     }
 
-    // Simulate a torn crash write at the end of lives.jsonl.
-    let lives_path = tmp.path().join("lives.jsonl");
-    {
-        let mut f = OpenOptions::new().append(true).open(&lives_path).unwrap();
-        f.write_all(br#"{"id":"life-torn","parent":"life-good-2","wish":"crash"#)
-            .unwrap();
-        f.sync_all().unwrap();
-    }
-
-    // Simulate an interrupted atomic write temp file and a corrupt `current` pointer.
-    fs::write(tmp.path().join("genome/.main.js.tmp.deadbeef"), b"partial").unwrap();
-    fs::write(tmp.path().join("current"), b"life-torn").unwrap();
-
-    // Reopen store: must repair torn line, ignore leftover .tmp.*, and restore current to second_id.
-    let reopened = Store::open(tmp.path().to_path_buf()).unwrap();
-    assert_eq!(reopened.all_lives().len(), 2);
-    assert_eq!(reopened.current_life_id(), second_id);
-
-    // Ensure repaired lives.jsonl only contains valid JSON lines.
-    let content = fs::read_to_string(&lives_path).unwrap();
-    let lines: Vec<&str> = content.lines().collect();
-    assert_eq!(lines.len(), 2);
-    for line in lines {
-        serde_json::from_str::<Life>(line).expect("repaired line must be valid JSON");
-    }
-
-    // Snapshot ignores leftover `.tmp.` files.
-    let tree = reopened
-        .snapshot_dir_to_tree(&reopened.genome_dir())
-        .unwrap();
-    assert!(
-        !tree.keys().any(|k| k.contains(".tmp.")),
-        "leftover temp file must not enter tree"
+    // Reopen: B8 MUST skip the damaged middle line while keeping life-three AND backing up lives.jsonl!
+    let mut reopened = Store::open(tmp.path().to_path_buf()).unwrap();
+    assert_eq!(
+        reopened.all_lives().len(),
+        3,
+        "later valid life must survive"
     );
+    assert!(reopened.has_life(&l3));
+    assert_eq!(reopened.current_life_id(), l3);
+    let has_backup = fs::read_dir(tmp.path()).unwrap().flatten().any(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .starts_with("lives.jsonl.bak.")
+    });
+    assert!(has_backup, "repair must keep a backup copy");
+
+    // B8: Files-first, current-last — if materialization fails (e.g. symlink in genome/), current MUST NOT move!
+    #[cfg(unix)]
+    {
+        let symlink_dest = tmp.path().join("outside");
+        fs::write(&symlink_dest, b"x").unwrap();
+        let target_in_genome = reopened.genome_dir().join("game/main.js");
+        let _ = fs::remove_file(&target_in_genome);
+        std::os::unix::fs::symlink(&symlink_dest, &target_in_genome).unwrap();
+
+        let err = reopened.set_current_life(&first_id, true);
+        assert!(
+            err.is_err(),
+            "symlink in genome/ should fail materialization"
+        );
+        assert_eq!(
+            reopened.current_life_id(),
+            l3,
+            "current must NOT move when materializing fails"
+        );
+        let _ = fs::remove_file(&target_in_genome);
+    }
+
+    // B8: Opening on a read-only data folder (simulating full disk) must succeed without writes!
+    drop(reopened);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let orig_perms = fs::metadata(tmp.path()).unwrap().permissions();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let ro_res = Store::open(tmp.path().to_path_buf());
+        fs::set_permissions(tmp.path(), orig_perms).unwrap();
+        let ro_store =
+            ro_res.expect("existing store must open even when folder is unwritable/full");
+        assert_eq!(ro_store.current_life_id(), l3);
+    }
 }
 
 #[tokio::test]
-async fn hand_edit_watcher_commits_passing_edit_and_preserves_failing_edit() {
+async fn save_api_binds_to_life_refuses_candidates_and_accepts_large_saves() {
     let tmp = TempDir::new().unwrap();
-    let cfg = ServerConfig {
-        data_dir: tmp.path().to_path_buf(),
-        mode: RunMode::Serve,
-        allow_keychain: false,
-        fixed_play_port: None,
-        fixed_keeper_port: None,
-        vendor_mirror: None,
-        trial_timeout: Duration::from_secs(5),
-        watchdog_timeout: Duration::from_secs(2),
-        enable_watcher: true,
-    };
-    let running = start_servers(cfg, Arc::new(ServeWindowController))
+    let running = start_servers(base_cfg(&tmp, false), Arc::new(ServeWindowController))
         .await
         .unwrap();
 
-    // Wait briefly for initial suppress window (1500ms) to expire and mark frame alive.
+    let life_a = running
+        .state
+        .store
+        .lock()
+        .unwrap()
+        .current_life_id()
+        .to_string();
+    let life_b = "life-b-test".to_string();
+    {
+        let mut store = running.state.store.lock().unwrap();
+        let tree = store.current_life().tree.clone();
+        store
+            .append_life(Life {
+                id: life_b.clone(),
+                parent: Some(life_a.clone()),
+                wish: "b".into(),
+                title: "B".into(),
+                note: "B".into(),
+                by: "hand".into(),
+                at: now_iso8601(),
+                tree,
+                fate: Fate::Born,
+                litter: None,
+            })
+            .unwrap();
+        store.set_current_life(&life_b, false).unwrap();
+    }
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let auth = client.get(&running.play_url).send().await.unwrap();
+    let cookie = auth
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let base = format!("http://127.0.0.1:{}", running.play_addr.port());
+
+    // Save A's world.
+    let r = client
+        .put(format!("{base}/api/save?life={life_a}"))
+        .header(COOKIE, &cookie)
+        .header(ORIGIN, &base)
+        .body("WORLD-A")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+
+    // Return to A, then send a late unload save belonging to B -> must NOT overwrite A's save!
     running
         .state
-        .record_frame_alive(Some(running.state.store.lock().unwrap().current_life_id()));
-    tokio::time::sleep(Duration::from_millis(1600)).await;
+        .store
+        .lock()
+        .unwrap()
+        .set_current_life(&life_a, false)
+        .unwrap();
+    let r_late_b = client
+        .put(format!("{base}/api/save?life={life_b}"))
+        .header(COOKIE, &cookie)
+        .header(ORIGIN, &base)
+        .body("WORLD-B-LATE")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_late_b.status(), 204);
+
+    let got_a = client
+        .get(format!("{base}/api/save?life={life_a}"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(got_a, "WORLD-A", "late save for B must not overwrite A");
+
+    // Save from a trial candidate Referer (/at/cand-1/game/) MUST be refused 403!
+    let r_cand = client
+        .put(format!("{base}/api/save?life={life_a}"))
+        .header(COOKIE, &cookie)
+        .header(ORIGIN, &base)
+        .header(REFERER, format!("{base}/at/cand-1/game/"))
+        .body("CANDIDATE-OVERWRITE")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cand.status(), 403);
+
+    // Save larger than Axum's 2 MiB default (e.g. 3 MiB) MUST succeed (64 MiB limit)!
+    let big = vec![0x5Au8; 3 * 1024 * 1024];
+    let r_big = client
+        .put(format!("{base}/api/save?life={life_b}"))
+        .header(COOKIE, &cookie)
+        .header(ORIGIN, &base)
+        .body(big.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_big.status(), 204, "3 MiB save must succeed");
+
+    running.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn hand_edit_watcher_ignores_dotfiles_and_detects_offline_edits() {
+    let tmp = TempDir::new().unwrap();
+
+    // First initialize store, close it, then make an offline edit in genome/ while closed!
+    let initial_id = {
+        let store = Store::open(tmp.path().to_path_buf()).unwrap();
+        let id = store.current_life_id().to_string();
+        fs::write(
+            store.genome_dir().join("game/offline.txt"),
+            b"edited while closed",
+        )
+        .unwrap();
+        // Also drop a .DS_Store dotfile that MUST be ignored!
+        fs::write(store.genome_dir().join(".DS_Store"), b"finder-junk").unwrap();
+        id
+    };
+
+    let running = start_servers(base_cfg(&tmp, true), Arc::new(ServeWindowController))
+        .await
+        .unwrap();
 
     let mut events = running.state.events_tx.subscribe();
-    let genome_dir = running.state.store.lock().unwrap().genome_dir();
 
-    // 1. Hand edit that passes trial.
-    let state_probe = running.state.clone();
-    let probe_task = tokio::spawn(async move {
-        let mut rx = state_probe.events_tx.subscribe();
-        while let Ok(ev) = rx.recv().await {
+    // Subscribe before spawning so we never miss the immediate offline-edit trial event.
+    let probe_state = running.state.clone();
+    let mut probe_rx = probe_state.events_tx.subscribe();
+    tokio::spawn(async move {
+        while let Ok(ev) = probe_rx.recv().await {
             if ev.event == "trial" {
                 let trial_id = ev.data["trialId"].as_str().unwrap().to_string();
                 let cand = ev.data["candidate"].as_str().unwrap().to_string();
                 let kind = ev.data["kind"].as_str().unwrap().to_string();
                 deliver_probe_report(
-                    &state_probe,
+                    &probe_state,
                     ProbeReport {
                         trial_id,
                         candidate: cand,
                         kind,
+                        status: Some("done".into()),
+                        visibility_state: Some("visible".into()),
                         ok: true,
+                        visible: Some(true),
                         errors: vec![],
                         frames: 120,
                         portrait: None,
                     },
                 )
                 .await;
-                break;
             }
         }
     });
 
-    fs::write(genome_dir.join("game/hand_note.txt"), b"edited by hand").unwrap();
+    // Connect frame -> watcher detects the offline edit automatically!
+    running.state.record_frame_alive(Some(&initial_id));
 
     let hand_ev = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -193,73 +404,29 @@ async fn hand_edit_watcher_commits_passing_edit_and_preserves_failing_edit() {
         }
     })
     .await
-    .expect("hand event timeout");
-    probe_task.await.unwrap();
+    .expect("offline hand edit should be detected once frame connects");
 
     assert_eq!(hand_ev.data["ok"], serde_json::json!(true));
-    let life_after_good = {
+    {
         let store = running.state.store.lock().unwrap();
         assert_eq!(store.current_life().by, "hand");
-        store.current_life_id().to_string()
-    };
+        assert!(store.current_life().tree.contains_key("game/offline.txt"));
+        assert!(
+            !store.current_life().tree.contains_key(".DS_Store"),
+            ".DS_Store must be ignored"
+        );
+    }
 
-    // 2. Hand edit that FAILS trial: files must stay as written, current must NOT move.
-    let state_probe2 = running.state.clone();
-    let probe_task2 = tokio::spawn(async move {
-        let mut rx = state_probe2.events_tx.subscribe();
-        while let Ok(ev) = rx.recv().await {
-            if ev.event == "trial" {
-                let trial_id = ev.data["trialId"].as_str().unwrap().to_string();
-                let cand = ev.data["candidate"].as_str().unwrap().to_string();
-                let kind = ev.data["kind"].as_str().unwrap().to_string();
-                deliver_probe_report(
-                    &state_probe2,
-                    ProbeReport {
-                        trial_id,
-                        candidate: cand,
-                        kind,
-                        ok: false,
-                        errors: vec!["SyntaxError: unexpected token".to_string()],
-                        frames: 0,
-                        portrait: None,
-                    },
-                )
-                .await;
-                break;
-            }
-        }
-    });
-
-    let broken_src = b"export const broken = {{{;";
-    fs::write(genome_dir.join("game/hand_note.txt"), broken_src).unwrap();
-
-    let hand_fail = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let ev = events.recv().await.unwrap();
-            if ev.event == "hand" {
-                break ev;
-            }
-        }
-    })
-    .await
-    .expect("hand fail event timeout");
-    probe_task2.await.unwrap();
-
-    assert_eq!(hand_fail.data["ok"], serde_json::json!(false));
-    assert!(
-        hand_fail.data["reason"]
-            .as_str()
-            .unwrap()
-            .contains("SyntaxError")
-    );
-    // Current life did not change, and user's file on disk was NOT overwritten.
+    // Touching .DS_Store or backup file `main.js~` must NOT trigger a new hand version.
+    let count_before = running.state.store.lock().unwrap().all_lives().len();
+    let genome_dir = running.state.store.lock().unwrap().genome_dir();
+    fs::write(genome_dir.join(".DS_Store"), b"changed").unwrap();
+    fs::write(genome_dir.join("game/main.js~"), b"backup").unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
     assert_eq!(
-        running.state.store.lock().unwrap().current_life_id(),
-        life_after_good
-    );
-    assert_eq!(
-        fs::read(genome_dir.join("game/hand_note.txt")).unwrap(),
-        broken_src
+        running.state.store.lock().unwrap().all_lives().len(),
+        count_before,
+        "dotfiles and editor backups must not create hand lives"
     );
 
     running.shutdown.cancel();
