@@ -176,7 +176,8 @@ Raw WebAssembly exports with no wasm-bindgen, so a rebuild needs only cargo and 
 ```js
 const world = await Vita.create({seed, laws})
 world.step(n)                 world.time              world.laws(patch)
-world.segments                // Float32Array view: x, y, radius, angle, kind, hue, energy, creature index (8 per segment)
+world.segments                // Float32Array view, 10 per segment: x, y, radius, angle, kind, hue, energy, creature index,
+                              // parent (index of the parent segment in this same view, -1 for a root), flex (muscle now, -1 to 1)
 world.creatures               // typed views: id, species, x, y, vx, vy, energy, age, generation, first segment, count
 world.field(name)             // Float32Array grid plus width and height
 world.species()               // [{id, name, parent, population, firstSeen, traits}]
