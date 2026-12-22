@@ -1,18 +1,23 @@
 use std::path::Path;
+use std::time::Duration;
 
 use futures_util::StreamExt;
+use tokio_util::sync::CancellationToken;
 
 use crate::paths::{normalize_genome_path, resolve_under_root_no_symlinks};
 use crate::store::atomic_write;
 
 pub const DEFAULT_JSDELIVR_BASE: &str = "https://cdn.jsdelivr.net/npm";
 pub const MAX_VENDOR_BYTES: usize = 5 * 1024 * 1024; // 5 MiB
+pub const DEFAULT_VENDOR_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Validates a `package@exact_version` specification (supporting scoped `@org/pkg@1.2.3`).
+/// Refuses `%` so encoded traversal can never escape `/npm/`.
 pub fn validate_exact_package(package: &str) -> Result<(), String> {
     if package.is_empty()
         || package.contains("..")
         || package.contains('\\')
+        || package.contains('%')
         || package.contains('?')
         || package.contains('#')
         || package.chars().any(char::is_whitespace)
@@ -30,14 +35,12 @@ pub fn validate_exact_package(package: &str) -> Result<(), String> {
     if name.is_empty() || version.is_empty() {
         return Err("Vendor package name and version must not be empty.".to_string());
     }
-    // Validate package name characters.
     let valid_name = name
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'/' | b'-' | b'_' | b'.'));
     if !valid_name || name.ends_with('/') {
         return Err("Invalid characters in vendor package name.".to_string());
     }
-    // Validate exact semver-like version (must start with digit, no ranges/tags like latest, ^, ~, *).
     if !version.as_bytes()[0].is_ascii_digit()
         || version.contains('*')
         || version.contains('^')
@@ -56,7 +59,9 @@ pub fn validate_exact_package(package: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Fetches a single file from the jsDelivr npm mirror and writes it to `as_path` inside `candidate_root`.
+/// Fetches a single file from the jsDelivr npm mirror, honouring cancellation and timeout.
+/// Refuses `%` in both `package` and `file` so encoded traversal cannot leave `/npm/`.
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch_vendor_file(
     client: &reqwest::Client,
     mirror_base: &str,
@@ -64,8 +69,16 @@ pub async fn fetch_vendor_file(
     package: &str,
     file: &str,
     as_path: &str,
+    cancel: CancellationToken,
+    timeout: Duration,
 ) -> Result<usize, String> {
     validate_exact_package(package)?;
+    if file.contains('%') || file.contains('?') || file.contains('#') {
+        return Err(
+            "Percent-encoding, query strings, and fragments are forbidden in vendor file paths."
+                .to_string(),
+        );
+    }
     let clean_file =
         normalize_genome_path(file, false).map_err(|e| format!("Invalid vendor file path: {e}"))?;
     let clean_as = normalize_genome_path(as_path, false)
@@ -80,11 +93,15 @@ pub async fn fetch_vendor_file(
         clean_file
     );
 
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch vendor package: {e}"))?;
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+
+    let resp = tokio::select! {
+        _ = cancel.cancelled() => return Err("Stopped.".to_string()),
+        _ = &mut deadline => return Err("Vendor download timed out.".to_string()),
+        r = client.get(&url).send() => r.map_err(|e| format!("Failed to fetch vendor package: {e}"))?,
+    };
+
     if !resp.status().is_success() {
         return Err(format!(
             "Vendor mirror returned HTTP {} for {package}/{clean_file}.",
@@ -102,8 +119,16 @@ pub async fn fetch_vendor_file(
 
     let mut buf = Vec::new();
     let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("Failed reading vendor stream: {e}"))?;
+    loop {
+        let next = tokio::select! {
+            _ = cancel.cancelled() => return Err("Stopped.".to_string()),
+            _ = &mut deadline => return Err("Vendor download timed out.".to_string()),
+            item = stream.next() => item,
+        };
+        let Some(chunk_res) = next else {
+            break;
+        };
+        let chunk = chunk_res.map_err(|e| format!("Failed reading vendor stream: {e}"))?;
         if buf.len() + chunk.len() > MAX_VENDOR_BYTES {
             return Err(format!(
                 "Vendor file exceeds {} byte size limit.",

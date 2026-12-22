@@ -1,0 +1,360 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use tokio_util::sync::CancellationToken;
+
+use crate::AppState;
+use crate::security::random_hex;
+use crate::store::{
+    Fate, Life, PendingWatchdog, changed_prefixes, now_epoch_ms, now_iso8601,
+    touches_frame_or_bridge,
+};
+
+use super::actions::decode_data_url_portrait;
+use super::grow::CandidateOutcome;
+use super::trial::run_trial;
+use super::{QueuedWish, request_save_before_transition};
+
+/// Arms the 8-second frame-alive watchdog (persisted on disk so restarts preserve it).
+pub fn arm_frame_watchdog(state: Arc<AppState>, new_life_id: String, previous_life_id: String) {
+    let token = CancellationToken::new();
+    {
+        let mut health = state.frame_health.lock().unwrap();
+        if let Some(old) = health.watchdog_cancel.take() {
+            old.cancel();
+        }
+        health.watchdog_life = Some(new_life_id.clone());
+        health.watchdog_birth_ms = now_epoch_ms();
+        health.watchdog_cancel = Some(token.clone());
+    }
+
+    let timeout = state.watchdog_timeout;
+    let shutdown = state.shutdown.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = shutdown.cancelled() => {}
+            _ = token.cancelled() => {}
+            _ = tokio::time::sleep(timeout) => {
+                let rolled_back = {
+                    let mut store = state.store.lock().unwrap();
+                    store.clear_pending_watchdog();
+                    if store.current_life_id() == new_life_id {
+                        store.set_current_life(&previous_life_id, true).is_ok()
+                    } else {
+                        false
+                    }
+                };
+                {
+                    let mut health = state.frame_health.lock().unwrap();
+                    if health.watchdog_life.as_deref() == Some(new_life_id.as_str()) {
+                        health.watchdog_life = None;
+                        health.watchdog_cancel = None;
+                    }
+                }
+                if rolled_back {
+                    state.bump_frame_generation();
+                    tracing::warn!(
+                        "Frame watchdog rolled back from {new_life_id} to {previous_life_id}"
+                    );
+                    state.emit(
+                        "returned",
+                        serde_json::json!({
+                            "life": previous_life_id,
+                            "from": new_life_id,
+                            "reloadFrame": true,
+                            "reason": "The updated interface did not respond within 8 seconds, so Evolutio returned to the previous version."
+                        }),
+                    );
+                    // In native window mode, reload the window directly even if the broken frame is dead.
+                    state.window_control.recreate_play_url(state.play_auth_url());
+                }
+            }
+        }
+    });
+}
+
+pub(super) async fn birth_candidate(
+    state: &Arc<AppState>,
+    wish: &QueuedWish,
+    winner: CandidateOutcome,
+    siblings: Vec<CandidateOutcome>,
+    parent_id: &str,
+    mind_name: &str,
+    litter_tag: Option<String>,
+) {
+    request_save_before_transition(state).await;
+
+    let new_life_id = format!("life-{}", random_hex(6));
+    let mut sibling_ids = Vec::new();
+
+    {
+        let mut store = state.store.lock().unwrap();
+        for sib in &siblings {
+            let sib_id = format!("life-{}", random_hex(6));
+            let sib_life = Life {
+                id: sib_id.clone(),
+                parent: Some(parent_id.to_string()),
+                wish: wish.text.clone(),
+                title: sib.title.clone(),
+                note: sib.summary.clone(),
+                by: mind_name.to_string(),
+                at: now_iso8601(),
+                tree: sib.tree.clone(),
+                fate: Fate::Sibling,
+                litter: litter_tag.clone(),
+            };
+            if store.append_life(sib_life).is_ok() {
+                if let Some((ref bytes, ext)) = sib.portrait {
+                    let _ = store.save_portrait(&sib_id, bytes, ext);
+                }
+                sibling_ids.push(sib_id);
+            }
+            store.remove_candidate(&sib.candidate_id);
+        }
+
+        let born_life = Life {
+            id: new_life_id.clone(),
+            parent: Some(parent_id.to_string()),
+            wish: wish.text.clone(),
+            title: winner.title.clone(),
+            note: winner.summary.clone(),
+            by: mind_name.to_string(),
+            at: now_iso8601(),
+            tree: winner.tree.clone(),
+            fate: Fate::Born,
+            litter: litter_tag,
+        };
+        if let Err(e) = store.append_life(born_life) {
+            state.emit(
+                "failed",
+                serde_json::json!({"wish": wish.id, "reason": format!("Failed recording life: {e}")}),
+            );
+            return;
+        }
+        if let Some((ref bytes, ext)) = winner.portrait {
+            let _ = store.save_portrait(&new_life_id, bytes, ext);
+        }
+        if winner.touches_frame {
+            // Persist unproven version before moving `current` so restart cannot strand a broken frame (B5b).
+            let _ = store.save_pending_watchdog(&PendingWatchdog {
+                new_life: new_life_id.clone(),
+                previous_life: parent_id.to_string(),
+            });
+        }
+        if let Err(e) = store.set_current_life(&new_life_id, true) {
+            if winner.touches_frame {
+                store.clear_pending_watchdog();
+            }
+            state.emit(
+                "failed",
+                serde_json::json!({"wish": wish.id, "reason": format!("Failed activating life: {e}")}),
+            );
+            return;
+        }
+        store.remove_candidate(&winner.candidate_id);
+    }
+
+    if winner.touches_frame {
+        state.bump_frame_generation();
+        arm_frame_watchdog(state.clone(), new_life_id.clone(), parent_id.to_string());
+    }
+
+    state.emit(
+        "born",
+        serde_json::json!({
+            "wish": wish.id,
+            "life": new_life_id,
+            "title": winner.title,
+            "note": winner.summary,
+            "reloadFrame": winner.touches_frame,
+            "siblings": sibling_ids
+        }),
+    );
+}
+
+pub(super) fn record_stillborn(
+    state: &Arc<AppState>,
+    wish: &QueuedWish,
+    candidate_id: &str,
+    parent_id: &str,
+    mind_name: &str,
+    reason: &str,
+) {
+    let mut store = state.store.lock().unwrap();
+    let tree = store
+        .candidate_dir(candidate_id)
+        .ok()
+        .and_then(|d| store.snapshot_dir_to_tree(&d).ok())
+        .unwrap_or_else(|| store.current_life().tree.clone());
+    let life_id = format!("life-{}", random_hex(6));
+    let life = Life {
+        id: life_id.clone(),
+        parent: Some(parent_id.to_string()),
+        wish: wish.text.clone(),
+        title: "Stillborn".to_string(),
+        note: reason.to_string(),
+        by: mind_name.to_string(),
+        at: now_iso8601(),
+        tree,
+        fate: Fate::Stillborn,
+        litter: None,
+    };
+    let _ = store.append_life(life);
+    drop(store);
+    state.emit(
+        "stillborn",
+        serde_json::json!({
+            "wish": wish.id,
+            "life": life_id,
+            "reason": reason
+        }),
+    );
+}
+
+impl AppState {
+    /// Handles a debounced hand edit in `<data>/genome/`.
+    /// If `current` moves while the hand trial runs (e.g. a wish is born concurrently),
+    /// rebases the hand edit onto the new `current` life and re-trials so neither change is lost (B7).
+    pub async fn handle_hand_edit(self: &Arc<Self>) {
+        let mut rebase_attempts = 0usize;
+        let mut forced_tree: Option<BTreeMap<String, String>> = None;
+
+        loop {
+            let (parent_id, parent_tree, edited_tree, candidate_id) = {
+                let store = self.store.lock().unwrap();
+                let cur = store.current_life().clone();
+                let target_tree = match forced_tree.take() {
+                    Some(t) => t,
+                    None => {
+                        let genome_dir = store.genome_dir();
+                        let Ok(new_tree) = store.snapshot_dir_to_tree_opts(&genome_dir, true)
+                        else {
+                            return;
+                        };
+                        new_tree
+                    }
+                };
+                if target_tree.is_empty() || target_tree == cur.tree {
+                    return;
+                }
+                let cand_id = format!("hand-{}", random_hex(5));
+                let cand_dir = match store.candidate_dir(&cand_id) {
+                    Ok(d) => d,
+                    Err(_) => return,
+                };
+                if store
+                    .materialize_tree_to_dir(&target_tree, &cand_dir)
+                    .is_err()
+                {
+                    return;
+                }
+                (cur.id, cur.tree, target_tree, cand_id)
+            };
+
+            let check_frame = touches_frame_or_bridge(&parent_tree, &edited_tree);
+            let trial_res = run_trial(
+                self,
+                "hand",
+                &candidate_id,
+                check_frame,
+                CancellationToken::new(),
+            )
+            .await;
+
+            {
+                let store = self.store.lock().unwrap();
+                store.remove_candidate(&candidate_id);
+            }
+
+            match trial_res {
+                Ok(rep) => {
+                    // Check if `current` moved during the trial (B7 race with a concurrent wish birth).
+                    let moved_tree = {
+                        let store = self.store.lock().unwrap();
+                        if store.current_life_id() != parent_id {
+                            Some(store.current_life().tree.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(new_cur_tree) = moved_tree
+                        && rebase_attempts < 2
+                    {
+                        rebase_attempts += 1;
+                        let mut merged = new_cur_tree;
+                        for path in changed_prefixes(&parent_tree, &edited_tree) {
+                            if let Some(sha) = edited_tree.get(&path) {
+                                merged.insert(path, sha.clone());
+                            } else {
+                                merged.remove(&path);
+                            }
+                        }
+                        forced_tree = Some(merged);
+                        continue;
+                    }
+
+                    request_save_before_transition(self).await;
+                    let life_id = format!("life-{}", random_hex(6));
+                    let portrait = rep.portrait.as_deref().and_then(decode_data_url_portrait);
+                    let materialize_merged = rebase_attempts > 0;
+                    let ok = {
+                        let mut store = self.store.lock().unwrap();
+                        let cur_parent = store.current_life_id().to_string();
+                        let life = Life {
+                            id: life_id.clone(),
+                            parent: Some(cur_parent.clone()),
+                            wish: String::new(),
+                            title: "Hand edit".to_string(),
+                            note: "Edited directly in the genome folder.".to_string(),
+                            by: "hand".to_string(),
+                            at: now_iso8601(),
+                            tree: edited_tree,
+                            fate: Fate::Born,
+                            litter: None,
+                        };
+                        let appended = store.append_life(life).is_ok();
+                        if appended {
+                            if let Some((ref bytes, ext)) = portrait {
+                                let _ = store.save_portrait(&life_id, bytes, ext);
+                            }
+                            if check_frame {
+                                let _ = store.save_pending_watchdog(&PendingWatchdog {
+                                    new_life: life_id.clone(),
+                                    previous_life: cur_parent,
+                                });
+                            }
+                            store.set_current_life(&life_id, materialize_merged).is_ok()
+                        } else {
+                            false
+                        }
+                    };
+                    if ok {
+                        if check_frame {
+                            arm_frame_watchdog(self.clone(), life_id.clone(), parent_id);
+                        }
+                        self.emit(
+                            "hand",
+                            serde_json::json!({
+                                "ok": true,
+                                "life": life_id,
+                                "reloadFrame": check_frame
+                            }),
+                        );
+                    }
+                    return;
+                }
+                Err(err) => {
+                    // Leave the person's files untouched; keep current life running and report why.
+                    self.emit(
+                        "hand",
+                        serde_json::json!({
+                            "ok": false,
+                            "reason": err.message()
+                        }),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+}

@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use crate::store::atomic_write;
+use crate::security::random_hex;
 
 const KEYCHAIN_SERVICE: &str = "evolutio";
 
@@ -66,7 +67,6 @@ impl SecretStore {
             if let Ok(entry) = keyring::Entry::new(KEYCHAIN_SERVICE, &account)
                 && entry.set_password(&encoded).is_ok()
             {
-                // Remove any old file copy so the secret only lives in keychain.
                 let _ = self.delete_from_file(mind_id);
                 *self.backend.lock().unwrap() = SecretBackend::Keychain;
                 return Ok(SecretBackend::Keychain);
@@ -139,9 +139,7 @@ impl SecretStore {
         let mut map = self.read_file_map();
         map.insert(mind_id.to_string(), bound.clone());
         let bytes = serde_json::to_vec_pretty(&map).map_err(|e| e.to_string())?;
-        atomic_write(&self.file_path, &bytes)?;
-        restrict_file_permissions(&self.file_path);
-        Ok(())
+        atomic_write_private(&self.file_path, &bytes)
     }
 
     fn delete_from_file(&self, mind_id: &str) -> Result<(), String> {
@@ -152,11 +150,49 @@ impl SecretStore {
         let mut map = self.read_file_map();
         if map.remove(mind_id).is_some() {
             let bytes = serde_json::to_vec_pretty(&map).map_err(|e| e.to_string())?;
-            atomic_write(&self.file_path, &bytes)?;
-            restrict_file_permissions(&self.file_path);
+            atomic_write_private(&self.file_path, &bytes)?;
         }
         Ok(())
     }
+}
+
+/// Atomically writes a secret file with `0600` permissions set at creation time on Unix,
+/// so it is never briefly world-readable.
+fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("path has no parent: {}", path.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("create parent dir: {e}"))?;
+
+    let tmp_path = parent.join(format!(".secrets.tmp.{}", random_hex(6)));
+    let write_res: Result<(), String> = (|| {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("create private temp file: {e}"))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("write private temp file: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("sync private temp file: {e}"))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("rename private file: {e}"));
+    }
+    Ok(())
 }
 
 fn account_name(mind_id: &str) -> String {
@@ -179,12 +215,3 @@ fn probe_keychain_available() -> bool {
         Err(_) => false,
     }
 }
-
-#[cfg(unix)]
-fn restrict_file_permissions(path: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-fn restrict_file_permissions(_path: &std::path::Path) {}
