@@ -15,7 +15,7 @@ canvas{position:absolute;inset:0;width:100%;height:100%}
 </style>
 <div id="v"><canvas id="c"></canvas><div id="ui"></div></div>
 <script>
-const Q=new URLSearchParams(location.search), view=window.VIEW||Q.get('view')||'story';
+const Q=new URLSearchParams(location.search);let view=window.VIEW||Q.get('view')||'story';
 const V=document.getElementById('v'),C=document.getElementById('c'),ui=document.getElementById('ui');
 const gl=C.getContext('webgl2',{antialias:false,preserveDrawingBuffer:true});
 const hex=h=>[1,3,5].map(i=>parseInt(h.slice(i,i+2),16)/255);
@@ -95,7 +95,7 @@ let t0=0,light=null;const ease=x=>1-Math.pow(1-Math.min(1,Math.max(0,x)),3),calm
 function begin(){if(view!='story'||t0)return;t0=performance.now();ui.style.transition='opacity .4s';ui.style.opacity=0;const c=list[0],b={...c,id:.6,ph:2};list.push(b);
  setTimeout(()=>{const keep=view;view='world';scene();list.forEach(m=>{m.full=m.s;m.s=0;m.born=performance.now()+(calm?0:rnd()*2600)});list.unshift(c,b);[c,b].forEach(m=>m.bye=1);ui.style.color='var(--spec)';ui.className='';face();view=keep;ui.style.opacity=1},calm?300:2300)}
 V.addEventListener('click',begin);if(!window.STILL&&(Q.get('view')||'story')=='story')setTimeout(begin,window.AUTO||6000);
-function story(ms){if(!t0)return 0;const t=(ms-t0)/1000,d=ease((t-.1)/1.3);list.forEach(m=>{if(m.full)m.s=m.full*ease((ms-m.born)/900)});const[a,b]=list;a.x=W/2-52*d*(1+Math.max(0,t-1.4)*.25);b.x=W/2+50*d*(1+Math.max(0,t-1.4)*.25);a.y=H*.44-6*d;b.y=H*.44+12*d;a.s=46-5*d;b.s=46-7*d;return calm?ease(t/.6):ease((t-.7)/2.6)}
+function story(ms){if(!t0)return 0;const t=(ms-t0)/1000,d=ease((t-.1)/1.3);list.forEach(m=>{if(m.full)m.s=m.full*ease((ms-m.born)/900)});const[a,b]=list;a.x=W/2-52*d*(1+Math.max(0,t-1.4)*.25);b.x=W/2+50*d*(1+Math.max(0,t-1.4)*.25);a.y=H*.44-6*d;b.y=H*.44+12*d;const k=1-.62*ease((t-2)/2.4);a.s=(46-5*d)*k;b.s=(46-7*d)*k;return calm?ease(t/.6):ease((t-.7)/2.6)}
 const F=hex('#5B1033'),S=hex('#B9F3DA');
 function frame(ms){const T=ms/1000;n=0;light=view=='story'?story(ms):view=='blank'?0:view=='first'?.62:1;list.forEach(c=>draw(c,T));gl.bindFramebuffer(gl.FRAMEBUFFER,fb);gl.viewport(0,0,C.width,C.height);gl.enable(gl.DEPTH_TEST);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.useProgram(P1);gl.uniform2f(gl.getUniformLocation(P1,'R'),C.width,C.height);gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,vb);gl.bufferSubData(gl.ARRAY_BUFFER,0,buf,0,n*10);gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,n);
  gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.disable(gl.DEPTH_TEST);gl.useProgram(P2);const u=k=>gl.getUniformLocation(P2,k);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,tx[0]);gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,tx[1]);gl.uniform1i(u('A'),0);gl.uniform1i(u('B'),1);gl.activeTexture(gl.TEXTURE2);gl.bindTexture(gl.TEXTURE_2D,tx[2]);gl.uniform1i(u('G'),2);gl.uniform2f(u('R'),C.width,C.height);gl.uniform3fv(u('F'),F);gl.uniform3fv(u('S'),S);gl.uniform1f(u('T'),T%10);gl.uniform1f(u('light'),light);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);requestAnimationFrame(frame)}
