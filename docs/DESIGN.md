@@ -106,6 +106,6 @@ The game runs code written by an AI, so the kernel is the boundary:
 - Genome code runs in the webview with no network, no file access and no shell. It can reach only the kernel's small local API.
 - API keys live in the operating system's keychain. Genome code can never read them or change where they are sent.
 - The pages where minds, limits, recovery and core rebuilds are controlled belong to the kernel and are on a separate origin the game cannot read, script or frame.
-- AI use has limits the player can see, so a runaway game cannot run up a bill.
+- Every call to the AI counts toward one hourly limit the player can see and change, so a runaway game cannot run up a bill.
 - Rebuilding the core runs native code. It always asks, in the keeper, in plain words.
 - If the interface itself is broken by a change, the kernel notices within seconds and goes back. `Ctrl/Cmd+Shift+Backspace` always opens recovery, and so does starting with `--recover`.

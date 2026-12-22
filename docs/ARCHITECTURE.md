@@ -30,12 +30,15 @@ Workspace root `Cargo.toml` is at the repo root. Pure Rust dependencies are pref
 `evolutio serve` runs the same servers with no window and prints both links. Tests and browsers use this mode. `--data <dir>` overrides the data folder, `--recover` opens recovery, `--version` and `--self-test` exit.
 
 ### Origin rules
-- Each origin has its own random token per run, exchanged once for an HttpOnly, SameSite=Strict cookie. The two cookies have different names, because cookies ignore ports.
-- Reject any request whose Host is not exactly `127.0.0.1:<port>` for that listener, and any non-GET request whose Origin is not that same origin.
-- The play origin sends a CSP: `default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src 'self' data: blob:; frame-src 'self' blob:; form-action 'self'; base-uri 'self'; frame-ancestors 'self'`. No outside network.
+- The play origin is `http://127.0.0.1:<port>`. The keeper is `http://localhost:<port>`, a different host, so play cookies can neither reach it nor flood it.
+- The play origin has a random token per run, exchanged once for an HttpOnly, SameSite=Strict cookie. The keeper uses **no cookies**: its pages are static and hold nothing private, its token arrives in the URL fragment, and every keeper API call carries the token in a header.
+- Reject any request whose Host is not exactly the listener's own, and any non-GET request whose Origin is not that same origin.
+- The play origin sends a CSP: `default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src 'self' data: blob:; frame-src 'self' blob:; form-action 'self'; base-uri 'self'; frame-ancestors 'self'`. **No response of any kind leaves without it**, including errors made by the HTTP library. Requests for service worker scripts are refused.
 - The keeper sends `frame-ancestors 'none'`, a strict CSP, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. Its token is never present in anything the play origin can read.
-- The native window refuses navigation to anything except these two origins. External links open in the system browser only from keeper pages.
-- In the window, `POST /api/keeper {page}` makes the *kernel* navigate the window to the keeper, and the keeper's Done button returns to the game. In `serve` mode it answers `{opened:false}` and the frame tells the player to use the link in the terminal.
+- The native window keeps no browser storage between runs (evo.save is the only persistence), sends all traffic that is not loopback to a proxy that refuses it where the platform allows, and refuses navigation to anything except these two origins. Outside links open only through an authenticated keeper API call, from a fixed list of addresses built into the kernel or typed by the player on that page.
+- In the window, `POST /api/keeper {page}` makes the *kernel* navigate the window to the keeper, and the keeper's Done button returns to the game. In `serve` mode it answers `{opened:false}` and the frame tells the player to use the link in the terminal. `serve` is for development and says so: a browser tab cannot be stopped from leaving the page.
+- The recovery shortcut is handled by the native window, not by page script, and works while a page is stuck.
+- **A stuck page.** The game, the frame and a trial share a thread. If heartbeats stop, the kernel destroys the webview and makes a new one on the last good version. In `serve` it can only say so in the terminal.
 
 ## Store
 
@@ -55,20 +58,24 @@ cores/             rebuilt kernels
 
 A **life**: `{id, parent, wish, title, note, by, at, tree:{path:sha256}, fate, litter?}`. `by` is `first`, `hand`, `seed` or a mind's name. `fate` is `born`, `sibling` (an unchosen litter member) or `stillborn` (failed, kept for diagnosis and hidden by default). A life is never rewritten. Going back sets `current` to that life, and the next wish grows from it, so the lineage is a tree.
 
-Writes survive a crash at any point: write to a temporary file, flush, rename. On start, repair a torn last line of `lives.jsonl`.
+Writes survive a crash or a full disk at any point: write to a temporary file, flush, rename, and remove the temporary file on failure. Contents first, `current` last. A damaged line in `lives.jsonl` is skipped and reported, never a reason to drop later lines, and a copy is kept before any repair. Starting needs no write to succeed. One process at a time holds the folder's lock; a second launch says the game is already open.
 
-Hand edits: a watcher on `genome/` waits 400 ms after the last change, tries the result exactly as for a wish, then records it with `by: hand`. If it fails, the files are left as the person wrote them, the running game does not change, and the reason is shown.
+A save belongs to the version that made it. Every save names its life, saves from candidates are refused, only ids of known lives are accepted, and the previous save is kept. Saves may be up to 64 MiB.
+
+`genome/` is never written over while it holds something unrecorded. Whatever is there is first kept as a version (`fate: kept` when it did not pass its trial).
+
+Hand edits: a watcher on `genome/` waits 400 ms after the last change, tries the result exactly as for a wish, then records it with `by: hand`. If it fails, the files are left as the person wrote them, the running game does not change, and the reason is shown. Changes made while the game was closed are found at start. If the current life moved during a hand trial, the edit is applied on top of the new life and tried again. Dotfiles, editor backups and system files are ignored.
 
 ## A wish, step by step
 
 1. `POST /api/wish {text, litter: 1|3}` returns `{wish}`. One wish runs at a time. A second is queued.
-2. The kernel makes a candidate per litter member in `nursery/` from the current life.
+2. The kernel makes a candidate per litter member in `nursery/` from the current life. Litter members grow at the same time; their trials take turns.
 3. It builds the prompt from `mind/*.md`, `memory/player.md`, the file list, laws, world summary, recent lineage and the wish, and calls the mind.
-4. It reads the reply as a stream, carries out the actions in order, and answers with their results as the next message. This repeats until `<done>`, a limit, or stop.
-5. **Trial.** On `<try/>` and always at `<done>`, the frame loads the candidate in an off-screen iframe at `/at/<candidate>/game/`, with a copy of the current save. The probe reports errors, promise rejections, console errors, frames drawn, and a portrait. A candidate lives if it stays free of errors and draws frames for 3 seconds. Failures go back to the mind, at most 4 times.
+4. It reads the reply as a stream, carries out the actions in order, and answers with their results as the next message. If any action in a reply failed, a `<done>` or `<try/>` in the same reply is ignored and the results go back. This repeats until `<done>`, a limit, or stop.
+5. **Trial.** On `<try/>` and always at `<done>`, the frame loads the candidate in an off-screen iframe at `/at/<candidate>/game/`, with a copy of the current save. The probe reports errors, promise rejections, console errors, anything that failed to load, frames drawn, whether anything is visible, page visibility, and a portrait. A candidate lives if it stays free of errors and shows something for 3 seconds. Failures go back to the mind, at most 4 times. If the window is hidden, the trial waits and the player is told; that is not a failure. A trial that stops the page is a stuck page (above): the wish fails and the mind is not asked again.
    A candidate that changed `frame/` or `bridge/` also has its frame tried in the same way.
 6. **Birth.** The candidate becomes a life, `current` moves, the running game is asked to save, and the new version loads that save. For a litter, birth waits for the player's choice.
-7. After a birth that touched `frame/` or `bridge/`, the frame must report itself alive within 8 seconds, or the kernel returns to the previous life and says so.
+7. After a birth that touched `frame/` or `bridge/`, the frame must report itself alive within 8 seconds, or the kernel returns to the previous life, reloads the window itself, and says so. The unproven version and the one before it are written to disk, so this also holds after a restart.
 
 If no frame is connected, the trial is impossible. The wish fails with a clear message. Never skip a trial silently.
 
@@ -101,7 +108,7 @@ replacement
 ```
 
 - Paths are relative to the genome, normalised, and may not leave it. Refuse symlinks, absolute paths, `..`, drive letters and Windows device names.
-- `vendor` fetches from the jsDelivr npm mirror only, by exact version, through the kernel, with a size cap. It is the only way outside code enters.
+- `vendor` fetches from the jsDelivr npm mirror only, by exact version, through the kernel, with a size cap and a time limit. `%` is refused in paths. It is the only way outside code enters.
 - `build` compiles `core/`. It needs permission in the keeper.
 - Unknown or malformed tags produce a helpful error for the mind, never a crash and never a partial write.
 - Reads are capped in size, with a way to ask for a line range (`lines="1-200"`).
@@ -121,14 +128,17 @@ A mind is one of these kinds. All expose the same thing: messages in, streamed t
 - Keys go to the OS keychain. If there is none, use a file readable only by the user and say so on the page. Keys never appear in logs, errors, the play origin or the genome.
 - A key is bound to its base URL. Changing the URL clears the key. Only keeper pages can add, change or select minds.
 - `command` minds run directly with an argument list, never through a shell, in an empty temporary folder, with a timeout. Presets must disable the tool's own file editing and shell use where it offers a way to.
-- **Limits**, set in the keeper: rounds per wish (default 24), wishes started by game code per hour (default 0), in-game `ask` calls per hour (default 60) and characters per call.
+- **Limits**, set in the keeper and enforced by the kernel for everyone, because the frame and the game share an origin and the kernel cannot tell who asked: calls to the mind per hour, of any kind (default 200), rounds per wish (default 24), in-game `ask` calls per hour (default 60), and characters per call. When a limit is reached the player is told which one and where to change it.
+- A reply has a size limit and an idle time limit. Errors sent mid-stream, refusals and blocks are errors with a sentence the player can act on. A reply cut off by an output limit is never applied past the last whole action, and the mind is told it was cut off. No redirects.
+- A preset for a command-line tool is offered only if its shell, file and outside tools are shown to be off with the exact arguments saved. Arguments are always a list.
 
 ## Play API
 
 All JSON under `/api/`, events on `GET /api/events` (server-sent).
 
 ```
-GET  /api/status                 {version, life, mind:{name}|null, wish|null, limits, mode}
+GET  /api/status                 {version, life, mind:{name}|null, wish|null, limits, mode}. wish includes its phase, any
+                                 pending question and any litter waiting, so a reloaded frame can carry on
 POST /api/wish                   {text, litter}           -> {wish}
 POST /api/wish/stop              {wish}
 POST /api/wish/answer            {wish, text}
@@ -137,7 +147,7 @@ GET  /api/lives                  [life without tree]
 POST /api/return                 {life}
 GET  /api/portrait/<life>
 GET  /api/save                   latest save for the current life, or its nearest ancestor (bytes)
-PUT  /api/save                   bytes
+PUT  /api/save?life=<id>         bytes
 POST /api/ask                    {system?, prompt} -> streamed text (in-game use of the mind)
 POST /api/keeper                 {page: "minds"|"limits"|"recovery"|"seeds"|"core"}
 POST /api/probe                  probe reports
