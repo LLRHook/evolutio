@@ -1,19 +1,20 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::WindowBuilder;
+use tao::window::{Window, WindowBuilder};
 #[cfg(target_os = "linux")]
 use wry::WebViewBuilderExtUnix;
-use wry::{NewWindowResponse, WebViewBuilder};
+use wry::{NewWindowResponse, ProxyConfig, ProxyEndpoint, WebView, WebViewBuilder};
 
 use crate::{AppState, WindowController};
 
 #[derive(Debug, Clone)]
 pub enum WindowCommand {
     Navigate(String),
+    Recreate(String),
     OpenExternal(String),
 }
 
@@ -30,6 +31,10 @@ impl WindowController for NativeWindowController {
         self.proxy.send_event(WindowCommand::Navigate(url)).is_ok()
     }
 
+    fn recreate_play_url(&self, url: String) -> bool {
+        self.proxy.send_event(WindowCommand::Recreate(url)).is_ok()
+    }
+
     fn open_external_url(&self, url: String) -> bool {
         self.proxy
             .send_event(WindowCommand::OpenExternal(url))
@@ -37,22 +42,19 @@ impl WindowController for NativeWindowController {
     }
 }
 
-const RECOVERY_SHORTCUT_SCRIPT: &str = r#"(function () {
-  window.addEventListener("keydown", function (e) {
-    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === "Backspace") {
-      e.preventDefault();
-      if (window.ipc && typeof window.ipc.postMessage === "function") {
-        window.ipc.postMessage("recover");
-      }
-    }
-  }, true);
-})();"#;
+pub struct NativeBootInfo {
+    pub state: Arc<AppState>,
+    pub play_url: String,
+    pub recovery_url: String,
+    pub proxy_port: Option<u16>,
+    pub data_dir: PathBuf,
+    pub on_close_save: Box<dyn Fn() + Send + 'static>,
+}
 
 /// Runs the native tao + wry event loop on the main thread.
-/// Must be called on the main thread.
 pub fn run_native_window<F>(initial_recover: bool, boot_servers: F) -> Result<(), String>
 where
-    F: FnOnce(Arc<dyn WindowController>) -> Result<(Arc<AppState>, String, String), String>,
+    F: FnOnce(Arc<dyn WindowController>) -> Result<NativeBootInfo, String>,
 {
     let event_loop = EventLoopBuilder::<WindowCommand>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -60,17 +62,19 @@ where
         proxy: proxy.clone(),
     });
 
-    let (state, play_url, recovery_url) = boot_servers(controller)?;
-
+    let boot = boot_servers(controller)?;
+    let state = boot.state;
     let play_origin = state.play_guard.expected_origin();
     let keeper_origin = state.keeper_guard.expected_origin();
-    let initial_url = if initial_recover {
-        recovery_url
-    } else {
-        play_url
-    };
+    let proxy_port = boot.proxy_port;
+    let data_dir = boot.data_dir;
+    let on_close_save = boot.on_close_save;
 
-    let on_keeper = Arc::new(AtomicBool::new(initial_recover));
+    let initial_url = if initial_recover {
+        boot.recovery_url
+    } else {
+        boot.play_url
+    };
 
     let window = WindowBuilder::new()
         .with_title("Evolutio")
@@ -78,51 +82,112 @@ where
         .build(&event_loop)
         .map_err(|e| format!("failed creating window: {e}"))?;
 
-    let nav_play_origin = play_origin.clone();
-    let nav_keeper_origin = keeper_origin.clone();
-    let nav_on_keeper = on_keeper.clone();
-    let nav_proxy = proxy.clone();
+    // B17: Handle Ctrl/Cmd+Shift+Backspace natively outside the webview process so it works
+    // when the inner game iframe has focus AND while the page is stuck in an endless loop.
+    #[cfg(target_os = "linux")]
+    install_linux_recovery_shortcut(&window, state.clone(), proxy.clone());
 
-    let new_win_on_keeper = on_keeper.clone();
-    let new_win_proxy = proxy.clone();
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let _native_menu = install_native_menu(&window, state.clone(), proxy.clone());
 
-    let ipc_state = state.clone();
-    let ipc_proxy = proxy.clone();
+    let mut webview: Option<WebView> = Some(create_webview(
+        &window,
+        &initial_url,
+        &play_origin,
+        &keeper_origin,
+        proxy_port,
+        &data_dir,
+    )?);
 
-    let builder = WebViewBuilder::new()
-        .with_url(&initial_url)
-        .with_initialization_script(RECOVERY_SHORTCUT_SCRIPT)
-        .with_navigation_handler(move |url: String| {
-            if is_origin_url(&url, &nav_play_origin) {
-                nav_on_keeper.store(false, Ordering::Relaxed);
-                return true;
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+
+        match event {
+            Event::UserEvent(WindowCommand::Navigate(url)) => {
+                if let Some(ref wv) = webview
+                    && let Err(e) = wv.load_url(&url)
+                {
+                    tracing::warn!("webview navigation failed: {e}");
+                }
             }
-            if is_origin_url(&url, &nav_keeper_origin) {
-                nav_on_keeper.store(true, Ordering::Relaxed);
-                return true;
+            Event::UserEvent(WindowCommand::Recreate(url)) => {
+                tracing::info!("recreating native webview");
+                // B3 / B5 / B17: Destroy the stuck/broken webview process and create a fresh one.
+                drop(webview.take());
+                #[cfg(target_os = "linux")]
+                clear_linux_vbox(&window);
+                match create_webview(
+                    &window,
+                    &url,
+                    &play_origin,
+                    &keeper_origin,
+                    proxy_port,
+                    &data_dir,
+                ) {
+                    Ok(new_wv) => {
+                        webview = Some(new_wv);
+                        #[cfg(target_os = "linux")]
+                        show_linux_vbox(&window);
+                    }
+                    Err(e) => {
+                        tracing::error!("failed recreating webview: {e}");
+                    }
+                }
             }
-            // External links may open in the system browser only from keeper pages.
-            if nav_on_keeper.load(Ordering::Relaxed)
-                && (url.starts_with("https://") || url.starts_with("http://"))
-            {
-                let _ = nav_proxy.send_event(WindowCommand::OpenExternal(url));
+            Event::UserEvent(WindowCommand::OpenExternal(url)) => {
+                let _ = open::that(url);
             }
-            false
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                (on_close_save)();
+                *control_flow = ControlFlow::Exit;
+            }
+            _ => {}
+        }
+    });
+}
+
+fn create_webview(
+    window: &Window,
+    url: &str,
+    play_origin: &str,
+    keeper_origin: &str,
+    proxy_port: Option<u16>,
+    data_dir: &Path,
+) -> Result<WebView, String> {
+    let nav_play = play_origin.to_string();
+    let nav_keeper = keeper_origin.to_string();
+
+    #[cfg(target_os = "windows")]
+    let mut web_context = wry::WebContext::new(Some(data_dir.join("webview")));
+    #[cfg(not(target_os = "windows"))]
+    let _ = data_dir;
+
+    #[cfg(target_os = "windows")]
+    let mut builder = WebViewBuilder::new_with_web_context(&mut web_context);
+    #[cfg(not(target_os = "windows"))]
+    let mut builder = WebViewBuilder::new();
+
+    // B15 / B18: Keep zero browser storage between runs (evo.save is the only persistence).
+    builder = builder.with_incognito(true);
+
+    // B15: Route non-loopback traffic through our local refusing proxy where wry supports it.
+    if let Some(port) = proxy_port {
+        builder = builder.with_proxy_config(ProxyConfig::Http(ProxyEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: port.to_string(),
+        }));
+    }
+
+    // B16: Navigation handler allows ONLY play or keeper origins; never opens external links!
+    builder = builder
+        .with_url(url)
+        .with_navigation_handler(move |target: String| {
+            is_origin_url(&target, &nav_play) || is_origin_url(&target, &nav_keeper)
         })
-        .with_new_window_req_handler(move |url: String, _features| {
-            if new_win_on_keeper.load(Ordering::Relaxed)
-                && (url.starts_with("https://") || url.starts_with("http://"))
-            {
-                let _ = new_win_proxy.send_event(WindowCommand::OpenExternal(url));
-            }
-            NewWindowResponse::Deny
-        })
-        .with_ipc_handler(move |req| {
-            if req.body().trim() == "recover" {
-                let url = ipc_state.keeper_auth_url("recovery");
-                let _ = ipc_proxy.send_event(WindowCommand::Navigate(url));
-            }
-        });
+        .with_new_window_req_handler(|_target: String, _features| NewWindowResponse::Deny);
 
     #[cfg(target_os = "linux")]
     let webview = {
@@ -137,35 +202,124 @@ where
 
     #[cfg(not(target_os = "linux"))]
     let webview = builder
-        .build(&window)
+        .build(window)
         .map_err(|e| format!("failed creating webview: {e}"))?;
 
-    let ev_keeper_origin = keeper_origin;
-    let ev_on_keeper = on_keeper;
+    Ok(webview)
+}
 
-    event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
+#[cfg(target_os = "linux")]
+fn install_linux_recovery_shortcut(
+    window: &Window,
+    state: Arc<AppState>,
+    proxy: EventLoopProxy<WindowCommand>,
+) {
+    use gtk::gdk::{ModifierType, keys};
+    use gtk::glib::Propagation;
+    use gtk::prelude::WidgetExt;
+    use tao::platform::unix::WindowExtUnix;
 
-        match event {
-            Event::UserEvent(WindowCommand::Navigate(url)) => {
-                let is_k = is_origin_url(&url, &ev_keeper_origin);
-                ev_on_keeper.store(is_k, Ordering::Relaxed);
-                if let Err(e) = webview.load_url(&url) {
-                    tracing::warn!("webview navigation failed: {e}");
-                }
-            }
-            Event::UserEvent(WindowCommand::OpenExternal(url)) => {
-                let _ = open::that(url);
-            }
-            Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
-            } => {
-                *control_flow = ControlFlow::Exit;
-            }
-            _ => {}
+    let gtk_win = window.gtk_window();
+    gtk_win.connect_key_press_event(move |_, ev| {
+        let mods = ev.state();
+        let has_ctrl_shift =
+            mods.contains(ModifierType::CONTROL_MASK) && mods.contains(ModifierType::SHIFT_MASK);
+        if has_ctrl_shift && ev.keyval() == keys::constants::BackSpace {
+            tracing::info!("native recovery shortcut triggered");
+            let url = state.keeper_page_url("recovery");
+            let _ = proxy.send_event(WindowCommand::Recreate(url));
+            return Propagation::Stop;
         }
+        Propagation::Proceed
     });
+}
+
+#[cfg(target_os = "linux")]
+fn clear_linux_vbox(window: &Window) {
+    use gtk::prelude::ContainerExt;
+    use tao::platform::unix::WindowExtUnix;
+    if let Some(vbox) = window.default_vbox() {
+        for child in vbox.children() {
+            vbox.remove(&child);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn show_linux_vbox(window: &Window) {
+    use gtk::prelude::WidgetExt;
+    use tao::platform::unix::WindowExtUnix;
+    if let Some(vbox) = window.default_vbox() {
+        vbox.show_all();
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn install_native_menu(
+    window: &Window,
+    state: Arc<AppState>,
+    proxy: EventLoopProxy<WindowCommand>,
+) -> Option<muda::Menu> {
+    #[cfg(target_os = "macos")]
+    use muda::PredefinedMenuItem;
+    use muda::accelerator::{Accelerator, Code, Modifiers};
+    use muda::{Menu, MenuEvent, MenuId, MenuItem, Submenu};
+
+    let menu = Menu::new();
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_menu = Submenu::new("Evolutio", true);
+        let _ = app_menu.append(&PredefinedMenuItem::quit(None));
+        let _ = menu.append(&app_menu);
+
+        // macOS Edit menu so Cmd+C / Cmd+V / Cmd+X / Cmd+A work in keeper input fields.
+        let edit_menu = Submenu::new("Edit", true);
+        let _ = edit_menu.append_items(&[
+            &PredefinedMenuItem::undo(None),
+            &PredefinedMenuItem::redo(None),
+            &PredefinedMenuItem::separator(),
+            &PredefinedMenuItem::cut(None),
+            &PredefinedMenuItem::copy(None),
+            &PredefinedMenuItem::paste(None),
+            &PredefinedMenuItem::select_all(None),
+        ]);
+        let _ = menu.append(&edit_menu);
+    }
+
+    let recover_id = MenuId::new("evolutio-recover");
+    #[cfg(target_os = "macos")]
+    let accel = Accelerator::new(Modifiers::SUPER | Modifiers::SHIFT, Code::Backspace);
+    #[cfg(target_os = "windows")]
+    let accel = Accelerator::new(Modifiers::CONTROL | Modifiers::SHIFT, Code::Backspace);
+
+    let recover_item = MenuItem::with_id(recover_id.clone(), "Recovery", true, Some(accel));
+    let tools_menu = Submenu::new("Keeper", true);
+    let _ = tools_menu.append(&recover_item);
+    let _ = menu.append(&tools_menu);
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = window;
+        menu.init_for_nsapp();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use tao::platform::windows::WindowExtWindows;
+        unsafe {
+            let _ = menu.init_for_hwnd(window.hwnd());
+        }
+    }
+
+    MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| {
+        if ev.id == recover_id {
+            tracing::info!("native recovery shortcut triggered");
+            let url = state.keeper_page_url("recovery");
+            let _ = proxy.send_event(WindowCommand::Recreate(url));
+        }
+    })));
+
+    Some(menu)
 }
 
 fn is_origin_url(url: &str, origin: &str) -> bool {

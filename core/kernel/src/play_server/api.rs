@@ -1,0 +1,486 @@
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use futures_util::Stream;
+use serde::Deserialize;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
+
+use crate::AppState;
+use crate::minds::{ChatMessage, MessageRole, MindRequest, stream_mind_with_limits};
+use crate::wish::{
+    ProbeReport, answer_wish, choose_litter, deliver_probe_report, enqueue_wish,
+    notify_save_completed, request_save_before_transition, stop_wish,
+};
+
+pub async fn api_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let (life, limits, mind) = {
+        let store = state.store.lock().unwrap();
+        let life = store.current_life_id().to_string();
+        let limits = store.load_limits().unwrap_or_default();
+        let minds = store.load_minds().unwrap_or_default();
+        let active_mind = minds.active.as_deref().and_then(|id| {
+            minds
+                .minds
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| serde_json::json!({"name": m.name}))
+        });
+        (life, limits, active_mind)
+    };
+    let wish = {
+        let coord = state.wish_coord.lock().await;
+        coord.active.clone()
+    };
+    Json(serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "life": life,
+        "frameGeneration": state.frame_generation(),
+        "mind": mind,
+        "wish": wish,
+        "limits": limits,
+        "mode": state.mode,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct WishBody {
+    text: String,
+    #[serde(default = "default_litter")]
+    litter: u8,
+}
+
+fn default_litter() -> u8 {
+    1
+}
+
+pub async fn api_wish(State(state): State<Arc<AppState>>, Json(body): Json<WishBody>) -> Response {
+    let text = body.text.trim().to_string();
+    if text.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "Wish text must not be empty."})),
+        )
+            .into_response();
+    }
+
+    // B13: Unified hourly mind-call limit enforced for everyone regardless of caller.
+    let limit = {
+        let store = state.store.lock().unwrap();
+        store.load_limits().unwrap_or_default().mind_calls_per_hour
+    };
+    let has_budget = {
+        let mut rl = state.rate_limits.lock().unwrap();
+        rl.has_mind_call_budget(limit)
+    };
+    if !has_budget {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": format!("Reached the hourly limit of {limit} mind calls. You can change this limit in Keeper -> Limits.")
+            })),
+        )
+            .into_response();
+    }
+
+    let id = enqueue_wish(&state, text, body.litter).await;
+    Json(serde_json::json!({"wish": id})).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct WishIdBody {
+    #[serde(default)]
+    wish: String,
+}
+
+pub async fn api_wish_stop(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<WishIdBody>,
+) -> Json<serde_json::Value> {
+    let stopped = stop_wish(&state, &body.wish).await;
+    Json(serde_json::json!({"stopped": stopped}))
+}
+
+#[derive(Deserialize)]
+pub struct WishAnswerBody {
+    #[serde(default)]
+    wish: String,
+    text: String,
+}
+
+pub async fn api_wish_answer(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<WishAnswerBody>,
+) -> Response {
+    match answer_wish(&state, &body.wish, body.text).await {
+        Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ChooseBody {
+    #[serde(default)]
+    wish: String,
+    life: String,
+}
+
+pub async fn api_choose(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ChooseBody>,
+) -> Response {
+    match choose_litter(&state, &body.wish, body.life).await {
+        Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e})),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn api_lives(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let summaries = {
+        let store = state.store.lock().unwrap();
+        store.list_summaries()
+    };
+    Json(serde_json::json!(summaries))
+}
+
+#[derive(Deserialize)]
+pub struct ReturnBody {
+    life: String,
+}
+
+pub async fn api_return(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ReturnBody>,
+) -> Response {
+    request_save_before_transition(&state).await;
+    let res = {
+        let mut store = state.store.lock().unwrap();
+        store.clear_pending_watchdog();
+        store.set_current_life(&body.life, true)
+    };
+    match res {
+        Ok(()) => {
+            state.bump_frame_generation();
+            state.emit(
+                "returned",
+                serde_json::json!({
+                    "life": body.life,
+                    "reloadFrame": true
+                }),
+            );
+            Json(serde_json::json!({"ok": true, "life": body.life})).into_response()
+        }
+        Err(e) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn api_portrait(
+    State(state): State<Arc<AppState>>,
+    Path(life): Path<String>,
+) -> Response {
+    let res = {
+        let store = state.store.lock().unwrap();
+        store.load_portrait(&life)
+    };
+    match res {
+        Ok(Some((bytes, mime))) => (
+            [(header::CONTENT_TYPE, HeaderValue::from_static(mime))],
+            bytes,
+        )
+            .into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "No portrait.").into_response(),
+        Err(_) => (StatusCode::BAD_REQUEST, "Invalid life id.").into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SaveQuery {
+    #[serde(default)]
+    life: Option<String>,
+}
+
+/// B14: Only accepts ids of known lives; rejects traversal, absolute paths, and UNC paths.
+pub async fn api_save_get(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SaveQuery>,
+) -> Response {
+    let res = {
+        let store = state.store.lock().unwrap();
+        let target = match q.life {
+            Some(ref id) if !store.has_life(id) => {
+                return (StatusCode::BAD_REQUEST, "Unknown life id.").into_response();
+            }
+            Some(id) => id,
+            None => store.current_life_id().to_string(),
+        };
+        store.load_world_state(&target)
+    };
+    match res {
+        Ok(Some(bytes)) => (
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            )],
+            bytes,
+        )
+            .into_response(),
+        Ok(None) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+/// B6: Every save names its life (`?life=<id>`), saves from candidates are refused,
+/// and saves up to 64 MiB are accepted while keeping the previous save.
+pub async fn api_save_put(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<SaveQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    // Refuse saves sent from trial candidate iframes (/at/<candidate>/...).
+    if let Some(referer) = headers.get(header::REFERER).and_then(|v| v.to_str().ok())
+        && referer.contains("/at/")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            "Trial candidates cannot overwrite live saves.",
+        )
+            .into_response();
+    }
+
+    let Some(life_id) = q.life.filter(|s| !s.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Save requests must specify ?life=<id>.",
+        )
+            .into_response();
+    };
+
+    if body.len() > 64 * 1024 * 1024 {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "Save exceeds 64 MiB limit.").into_response();
+    }
+
+    let (res, is_current) = {
+        let store = state.store.lock().unwrap();
+        if !store.has_life(&life_id) {
+            return (StatusCode::BAD_REQUEST, "Unknown life id.").into_response();
+        }
+        let is_cur = store.current_life_id() == life_id;
+        (store.save_world_state(&life_id, &body), is_cur)
+    };
+
+    if is_current {
+        notify_save_completed(&state).await;
+    }
+
+    match res {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct AskBody {
+    #[serde(default)]
+    system: String,
+    prompt: String,
+}
+
+pub async fn api_ask(State(state): State<Arc<AppState>>, Json(body): Json<AskBody>) -> Response {
+    let limits = {
+        let store = state.store.lock().unwrap();
+        store.load_limits().unwrap_or_default()
+    };
+
+    if body.prompt.chars().count() + body.system.chars().count() > limits.ask_max_chars {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Prompt exceeds the {} character limit. You can change this in Keeper -> Limits.", limits.ask_max_chars)
+            })),
+        )
+            .into_response();
+    }
+
+    let rl_res = {
+        let mut rl = state.rate_limits.lock().unwrap();
+        rl.try_consume_ask(limits.ask_per_hour, limits.mind_calls_per_hour)
+    };
+    if let Err(which) = rl_res {
+        let msg = if which == "ask" {
+            format!(
+                "Reached the hourly limit of {} in-game questions. You can change this in Keeper -> Limits.",
+                limits.ask_per_hour
+            )
+        } else {
+            format!(
+                "Reached the hourly limit of {} mind calls. You can change this in Keeper -> Limits.",
+                limits.mind_calls_per_hour
+            )
+        };
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({"error": msg})),
+        )
+            .into_response();
+    }
+
+    let Some((cfg, api_key)) = state.active_mind() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "No mind is connected."})),
+        )
+            .into_response();
+    };
+
+    let (chunk_tx, chunk_rx) = mpsc::channel::<String>(32);
+    let client = state.http_client.clone();
+    let mut sl = state.mind_limits;
+    sl.command_timeout = Duration::from_secs(limits.command_timeout_secs.max(1));
+    let req = MindRequest {
+        system: body.system,
+        messages: vec![ChatMessage {
+            role: MessageRole::User,
+            content: body.prompt,
+        }],
+    };
+    tokio::spawn(async move {
+        let _ = stream_mind_with_limits(
+            &client,
+            &cfg,
+            api_key.as_deref(),
+            &req,
+            sl,
+            CancellationToken::new(),
+            chunk_tx,
+        )
+        .await;
+    });
+
+    let stream = ReceiverStream::new(chunk_rx);
+    let byte_stream = tokio_stream::StreamExt::map(stream, Ok::<String, Infallible>);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Body::from_stream(byte_stream))
+        .unwrap()
+}
+
+#[derive(Deserialize)]
+pub struct KeeperBody {
+    #[serde(default = "default_keeper_page")]
+    page: String,
+}
+
+fn default_keeper_page() -> String {
+    "minds".to_string()
+}
+
+pub async fn api_keeper(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<KeeperBody>,
+) -> Json<serde_json::Value> {
+    if state.mode == crate::RunMode::Window {
+        request_save_before_transition(&state).await;
+    }
+    let url = state.keeper_page_url(&body.page);
+    let opened = state.window_control.open_keeper_url(url);
+    Json(serde_json::json!({"opened": opened}))
+}
+
+pub async fn api_probe(
+    State(state): State<Arc<AppState>>,
+    Json(report): Json<ProbeReport>,
+) -> Json<serde_json::Value> {
+    deliver_probe_report(&state, report).await;
+    Json(serde_json::json!({"ok": true}))
+}
+
+#[derive(Deserialize, Default)]
+struct AliveBody {
+    #[serde(default)]
+    life: Option<String>,
+}
+
+pub async fn api_alive(
+    State(state): State<Arc<AppState>>,
+    body: axum::body::Bytes,
+) -> Json<serde_json::Value> {
+    let parsed: AliveBody = serde_json::from_slice(&body).unwrap_or_default();
+    state.record_frame_alive(parsed.life.as_deref());
+    tracing::info!(
+        life = parsed.life.as_deref().unwrap_or(""),
+        "frame heartbeat received"
+    );
+    Json(serde_json::json!({"ok": true}))
+}
+
+struct SseClientGuard {
+    state: Arc<AppState>,
+}
+
+impl Drop for SseClientGuard {
+    fn drop(&mut self) {
+        self.state.sse_clients.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub async fn api_events(
+    State(state): State<Arc<AppState>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    state.sse_clients.fetch_add(1, Ordering::Relaxed);
+    let mut rx = state.events_tx.subscribe();
+    let guard = SseClientGuard {
+        state: state.clone(),
+    };
+
+    let (tx, out_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+    tokio::spawn(async move {
+        let _keep_guard = guard;
+        let initial = {
+            let store = state.store.lock().unwrap();
+            serde_json::json!({
+                "life": store.current_life_id(),
+                "frameGeneration": state.frame_generation()
+            })
+        };
+        let _ = tx
+            .send(Ok(Event::default()
+                .event("status")
+                .data(initial.to_string())))
+            .await;
+
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let event = Event::default().event(ev.event).data(ev.data.to_string());
+                    if tx.send(Ok(event)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    Sse::new(ReceiverStream::new(out_rx))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}

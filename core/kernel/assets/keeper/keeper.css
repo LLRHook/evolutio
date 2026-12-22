@@ -254,12 +254,16 @@ input[type="text"],
 input[type="password"],
 input[type="url"],
 input[type="number"],
+textarea,
 select {
   border: none;
   border-radius: 14px;
   padding: 0.65rem 0.9rem;
   background: var(--wash);
   width: 100%;
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
 }
 
 input[type="checkbox"] {

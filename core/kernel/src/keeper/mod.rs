@@ -1,0 +1,104 @@
+mod api;
+mod pages;
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+
+use crate::AppState;
+use crate::security::OriginGuard;
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let api_router = Router::new()
+        .route("/done", post(api::api_done))
+        .route("/open-external", post(api::api_open_external))
+        .route("/minds", get(api::api_minds_list))
+        .route("/minds/discover", get(api::api_minds_discover))
+        .route("/minds/models", post(api::api_minds_models))
+        .route("/minds/add", post(api::api_minds_add))
+        .route("/minds/update", post(api::api_minds_update))
+        .route("/minds/select", post(api::api_minds_select))
+        .route("/minds/remove", post(api::api_minds_remove))
+        .route("/minds/test", post(api::api_minds_test))
+        .route(
+            "/limits",
+            get(api::api_limits_get).post(api::api_limits_set),
+        )
+        .route("/recovery", get(api::api_recovery_list))
+        .route("/recovery/return", post(api::api_recovery_return))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            keeper_api_auth_middleware,
+        ));
+
+    Router::new()
+        .route("/", get(|| async { Redirect::to("/minds") }))
+        .route("/keeper.css", get(pages::serve_css))
+        .route("/keeper.js", get(pages::serve_js))
+        .route("/fonts/FamiljenGrotesk.woff2", get(pages::serve_font))
+        .route("/fonts/OFL.txt", get(pages::serve_font_license))
+        .route("/minds", get(pages::page_minds))
+        .route("/limits", get(pages::page_limits))
+        .route("/recovery", get(pages::page_recovery))
+        .route("/seeds", get(pages::page_seeds))
+        .route("/core", get(pages::page_core))
+        .nest("/api", api_router)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            keeper_security_middleware,
+        ))
+        .with_state(state)
+}
+
+/// Applies strict Host, Origin, Service-Worker refusal, and security headers to every keeper route.
+/// Static pages hold no private data and use ZERO cookies (B18).
+async fn keeper_security_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let guard = &state.keeper_guard;
+
+    if !guard.verify_host(req.headers()) {
+        let mut resp = (StatusCode::FORBIDDEN, "Forbidden host.").into_response();
+        guard.apply_security_headers(resp.headers_mut());
+        return resp;
+    }
+
+    if !guard.verify_origin(req.method(), req.headers()) {
+        let mut resp = (StatusCode::FORBIDDEN, "Forbidden origin.").into_response();
+        guard.apply_security_headers(resp.headers_mut());
+        return resp;
+    }
+
+    if OriginGuard::is_service_worker_request(req.headers()) {
+        let mut resp = (StatusCode::FORBIDDEN, "Service workers are not allowed.").into_response();
+        guard.apply_security_headers(resp.headers_mut());
+        return resp;
+    }
+
+    let mut resp = next.run(req).await;
+    guard.apply_security_headers(resp.headers_mut());
+    resp
+}
+
+/// Enforces the `X-Evolutio-Keeper` header token on every keeper `/api/*` endpoint.
+async fn keeper_api_auth_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !state.keeper_guard.verify_keeper_header(req.headers()) {
+        let mut resp = (StatusCode::UNAUTHORIZED, "Keeper token required.").into_response();
+        state
+            .keeper_guard
+            .apply_security_headers(resp.headers_mut());
+        return resp;
+    }
+    next.run(req).await
+}

@@ -1,9 +1,11 @@
+pub mod csp_stream;
 pub mod embed;
 pub mod keeper;
 pub mod minds;
 pub mod paths;
 pub mod play_server;
 pub mod protocol;
+pub mod proxy;
 pub mod secrets;
 pub mod security;
 pub mod store;
@@ -13,9 +15,9 @@ pub mod window;
 pub mod wish;
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,11 +26,12 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use crate::minds::{StreamLimits, build_mind_http_client};
 use crate::secrets::SecretStore;
 use crate::security::{OriginGuard, OriginKind};
 use crate::store::{MindConfig, Store, now_epoch_ms};
-use crate::vendor::DEFAULT_JSDELIVR_BASE;
-use crate::wish::{ActiveWishInfo, ProbeReport, QueuedWish, WishCommand};
+use crate::vendor::{DEFAULT_JSDELIVR_BASE, DEFAULT_VENDOR_TIMEOUT};
+use crate::wish::{ActiveWishInfo, ProbeReport, QueuedWish, WishCommand, arm_frame_watchdog};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -46,6 +49,7 @@ pub struct SseEvent {
 pub trait WindowController: Send + Sync {
     fn open_keeper_url(&self, url: String) -> bool;
     fn open_play_url(&self, url: String) -> bool;
+    fn recreate_play_url(&self, url: String) -> bool;
     fn open_external_url(&self, url: String) -> bool;
 }
 
@@ -56,6 +60,9 @@ impl WindowController for ServeWindowController {
         false
     }
     fn open_play_url(&self, _url: String) -> bool {
+        false
+    }
+    fn recreate_play_url(&self, _url: String) -> bool {
         false
     }
     fn open_external_url(&self, url: String) -> bool {
@@ -75,8 +82,8 @@ pub struct FrameHealth {
 
 #[derive(Default)]
 pub struct RateTracker {
+    pub mind_call_timestamps: VecDeque<Instant>,
     pub ask_timestamps: VecDeque<Instant>,
-    pub game_wish_timestamps: VecDeque<Instant>,
 }
 
 impl RateTracker {
@@ -91,25 +98,37 @@ impl RateTracker {
         }
     }
 
-    pub fn try_consume_ask(&mut self, max_per_hour: u32) -> bool {
-        Self::prune(&mut self.ask_timestamps);
-        if self.ask_timestamps.len() >= max_per_hour as usize {
+    pub fn has_mind_call_budget(&mut self, max_per_hour: u32) -> bool {
+        Self::prune(&mut self.mind_call_timestamps);
+        self.mind_call_timestamps.len() < max_per_hour as usize
+    }
+
+    pub fn try_consume_mind_call(&mut self, max_per_hour: u32) -> bool {
+        Self::prune(&mut self.mind_call_timestamps);
+        if self.mind_call_timestamps.len() >= max_per_hour as usize {
             return false;
         }
-        self.ask_timestamps.push_back(Instant::now());
+        self.mind_call_timestamps.push_back(Instant::now());
         true
     }
 
-    pub fn try_consume_game_wish(&mut self, max_per_hour: u32) -> bool {
-        if max_per_hour == 0 {
-            return false;
+    pub fn try_consume_ask(
+        &mut self,
+        max_ask_per_hour: u32,
+        max_mind_per_hour: u32,
+    ) -> Result<(), &'static str> {
+        Self::prune(&mut self.ask_timestamps);
+        Self::prune(&mut self.mind_call_timestamps);
+        if self.ask_timestamps.len() >= max_ask_per_hour as usize {
+            return Err("ask");
         }
-        Self::prune(&mut self.game_wish_timestamps);
-        if self.game_wish_timestamps.len() >= max_per_hour as usize {
-            return false;
+        if self.mind_call_timestamps.len() >= max_mind_per_hour as usize {
+            return Err("mind");
         }
-        self.game_wish_timestamps.push_back(Instant::now());
-        true
+        let now = Instant::now();
+        self.ask_timestamps.push_back(now);
+        self.mind_call_timestamps.push_back(now);
+        Ok(())
     }
 }
 
@@ -119,8 +138,8 @@ pub struct WishCoordinator {
     pub queue: VecDeque<QueuedWish>,
     pub cancel: Option<CancellationToken>,
     pub ask_waiter: Option<(String, oneshot::Sender<String>)>,
-    pub choose_waiter: Option<(String, oneshot::Sender<String>)>,
-    pub probe_waiters: HashMap<String, oneshot::Sender<ProbeReport>>,
+    pub choose_waiter: Option<(String, Vec<String>, oneshot::Sender<String>)>,
+    pub probe_waiters: HashMap<String, mpsc::UnboundedSender<ProbeReport>>,
     pub save_waiter: Option<oneshot::Sender<()>>,
 }
 
@@ -129,18 +148,24 @@ pub struct AppState {
     pub secrets: SecretStore,
     pub http_client: reqwest::Client,
     pub vendor_mirror: String,
+    pub vendor_timeout: Duration,
+    pub mind_limits: StreamLimits,
     pub play_guard: Arc<OriginGuard>,
     pub keeper_guard: Arc<OriginGuard>,
     pub mode: RunMode,
     pub window_control: Arc<dyn WindowController>,
     pub events_tx: broadcast::Sender<SseEvent>,
     pub sse_clients: AtomicUsize,
+    pub frame_generation: AtomicU64,
+    pub trial_waiting_hidden: AtomicBool,
     pub frame_health: Mutex<FrameHealth>,
     pub rate_limits: Mutex<RateTracker>,
     pub wish_coord: tokio::sync::Mutex<WishCoordinator>,
+    pub trial_mutex: tokio::sync::Mutex<()>,
     pub wish_tx: mpsc::UnboundedSender<WishCommand>,
     pub trial_timeout: Duration,
     pub watchdog_timeout: Duration,
+    pub shutdown: CancellationToken,
 }
 
 impl AppState {
@@ -149,6 +174,18 @@ impl AppState {
             event: event.to_string(),
             data,
         });
+    }
+
+    pub fn set_trial_waiting_hidden(&self, waiting: bool) {
+        self.trial_waiting_hidden.store(waiting, Ordering::Relaxed);
+    }
+
+    pub fn bump_frame_generation(&self) -> u64 {
+        self.frame_generation.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn frame_generation(&self) -> u64 {
+        self.frame_generation.load(Ordering::Relaxed)
     }
 
     pub fn is_frame_connected(&self) -> bool {
@@ -161,45 +198,57 @@ impl AppState {
 
     pub fn record_frame_alive(&self, reported_life: Option<&str>) {
         let now = now_epoch_ms();
-        let mut health = self.frame_health.lock().unwrap();
-        health.last_alive_ms = now;
-        if let Some(l) = reported_life {
-            health.last_alive_life = Some(l.to_string());
-        }
-
-        if let Some(expected_life) = health.watchdog_life.clone() {
-            let disarms = match reported_life {
-                Some(l) if !l.is_empty() => l == expected_life,
-                // If an evolved frame omits life id, accept heartbeats after reload grace window.
-                _ => now >= health.watchdog_birth_ms.saturating_add(500),
-            };
-            if disarms {
-                if let Some(cancel) = health.watchdog_cancel.take() {
-                    cancel.cancel();
-                }
-                health.watchdog_life = None;
+        let mut disarmed = false;
+        {
+            let mut health = self.frame_health.lock().unwrap();
+            health.last_alive_ms = now;
+            if let Some(l) = reported_life {
+                health.last_alive_life = Some(l.to_string());
             }
+
+            if let Some(expected_life) = health.watchdog_life.clone() {
+                let ok = match reported_life {
+                    Some(l) if !l.is_empty() => l == expected_life,
+                    _ => now >= health.watchdog_birth_ms.saturating_add(500),
+                };
+                if ok {
+                    if let Some(cancel) = health.watchdog_cancel.take() {
+                        cancel.cancel();
+                    }
+                    health.watchdog_life = None;
+                    disarmed = true;
+                }
+            }
+        }
+        if disarmed {
+            let store = self.store.lock().unwrap();
+            store.clear_pending_watchdog();
         }
     }
 
+    /// Reads the active mind config and retrieves its key WITHOUT holding the store lock during keychain I/O.
     pub fn active_mind(&self) -> Option<(MindConfig, Option<String>)> {
-        let store = self.store.lock().unwrap();
-        let file = store.load_minds().ok()?;
-        let active_id = file.active.as_deref()?;
-        let cfg = file.minds.into_iter().find(|m| m.id == active_id)?;
+        let cfg = {
+            let store = self.store.lock().unwrap();
+            let file = store.load_minds().ok()?;
+            let active_id = file.active.as_deref()?;
+            file.minds.into_iter().find(|m| m.id == active_id)?
+        };
         let key = self.secrets.get_key(&cfg.id, &cfg.base_url);
         Some((cfg, key))
     }
 
-    pub fn keeper_auth_url(&self, page: &str) -> String {
+    /// Returns the cookie-free keeper URL with the API token in the URL fragment (`#<token>`).
+    pub fn keeper_page_url(&self, page: &str) -> String {
         let safe_page = match page {
             "minds" | "limits" | "recovery" | "seeds" | "core" => page,
             _ => "minds",
         };
-        let token = self.keeper_guard.mint_token();
         format!(
-            "http://127.0.0.1:{}/_auth?token={}&next=/{}",
-            self.keeper_guard.port, token, safe_page
+            "http://localhost:{}/{}#{}",
+            self.keeper_guard.port,
+            safe_page,
+            self.keeper_guard.keeper_api_token()
         )
     }
 
@@ -223,6 +272,8 @@ pub struct ServerConfig {
     pub fixed_play_port: Option<u16>,
     pub fixed_keeper_port: Option<u16>,
     pub vendor_mirror: Option<String>,
+    pub vendor_timeout: Duration,
+    pub mind_limits: StreamLimits,
     pub trial_timeout: Duration,
     pub watchdog_timeout: Duration,
     pub enable_watcher: bool,
@@ -237,7 +288,9 @@ impl ServerConfig {
             fixed_play_port: None,
             fixed_keeper_port: None,
             vendor_mirror: None,
-            trial_timeout: Duration::from_secs(20),
+            vendor_timeout: DEFAULT_VENDOR_TIMEOUT,
+            mind_limits: StreamLimits::default(),
+            trial_timeout: Duration::from_secs(12),
             watchdog_timeout: Duration::from_secs(8),
             enable_watcher: true,
         }
@@ -250,6 +303,7 @@ pub struct RunningServers {
     pub keeper_addr: SocketAddr,
     pub play_url: String,
     pub keeper_url: String,
+    pub proxy_port: Option<u16>,
     pub shutdown: CancellationToken,
 }
 
@@ -258,8 +312,8 @@ pub async fn start_servers(
     window_control: Arc<dyn WindowController>,
 ) -> Result<RunningServers, String> {
     let store = Store::open(cfg.data_dir.clone())?;
+    let pending_wd = store.load_pending_watchdog();
 
-    // Bind play port: try fixed port, then remembered port, then ephemeral port 0.
     let play_listener = if let Some(port) = cfg.fixed_play_port {
         TcpListener::bind(("127.0.0.1", port))
             .await
@@ -282,23 +336,33 @@ pub async fn start_servers(
         .map_err(|e| format!("play local_addr: {e}"))?;
     let _ = store.write_remembered_port(play_addr.port());
 
-    let keeper_listener = TcpListener::bind(("127.0.0.1", cfg.fixed_keeper_port.unwrap_or(0)))
+    let keeper_v4 = TcpListener::bind(("127.0.0.1", cfg.fixed_keeper_port.unwrap_or(0)))
         .await
         .map_err(|e| format!("failed binding keeper port: {e}"))?;
-    let keeper_addr = keeper_listener
+    let keeper_addr = keeper_v4
         .local_addr()
         .map_err(|e| format!("keeper local_addr: {e}"))?;
+    let mut keeper_listeners = vec![keeper_v4];
+    // Best-effort IPv6 loopback bind on the same port so `localhost` works on IPv6-first resolvers too.
+    if let Ok(keeper_v6) = TcpListener::bind(SocketAddrV6::new(
+        Ipv6Addr::LOCALHOST,
+        keeper_addr.port(),
+        0,
+        0,
+    ))
+    .await
+    {
+        keeper_listeners.push(keeper_v6);
+    }
 
     let play_guard = Arc::new(OriginGuard::new(OriginKind::Play, play_addr.port()));
     let keeper_guard = Arc::new(OriginGuard::new(OriginKind::Keeper, keeper_addr.port()));
-
-    let http_client = reqwest::Client::builder()
-        .user_agent(format!("Evolutio/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("http client init failed: {e}"))?;
+    let http_client = build_mind_http_client()?;
 
     let (events_tx, _) = broadcast::channel(256);
     let (wish_tx, wish_rx) = mpsc::unbounded_channel();
+
+    let shutdown = CancellationToken::new();
 
     let state = Arc::new(AppState {
         store: Mutex::new(store),
@@ -307,53 +371,73 @@ pub async fn start_servers(
         vendor_mirror: cfg
             .vendor_mirror
             .unwrap_or_else(|| DEFAULT_JSDELIVR_BASE.to_string()),
+        vendor_timeout: cfg.vendor_timeout,
+        mind_limits: cfg.mind_limits,
         play_guard,
         keeper_guard,
         mode: cfg.mode,
         window_control,
         events_tx,
         sse_clients: AtomicUsize::new(0),
+        frame_generation: AtomicU64::new(1),
+        trial_waiting_hidden: AtomicBool::new(false),
         frame_health: Mutex::new(FrameHealth::default()),
         rate_limits: Mutex::new(RateTracker::default()),
         wish_coord: tokio::sync::Mutex::new(WishCoordinator::default()),
+        trial_mutex: tokio::sync::Mutex::new(()),
         wish_tx,
         trial_timeout: cfg.trial_timeout,
         watchdog_timeout: cfg.watchdog_timeout,
+        shutdown: shutdown.clone(),
     });
 
-    let shutdown = CancellationToken::new();
+    // If an unproven frame update survived a restart, immediately arm its rollback watchdog (B5b).
+    if let Some(wd) = pending_wd {
+        arm_frame_watchdog(state.clone(), wd.new_life, wd.previous_life);
+    }
 
-    // Start wish coordinator loop.
     wish::spawn_wish_loop(state.clone(), wish_rx, shutdown.clone());
 
-    // Start hand-edit watcher if enabled.
     if cfg.enable_watcher {
         watcher::spawn_hand_edit_watcher(state.clone(), shutdown.clone());
     }
+
+    let proxy_port = if cfg.mode == RunMode::Window {
+        Some(
+            proxy::start_refusing_proxy(play_addr.port(), keeper_addr.port(), shutdown.clone())
+                .await?,
+        )
+    } else {
+        None
+    };
 
     let play_router = play_server::build_router(state.clone());
     let keeper_router = keeper::build_router(state.clone());
 
     let play_shutdown = shutdown.clone();
     tokio::spawn(async move {
-        let _ = axum::serve(play_listener, play_router)
-            .with_graceful_shutdown(async move {
-                play_shutdown.cancelled().await;
-            })
-            .await;
+        csp_stream::serve_with_csp(
+            vec![play_listener],
+            play_router,
+            OriginKind::Play,
+            play_shutdown,
+        )
+        .await;
     });
 
     let keeper_shutdown = shutdown.clone();
     tokio::spawn(async move {
-        let _ = axum::serve(keeper_listener, keeper_router)
-            .with_graceful_shutdown(async move {
-                keeper_shutdown.cancelled().await;
-            })
-            .await;
+        csp_stream::serve_with_csp(
+            keeper_listeners,
+            keeper_router,
+            OriginKind::Keeper,
+            keeper_shutdown,
+        )
+        .await;
     });
 
     let play_url = state.play_auth_url();
-    let keeper_url = state.keeper_auth_url("minds");
+    let keeper_url = state.keeper_page_url("minds");
 
     Ok(RunningServers {
         state,
@@ -361,6 +445,7 @@ pub async fn start_servers(
         keeper_addr,
         play_url,
         keeper_url,
+        proxy_port,
         shutdown,
     })
 }

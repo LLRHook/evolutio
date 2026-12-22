@@ -34,6 +34,31 @@ impl std::fmt::Display for PathError {
 
 impl std::error::Error for PathError {}
 
+/// Returns true for dotfiles, editor backups/locks, OS metadata, and temp files that
+/// should be ignored when watching or snapshotting `genome/`.
+pub fn is_ignored_worktree_name(name: &str) -> bool {
+    if name.is_empty() {
+        return true;
+    }
+    if name.starts_with('.') {
+        return true;
+    }
+    if name.ends_with('~')
+        || (name.starts_with('#') && name.ends_with('#'))
+        || name.ends_with(".swp")
+        || name.ends_with(".swo")
+        || name.ends_with(".swx")
+        || name.ends_with(".tmp")
+        || name.contains(".tmp.")
+    {
+        return true;
+    }
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "thumbs.db" | "desktop.ini" | "ehthumbs.db"
+    )
+}
+
 /// Validates and normalizes a relative genome path (file or subdirectory).
 /// If `allow_empty` is true, `""` or `"."` normalizes to `""`.
 pub fn normalize_genome_path(raw: &str, allow_empty: bool) -> Result<String, PathError> {
@@ -111,17 +136,14 @@ pub fn normalize_genome_path(raw: &str, allow_empty: bool) -> Result<String, Pat
 
 /// Validates an HTTP URL path tail (possibly percent-encoded, even double-encoded) into a normalized relative path.
 pub fn normalize_http_subpath(raw_url_path: &str, allow_empty: bool) -> Result<String, PathError> {
-    // Reject raw backslashes or NULs before decoding.
     if raw_url_path.contains('\\') || raw_url_path.contains('\0') {
         return Err(PathError::Traversal);
     }
 
-    // Decode once; also reject if the decoded result still contains encoded traversal patterns.
     let decoded = percent_decode_str(raw_url_path)
         .decode_utf8()
         .map_err(|_| PathError::InvalidChars)?;
 
-    // Reject if double-encoded traversal or backslash was smuggled.
     let decoded_twice = percent_decode_str(&decoded)
         .decode_utf8()
         .map_err(|_| PathError::InvalidChars)?;
@@ -164,9 +186,7 @@ pub fn resolve_under_root_no_symlinks(
                     return Err(PathError::Symlink);
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Path does not exist yet (e.g. for writes); remaining segments will be created cleanly.
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err(PathError::InvalidChars),
         }
     }
