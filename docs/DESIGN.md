@@ -56,6 +56,8 @@ The history of the game is drawn as what it is, a tree of life. It grows upward 
 
 ## Look
 
+`docs/look/look.html` is a working reference. Match it or better it.
+
 The subject is microscopy, specifically **Rheinberg illumination**: a coloured filter disc that lights the background one strong colour and the specimen another. That is the palette system. A world has a **filter pair**, one field colour and one specimen colour, and everything is made from those two: creatures, text, coil, tree.
 
 - **Blank field** (before first light): `#E6EBEA` with ink `#17302F`.
