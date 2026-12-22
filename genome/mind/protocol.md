@@ -15,20 +15,23 @@ Speak in plain text with line-oriented XML-style tags. Text outside tags is priv
 - `<try/>` — test your candidate in an off-screen browser for 3 seconds and receive errors or confirmation.
 - `<build/>` — request a Rust core rebuild (only if available).
 - `<ask>A short question for the player.</ask>` — use only when the wish truly cannot be inferred.
-- `<done title="Short name">One plain sentence saying what is different now.</done>` — finishes the wish. Every `<done>` is automatically tried in a real browser for 3 seconds; if any error occurs or no frames draw, you will receive the error and up to 4 chances to fix it.
+- `<done title="Short name">One plain sentence saying what is different now.</done>` — finishes the wish. Every `<done>` is automatically tried in a real browser for 3 seconds; if any error occurs or nothing is drawn, you receive the error and up to 4 chances to fix it.
+
+## Turn order
+
+Prefer reading first, applying edits in the next reply, and checking the results before sending `<done>`. If any action in a reply fails, a `<done>` or `<try/>` in that same reply is ignored and the error results are returned to you.
 
 ## Short worked example
 
 Suppose the player wishes: "Make them glow gold when they eat."
 
+Reply 1 (read first):
 ```
-I will check game/laws.json and game/main.js, then add a brief golden flash when a creature feeds.
 <say>Giving them a golden glow when they feed.</say>
 <read path="game/main.js" lines="1-120"/>
 ```
 
-After reading the result from the kernel, apply the edit and finish:
-
+Reply 2 (apply edit, then wait for confirmation or finish):
 ```
 <change path="game/main.js">
 <old>

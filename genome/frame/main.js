@@ -63,9 +63,32 @@ async function submitWish(litter) {
   }
 }
 
+function renderLitter(wishId, candidates) {
+  clearTrialIframes();
+  litterOverlay.innerHTML = "";
+  litterOverlay.classList.add("open");
+  for (const cand of candidates || []) {
+    const box = document.createElement("div");
+    box.className = "dish";
+    const iframe = document.createElement("iframe");
+    iframe.src = cand.url;
+    const title = document.createElement("div");
+    title.textContent = cand.title || cand.id;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "Choose";
+    btn.addEventListener("click", async () => {
+      litterOverlay.classList.remove("open");
+      litterOverlay.innerHTML = "";
+      await evo.choose(wishId, cand.id);
+    });
+    box.append(iframe, title, btn);
+    litterOverlay.appendChild(box);
+  }
+}
+
 async function boot() {
   if (evo.trial) {
-    // In a frame trial, do not run nested trials or heartbeats.
     const match = location.pathname.match(/^\/at\/([^/]+)\/frame\//);
     if (match && gameFrame) {
       gameFrame.src = `/at/${match[1]}/game/`;
@@ -73,16 +96,7 @@ async function boot() {
     return;
   }
 
-  try {
-    const status = await evo.status();
-    currentLife = status.life || "";
-  } catch {
-    // Status fetch failed; heartbeat will still run.
-  }
-
-  await sendHeartbeat();
-  setInterval(sendHeartbeat, 2000);
-
+  // Wire listeners and SSE immediately before any async network call so clicks never drop during reload.
   evo.on("say", (ev) => {
     if (ev && ev.text) sayLine.textContent = ev.text;
   });
@@ -94,27 +108,7 @@ async function boot() {
   });
 
   evo.on("litter", (ev) => {
-    clearTrialIframes();
-    litterOverlay.innerHTML = "";
-    litterOverlay.classList.add("open");
-    for (const cand of ev.candidates || []) {
-      const box = document.createElement("div");
-      box.className = "dish";
-      const iframe = document.createElement("iframe");
-      iframe.src = cand.url;
-      const title = document.createElement("div");
-      title.textContent = cand.title || cand.id;
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.textContent = "Choose";
-      btn.addEventListener("click", async () => {
-        litterOverlay.classList.remove("open");
-        litterOverlay.innerHTML = "";
-        await evo.choose(ev.wish, cand.id);
-      });
-      box.append(iframe, title, btn);
-      litterOverlay.appendChild(box);
-    }
+    renderLitter(ev.wish, ev.candidates || []);
   });
 
   evo.on("born", (ev) => {
@@ -192,6 +186,24 @@ async function boot() {
       sayLine.textContent = "Open the Keeper link printed in your terminal.";
     }
   });
+
+  try {
+    const status = await evo.status();
+    currentLife = status.life || "";
+    if (status.wish) {
+      activeWish = status.wish.id || "";
+      if (status.wish.phase === "choosing" && Array.isArray(status.wish.candidates) && status.wish.candidates.length) {
+        renderLitter(activeWish, status.wish.candidates);
+      } else if (status.wish.phase === "asking" && status.wish.ask) {
+        sayLine.textContent = status.wish.ask;
+      }
+    }
+  } catch {
+    // Status fetch failed; heartbeat will still run.
+  }
+
+  await sendHeartbeat();
+  setInterval(sendHeartbeat, 2000);
 }
 
 boot();

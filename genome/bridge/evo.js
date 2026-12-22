@@ -4,12 +4,24 @@ const isTrial =
   location.pathname.startsWith("/at/") ||
   new URLSearchParams(location.search).has("trialId");
 
-const isGameContext =
-  window.self !== window.top && location.pathname.includes("/game/");
-
 const listeners = new Map();
 const saveHandlers = new Set();
 let eventSource = null;
+let knownLifeId = "";
+
+async function ensureKnownLife() {
+  if (knownLifeId) return knownLifeId;
+  const res = await fetch("/api/status", { credentials: "same-origin" });
+  if (res.ok) {
+    const st = await res.json();
+    if (st && st.life) knownLifeId = st.life;
+  }
+  return knownLifeId;
+}
+
+if (!isTrial) {
+  void ensureKnownLife();
+}
 
 function ensureEventStream() {
   if (eventSource || isTrial) return;
@@ -35,8 +47,13 @@ function ensureEventStream() {
       } catch {
         data = ev.data;
       }
-      if (name === "status" && data && data.saveRequest) {
-        void runSaveHandlers();
+      if (data && typeof data === "object") {
+        if (name === "status" && data.life && !knownLifeId) {
+          knownLifeId = data.life;
+        }
+        if (name === "status" && data.saveRequest) {
+          void runSaveHandlers();
+        }
       }
       dispatch(name, data);
     });
@@ -108,14 +125,15 @@ export const evo = {
   async status() {
     const res = await fetch("/api/status", { credentials: "same-origin" });
     if (!res.ok) throw new Error(`Status failed (${res.status})`);
-    return res.json();
+    const st = await res.json();
+    if (st && st.life && !knownLifeId) knownLifeId = st.life;
+    return st;
   },
 
   async wish(text, { litter = 1 } = {}) {
     return postJson("/api/wish", {
       text: String(text || ""),
       litter: litter === 3 ? 3 : 1,
-      fromGame: isGameContext,
     });
   },
 
@@ -153,6 +171,8 @@ export const evo = {
 
   async save(bytesOrJson) {
     if (isTrial) return;
+    const lifeId = await ensureKnownLife();
+    if (!lifeId) return;
     let payload;
     if (bytesOrJson instanceof Uint8Array) {
       payload = bytesOrJson;
@@ -163,7 +183,7 @@ export const evo = {
     } else {
       payload = new TextEncoder().encode(JSON.stringify(bytesOrJson));
     }
-    const res = await fetch("/api/save", {
+    const res = await fetch(`/api/save?life=${encodeURIComponent(lifeId)}`, {
       method: "PUT",
       credentials: "same-origin",
       headers: { "content-type": "application/octet-stream" },

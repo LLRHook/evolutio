@@ -4,38 +4,31 @@ This document records the module layout, concurrency model, and internal seams o
 
 ## Module layout
 
-Each module stays small and focused on one boundary:
-
-- `main.rs`: CLI entry (`evolutio`, `evolutio serve`, `--data`, `--recover`, `--version`, `--self-test`), runtime startup, and mode dispatch.
-- `lib.rs`: Shared application state (`AppState`), configuration, and test entry points so integration tests can boot the two servers without a window.
-- `paths.rs`: Relative genome path normalization and rejection of traversal, encoded slashes, symlinks, absolute paths, drive prefixes, and Windows device names.
+- `main.rs`: CLI entry (`evolutio`, `evolutio serve`, `--data`, `--recover`, `--version`, `--self-test`), stuck-page monitor, close-save handoff, and mode dispatch.
+- `lib.rs`: Shared application state (`AppState`), unified rate tracker, dual-origin startup, and test entry points.
+- `paths.rs`: Relative genome path normalization, ignored worktree file filter (dotfiles, editor backups, OS metadata), and rejection of traversal, encoded slashes, symlinks, absolute paths, drive prefixes, and Windows device names.
+- `security.rs`: Play origin (`127.0.0.1:<port>`, single-use token -> `HttpOnly; SameSite=Strict` cookie + `Clear-Site-Data` recovery) and Keeper origin (`localhost:<port>`, zero cookies, fragment token -> `X-Evolutio-Keeper` header), strict `Host`/`Origin` checks, `Service-Worker` refusal, and CSP/framing headers.
+- `csp_stream.rs`: TCP `AsyncWrite` wrapper around `hyper` HTTP/1.1 connections guaranteeing no response (including hyper-generated 400/413/414/431 errors) leaves without the origin's CSP and security headers.
+- `proxy.rs`: Localhost-only refusing HTTP/CONNECT proxy for the native webview, immediately returning `403 Forbidden` for all non-loopback or foreign-port traffic.
 - `embed.rs` (+ `build.rs`): Build-time pure-Rust tar+gzip archive of `genome/` and `core/`, unpacked into the data folder on first run.
-- `store.rs`: Content-addressed object store (`objects/<sha256>`), append-only `lives.jsonl` with crash repair on start, atomic `current`, `genome/` working tree, `saves/`, `nursery/`, `portraits/`, `minds.json`, and `limits.json`.
-- `watcher.rs`: Debounced (400 ms) watcher on `<data>/genome/` for hand edits, suppressed during kernel writes, feeding edited trees through the same trial pipeline as wishes.
-- `security.rs`: Two-origin token exchange (single-use tokens -> `HttpOnly; SameSite=Strict` cookies with distinct names), strict `Host` and `Origin` checks, and play/keeper CSP and framing headers.
-- `secrets.rs`: OS keychain storage via `keyring` with automatic `0600` file fallback (`secrets.json`), reporting which backend is active and clearing any key when its mind's base URL changes.
-- `minds.rs`: Unified streaming, cancellable interface for the four mind kinds (`anthropic`, `command`, `gemini`, `openai`), runtime model listing, and alphabetical local/environment discovery.
-- `protocol.rs`: Streaming line-oriented tag parser tolerating arbitrary chunk boundaries, closing tags inside content, Unicode, and large files; malformed tags become feedback for the mind, never crashes or partial writes.
-- `vendor.rs`: Exact-version jsDelivr npm fetch with path validation and size limit.
-- `wish.rs`: Wish queue, prompt assembly, multi-round mind execution, trial orchestration (game + frame), retries (up to 4), litter of 3 and choice, ask/answer, stop, birth with pre-birth save, and the 8-second frame-alive rollback watchdog.
-- `play_server.rs`: Play-origin Axum router, `/at/<id>/...` static serving, `/_probe.js` HTML injection, `/api/*` endpoints, and `/api/events` SSE stream.
-- `keeper.rs`: Keeper-origin Axum router and embedded pages (`/minds`, `/limits`, `/recovery`, plus seam pages `/seeds`, `/core`), bundled Familjen Grotesk font, strict CSP (no inline script/style), light/dark Rheinberg styling.
-- `window.rs`: `tao` 0.38 + `wry` 0.58 native window on the main thread, origin-locked navigation handler, keeper external-link handoff, and `Ctrl/Cmd+Shift+Backspace` recovery shortcut.
+- `store/` (`mod.rs`, `types.rs`, `saves.rs`, `io.rs`): Exclusive folder lock (`.lock`), content-addressed objects, append-only `lives.jsonl` (skipping damaged lines with backup, read-only start on full disk, truncate on failed append), atomic writes with temp cleanup and rename retry, files-before-`current` activation, `Fate::Kept` preservation of unrecorded hand edits, per-life saves up to 64 MiB with `previous.bin` rotation, `pending_watchdog.json`, and startup nursery cleanup.
+- `watcher.rs`: Debounced (400 ms) hand-edit watcher ignoring dotfiles/backups, detecting offline edits at startup and edits during quiet windows.
+- `secrets.rs`: OS keychain storage via `keyring` 3 with `0600`-at-creation file fallback (`secrets.json`), bound to `base_url`.
+- `minds/` (`mod.rs`, `http.rs`, `sse.rs`, `command.rs`, `discover.rs`): Redirect-free HTTP streaming (`openai`, `anthropic`, `gemini`) with mid-stream error/block/refusal/truncation detection, idle timeout, reply size cap; shell-free `command` runner (full path resolution, `CREATE_NO_WINDOW` on Windows); alphabetical discovery offering only proven-locked-down CLI presets.
+- `protocol/` (`mod.rs`, `idle.rs`, `tags.rs`): Streaming line-oriented tag parser ignoring `<think>` blocks, handling multi-tag lines, inline `<old>/<new>`, multiple pairs per `<change>`, outer code-fence stripping in `<write>`, unclosed-tag guards, arbitrary byte/UTF-8 splits, and large files.
+- `vendor.rs`: Exact-version jsDelivr npm fetch refusing `%`, honouring cancellation and timeout, with 5 MiB cap.
+- `wish/` (`mod.rs`, `grow.rs`, `birth.rs`, `actions.rs`, `trial.rs`): Single active wish + queue, concurrent litter growth with serialized trials, B1 failed-action `<done>` suppression, hidden-window trial pausing, stuck-page detection + webview recreation, persistent 8 s frame-alive rollback watchdog, hand-edit rebase on concurrent birth, and unified hourly mind-call limit.
+- `play_server/` (`mod.rs`, `api.rs`, `assets.rs`): Play-origin Axum router, `/_probe.js` (capture-phase + resource-timing load failure detection, visibility check, hidden pause), `/_frame_guard.js` (automatic tab reload on rollback in `serve` mode), 64 MiB `/api/save?life=<id>`, and SSE stream.
+- `keeper/` (`mod.rs`, `pages.rs`, `api.rs`): Keeper-origin Axum router, cookie-free fragment-token auth, embedded Familjen Grotesk + strict CSP pages (`/minds`, `/limits`, `/recovery`, `/seeds`, `/core`), exact command-argument list UI, and authenticated `/api/open-external`.
+- `window.rs`: `tao` 0.38 + `wry` 0.58 native window on the main thread, ephemeral (`with_incognito(true)`), refusing proxy, WebView2 data directory on Windows, full webview destruction & recreation (`WindowCommand::Recreate`), and native recovery shortcut (`gtk_window().connect_key_press_event` on Linux; `muda` native menu + macOS Edit menu on macOS/Windows).
 
 ## Concurrency model
 
-1. **Main thread (UI loop)**: `tao` requires its `EventLoop` and `wry` webview to live on the main thread (macOS AppKit and Linux GTK/WebKitGTK requirement). In native window mode, `main()` starts the Tokio runtime on a dedicated OS thread, waits on a oneshot channel until both loopback listeners are bound and the store is ready, then builds the window and enters `event_loop.run(...)`.
-2. **Background runtime (Tokio multi-thread)**: Owns the two Axum servers (play and keeper), the single-writer wish coordinator task, the hand-edit watcher task, and the frame-alive watchdog task.
-3. **Kernel-initiated navigation**: `tao::event_loop::EventLoopProxy<WindowEvent>` is wrapped behind a small `WindowControl` handle stored in `AppState`:
-   - In native window mode, `POST /api/keeper {page}` mints a fresh one-time keeper auth token, constructs `http://127.0.0.1:<keeper_port>/_auth?token=...&next=/<page>`, and sends `WindowCommand::Navigate(url)` through the `EventLoopProxy`. The main thread receives `Event::UserEvent(WindowCommand::Navigate(url))` and calls `webview.load_url(&url)`. The keeper token never crosses into the play origin.
-   - The keeper's Done button posts to the keeper's own `/api/done` endpoint, which sends `WindowCommand::Navigate(play_url)` back to the main thread.
-   - `Ctrl/Cmd+Shift+Backspace` triggers a small IPC message (`"recover"`) from the webview (or keyboard event on the window) to the main thread, which navigates straight to the keeper recovery page without exposing the keeper URL or token to page JS.
-   - In `serve` mode, `WindowControl` is a no-op handle: `POST /api/keeper` returns `{opened: false}` without side effects.
-4. **Shared state synchronization**:
-   - Store mutations and `lives.jsonl` appends go through a `parking_lot` / `std::sync::Mutex` (fast local I/O only, never held across `.await`).
-   - Wish queue, active trial waiters, ask waiters, save waiters, and SSE broadcast channels use `tokio::sync` primitives (`mpsc`, `oneshot`, `broadcast`, `RwLock`, `CancellationToken`).
+1. **Main thread (UI loop)**: `tao` owns `EventLoop<WindowCommand>` and `Option<WebView>`. Kernel-initiated navigation (`Navigate`), stuck/watchdog recovery (`Recreate`), and keeper-approved external links (`OpenExternal`) cross via `EventLoopProxy<WindowCommand>`.
+2. **Background runtime (Tokio multi-thread)**: Owns both `CspEnforcingStream` HTTP servers, the refusing proxy, wish coordinator, concurrent litter tasks (serialized on `trial_mutex` during browser trials), hand-edit watcher, persistent watchdog, and stuck-page monitor.
+3. **Store locking**: Fast synchronous `Mutex<Store>` never held across `.await` or OS keychain calls.
 
 ## Seams for later slices
 
-- **Core rebuild (`<build/>` and `/core`)**: `<build/>` returns a plain-language message that rebuilding the core is not available yet; the keeper `/core` page explains the same. `cores/` directory layout is reserved in the store.
-- **Seeds (`/seeds`)**: The keeper `/seeds` page is present as a clean seam; `by: "seed"` is already accepted in the `Life` schema.
+- **Core rebuild (`<build/>` and `/core`)**: `<build/>` reports that rebuilding the core is not available yet; `/core` explains the same; `cores/` is reserved.
+- **Seeds (`/seeds`)**: Present as a clean seam; `by: "seed"` is supported in `Life`.
