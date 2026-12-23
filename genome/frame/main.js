@@ -256,9 +256,17 @@ async function boot() {
     hideWindowLockForTest() { windowLock.hideOverlay(); },
   };
 
-  await windowLock.start();
   await stage.loadLaws();
   await flow.recoverAfterBoot();
+  if (flow.mode === "serve") {
+    await windowLock.start();
+  } else {
+    windowLock.active = true;
+    if (stage.active && stage.active.getAttribute("src") !== gameUrl) {
+      stage.active.src = gameUrl;
+    }
+    stage.setGameInert(false);
+  }
 
   const sendHeartbeat = () =>
     fetch("/api/alive", {

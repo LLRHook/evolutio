@@ -26,6 +26,7 @@ export class WishFlow {
     this.lastWishLitter = 1;
     this.mindConnected = false;
     this.mindName = null;
+    this.mode = "serve";
     this.lastRealSayAt = 0;
     this.isFresh = false;
   }
@@ -245,6 +246,7 @@ export class WishFlow {
     try {
       const st = await evo.status();
       if (st.life) this.currentLife = st.life;
+      if (st.mode) this.mode = st.mode;
       const hadMind = this.mindConnected;
       this.mindConnected = Boolean(st.mind && st.mind.name);
       this.mindName = this.mindConnected ? st.mind.name : null;
