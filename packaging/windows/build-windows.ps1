@@ -32,6 +32,7 @@ try {
     Copy-Item $BinPath (Join-Path $PortableDir "evolutio.exe")
     Copy-Item (Join-Path $Root "packaging\icons\evolutio.ico") (Join-Path $PortableDir "evolutio.ico")
     Copy-Item (Join-Path $Root "core\kernel\assets\fonts\OFL.txt") (Join-Path $PortableDir "FamiljenGrotesk-OFL.txt")
+    Copy-Item (Join-Path $Root "THIRD-PARTY-LICENSES") (Join-Path $PortableDir "THIRD-PARTY-LICENSES")
 
     $ZipOut = Join-Path $OutDir "Evolutio-$Version-windows-$Arch-portable.zip"
     if (Test-Path $ZipOut) { Remove-Item $ZipOut -Force }

@@ -30,6 +30,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 install -m 0755 "$BIN" "$APP/Contents/MacOS/evolutio"
 install -m 0644 "$ROOT/packaging/icons/evolutio.icns" "$APP/Contents/Resources/evolutio.icns"
 install -m 0644 "$ROOT/core/kernel/assets/fonts/OFL.txt" "$APP/Contents/Resources/FamiljenGrotesk-OFL.txt"
+install -m 0644 "$ROOT/THIRD-PARTY-LICENSES" "$APP/Contents/Resources/THIRD-PARTY-LICENSES"
 
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

@@ -44,6 +44,7 @@ for sz in 16 32 48 64 128 256 512; do
   fi
 done
 install -m 0644 "$ROOT/core/kernel/assets/fonts/OFL.txt" "$DATA/usr/share/doc/evolutio/FamiljenGrotesk-OFL.txt"
+install -m 0644 "$ROOT/THIRD-PARTY-LICENSES" "$DATA/usr/share/doc/evolutio/THIRD-PARTY-LICENSES"
 
 INSTALLED_KB="$(du -sk "$DATA" | awk '{print $1}')"
 
@@ -54,8 +55,8 @@ Section: games
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
-Depends: libgtk-3-0, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37
-Maintainer: Evolutio Contributors <noreply@github.com>
+Depends: libgtk-3-0, libwebkit2gtk-4.1-0
+Maintainer: Evolutio Contributors <131478441+LLRHook@users.noreply.github.com>
 Description: A game about evolution that rebuilds itself from your wishes
  Evolutio pairs a real WebAssembly artificial life simulation with any AI
  mind you connect, letting the game itself evolve safely from plain words.

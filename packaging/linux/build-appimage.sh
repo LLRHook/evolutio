@@ -42,11 +42,26 @@ install -m 0644 "$ROOT/packaging/icons/evolutio-256.png" "$APPDIR/usr/share/icon
 install -m 0644 "$ROOT/packaging/icon.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/evolutio.svg"
 ln -sf evolutio.png "$APPDIR/.DirIcon"
 install -m 0644 "$ROOT/core/kernel/assets/fonts/OFL.txt" "$APPDIR/usr/share/doc/evolutio/FamiljenGrotesk-OFL.txt"
+install -m 0644 "$ROOT/THIRD-PARTY-LICENSES" "$APPDIR/usr/share/doc/evolutio/THIRD-PARTY-LICENSES"
 
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
-exec "$HERE/usr/bin/evolutio" "$@"
+BIN="$HERE/usr/bin/evolutio"
+
+if command -v ldd >/dev/null 2>&1; then
+  MISSING="$(ldd "$BIN" 2>/dev/null | awk '/=> not found/ {print $1}' | tr '\n' ' ')"
+  if [ -n "$MISSING" ]; then
+    echo "Evolutio cannot start because a required system library is not installed: ${MISSING}" >&2
+    echo "The AppImage uses your system's WebKitGTK 4.1 and GTK 3 libraries. Install them and try again:" >&2
+    echo "  Debian / Ubuntu: sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0" >&2
+    echo "  Fedora:          sudo dnf install webkit2gtk4.1 gtk3" >&2
+    echo "  Arch Linux:      sudo pacman -S webkit2gtk-4.1 gtk3" >&2
+    exit 1
+  fi
+fi
+
+exec "$BIN" "$@"
 EOF
 chmod 0755 "$APPDIR/AppRun"
 

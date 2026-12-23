@@ -13,7 +13,7 @@ Every binary (`evolutio --version`, `/api/status`), every packaging script (`pac
 Run a full privacy and secret check over the repository and Git history before pushing publicly:
 
 1. Confirm no API keys, tokens, credentials, private emails, hostnames, or local filesystem paths appear in tracked files or commit messages.
-2. Confirm no third-party licence text required by bundled assets is missing (in particular `core/kernel/assets/fonts/OFL.txt` for Familjen Grotesk, which all packaging scripts include alongside the binary).
+2. Confirm `THIRD-PARTY-LICENSES` is up to date with `Cargo.lock` (`bash packaging/generate-licenses.sh`) and bundled in every release package alongside `core/kernel/assets/fonts/OFL.txt`.
 3. Confirm a licence decision has been made by the project owner before publishing if you intend to grant reuse rights; until then, do not add or imply a licence file.
 
 ## Pre-release verification
@@ -42,7 +42,7 @@ bash packaging/linux/build-appimage.sh "$PWD/target/release/evolutio" "$PWD/dist
 
 1. Update `[workspace.package].version` in `Cargo.toml` (for example, `0.1.0`).
 2. Update `CHANGELOG.md` to date the release section and summarize player-visible changes.
-3. Commit the release preparation commit on `main` and push it once CI is green on all four platforms (`ubuntu-latest`, `windows-latest`, `macos-14`, `macos-15-intel`).
+3. Commit the release preparation commit on `main` and push it once CI is green on all four platforms (`ubuntu-latest`, `windows-latest`, `macos-15`, `macos-15-intel`). Linux release packages are built on `ubuntu-22.04` for broader GLIBC compatibility.
 4. Create an annotated tag matching `Cargo.toml`:
    ```bash
    git tag -a v0.1.0 -m "Evolutio 0.1.0"

@@ -38,6 +38,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#MySourceDir}\evolutio.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MySourceDir}\evolutio.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MySourceDir}\FamiljenGrotesk-OFL.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MySourceDir}\THIRD-PARTY-LICENSES"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Evolutio"; Filename: "{app}\evolutio.exe"; IconFilename: "{app}\evolutio.ico"

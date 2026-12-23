@@ -40,7 +40,7 @@ jobs:
   package-linux:
     name: Package Linux (AppImage & .deb)
     needs: version
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -71,10 +71,11 @@ jobs:
           ./target/release/evolutio --version
           ./target/release/evolutio --self-test
 
-      - name: Download appimagetool
+      - name: Download pinned appimagetool 1.9.1 and verify SHA-256
         run: |
           curl -fsSL -o "${RUNNER_TEMP}/appimagetool" \
-            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  ${RUNNER_TEMP}/appimagetool" | sha256sum -c -
           chmod +x "${RUNNER_TEMP}/appimagetool"
 
       - name: Build .deb and .AppImage
@@ -87,13 +88,18 @@ jobs:
 
       - name: Smoke-test unpacked packages
         run: |
-          DEB="$(ls dist/evolutio_*_amd64.deb)"
-          APPIMAGE="$(ls dist/Evolutio-*-x86_64.AppImage)"
+          DEB_ABS="$(realpath dist/evolutio_*_amd64.deb)"
+          APPIMAGE_ABS="$(realpath dist/Evolutio-*-x86_64.AppImage)"
           WORK="${RUNNER_TEMP}/pkg-check"
+          rm -rf "$WORK"
           mkdir -p "$WORK/deb" "$WORK/appimage"
-          (cd "$WORK/deb" && ar x "$PWD/$DEB" && tar -xzf data.tar.gz)
+          (cd "$WORK/deb" && ar x "$DEB_ABS" && tar -xzf data.tar.gz)
+          test -f "$WORK/deb/usr/share/doc/evolutio/THIRD-PARTY-LICENSES"
+          "$WORK/deb/usr/bin/evolutio" --version
           "$WORK/deb/usr/bin/evolutio" --self-test
-          (cd "$WORK/appimage" && "$PWD/$APPIMAGE" --appimage-extract >/dev/null)
+          (cd "$WORK/appimage" && "$APPIMAGE_ABS" --appimage-extract >/dev/null)
+          test -f "$WORK/appimage/squashfs-root/usr/share/doc/evolutio/THIRD-PARTY-LICENSES"
+          "$WORK/appimage/squashfs-root/AppRun" --version
           "$WORK/appimage/squashfs-root/AppRun" --self-test
 
       - name: Upload Linux artifacts
@@ -153,7 +159,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             arch: arm64
           - os: macos-15-intel
             arch: x86_64

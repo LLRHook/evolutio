@@ -138,8 +138,25 @@ open(out_path, "wb").write(buf.getvalue())
   const seedLifeId = await waitFor(
     "seed grown as new current life",
     async () => {
-      const st = await play.eval(`fetch("/api/status", { credentials: "same-origin" }).then(r => r.json())`);
-      return st.life !== playerLife ? st.life : null;
+      try {
+        const st = await play.eval(`fetch("/api/status", { credentials: "same-origin" }).then(r => r.json())`);
+        return st && st.life !== playerLife ? st.life : null;
+      } catch {
+        // Play tab may be mid-reload from the SSE reload event triggered by growing the seed.
+        return null;
+      }
+    },
+    10000,
+    150,
+  );
+  await waitFor(
+    "play frame settled after seed growth",
+    async () => {
+      try {
+        return await play.eval(`Boolean(window.__evolutioFrame)`);
+      } catch {
+        return false;
+      }
     },
     10000,
     150,
