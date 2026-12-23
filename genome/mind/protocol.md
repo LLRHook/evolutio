@@ -23,25 +23,33 @@ Use the one-line file map in the prompt to pick only the 2–4 files relevant to
 
 ## Short worked example
 
-Suppose the player wishes: "Make them glow gold when they eat."
+Suppose the player wishes: "Dim the light and let creatures see farther in the dark."
 
 Reply 1 (read first):
 ```
-<say>Giving them a golden glow when they feed.</say>
-<read path="game/main.js" lines="1-120"/>
+<say>Dimming the water and sharpening their eyes for the dark.</say>
+<read path="game/laws.json" lines="55-96"/>
 ```
 
 Reply 2 (apply edit, then wait for confirmation or finish):
 ```
-<change path="game/main.js">
+<change path="game/laws.json">
 <old>
-  const hue = segHue;
+  "light_intensity": 1.0,
 </old>
 <new>
-  const hue = feedGlow > 0 ? 46 : segHue;
+  "light_intensity": 0.45,
 </new>
 </change>
-<done title="Golden feeding">Creatures now shimmer gold for a moment whenever they eat.</done>
+<change path="game/laws.json">
+<old>
+  "eye_range": 210.0,
+</old>
+<new>
+  "eye_range": 340.0,
+</new>
+</change>
+<done title="Dimmer water, sharper eyes">The light is softer now and creatures can see farther through the dark.</done>
 ```
 
 Keep code as plain browser ES modules (no build step, no npm, no outside network calls).

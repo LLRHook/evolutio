@@ -32,6 +32,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/recovery", get(api::api_recovery_list))
         .route("/recovery/portrait/{life}", get(api::api_recovery_portrait))
         .route("/recovery/return", post(api::api_recovery_return))
+        .route(
+            "/recovery/restore-moment",
+            post(api::api_recovery_restore_moment),
+        )
         .route("/core", get(api::api_core_status))
         .route("/core/decide", post(api::api_core_decide))
         .route(

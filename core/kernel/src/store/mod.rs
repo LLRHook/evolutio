@@ -13,11 +13,15 @@ use crate::paths::normalize_genome_path;
 use crate::security::random_hex;
 
 pub use self::io::{
-    atomic_write, changed_prefixes, now_epoch_ms, now_iso8601, sha256_hex, touches_frame_or_bridge,
+    atomic_write, changed_prefixes, is_disk_full_error, now_epoch_ms, now_iso8601,
+    plain_disk_error, sha256_hex, touches_frame_or_bridge,
 };
 pub use self::types::{
-    Fate, Life, LifeSummary, Limits, MindConfig, MindKind, MindsFile, PendingWatchdog,
+    Fate, HeldBirth, HeldCandidate, HeldWish, Life, LifeSummary, Limits, MindConfig, MindKind,
+    MindsFile, PendingWatchdog, SaveLoadError, SaveWhich, WorldMoment,
 };
+
+pub const DEFAULT_MOMENTS_MAX_BYTES: u64 = 128 * 1024 * 1024;
 
 pub struct Store {
     root: PathBuf,
@@ -25,6 +29,7 @@ pub struct Store {
     lives_by_id: HashMap<String, usize>,
     current: String,
     suppress_watch_until_ms: AtomicU64,
+    moments_max_bytes: u64,
     _lock_file: Option<File>,
 }
 
@@ -74,12 +79,19 @@ impl Store {
         // Clean leftover nursery directories from any prior crash (best-effort).
         clean_leftover_nursery(&root.join("nursery"));
 
+        let moments_max_bytes = std::env::var("EVOLUTIO_MOMENTS_MAX_BYTES")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&n| n >= 1024)
+            .unwrap_or(DEFAULT_MOMENTS_MAX_BYTES);
+
         let mut store = Self {
             root,
             lives: Vec::new(),
             lives_by_id: HashMap::new(),
             current: String::new(),
             suppress_watch_until_ms: AtomicU64::new(0),
+            moments_max_bytes,
             _lock_file: lock_file,
         };
 
@@ -150,6 +162,14 @@ impl Store {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn set_moments_max_bytes(&mut self, max_bytes: u64) {
+        self.moments_max_bytes = max_bytes.max(1024);
+    }
+
+    pub fn moments_max_bytes(&self) -> u64 {
+        self.moments_max_bytes
     }
 
     pub fn genome_dir(&self) -> PathBuf {

@@ -189,9 +189,21 @@ try {
     });
     const target = await res.json();
     const cdp = new CdpClient(target.webSocketDebuggerUrl);
+    cdp.targetId = target.id;
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
     return cdp;
+  }
+
+  async function closeTab(cdp) {
+    if (!cdp) return;
+    try {
+      cdp.close();
+    } catch {}
+    if (cdp.targetId) {
+      await fetch(`http://127.0.0.1:${cdpPort}/json/close/${cdp.targetId}`).catch(() => {});
+    }
+    await sleep(150);
   }
 
   // Register scripted mind via Keeper API.
@@ -332,9 +344,11 @@ try {
   keeperOrigin = new URL(keeperUrl).origin;
   keeperToken = new URL(keeperUrl).hash.slice(1);
 
+  // Close the previous play tab before opening the relaunched core's tab so the Web Lock is released.
+  await closeTab(play);
   const play2 = await openTab(playUrl);
   await waitFor("rebuilt play frame loaded", async () => (await play2.eval("location.pathname")) === "/frame/");
-  await waitFor("Core A frame ready", () => play2.eval(`Boolean(window.__evolutioFrame)`));
+  await waitFor("Core A frame ready and active", () => play2.eval(`Boolean(window.__evolutioFrame && window.__evolutioFrame.windowActive)`));
   await sleep(400);
   const rebuiltStatus = await play2.eval(`fetch("/api/status", { credentials: "same-origin" }).then(r => r.json())`);
   if (rebuiltStatus.coreBuildTag !== "rebuilt-by-mind") {
@@ -364,8 +378,10 @@ try {
   keeperOrigin = new URL(keeperUrl).origin;
   keeperToken = new URL(keeperUrl).hash.slice(1);
 
+  await closeTab(play2);
   const play2b = await openTab(playUrl);
   await waitFor("Core B frame loaded", async () => (await play2b.eval("location.pathname")) === "/frame/");
+  await waitFor("Core B frame active", () => play2b.eval(`Boolean(window.__evolutioFrame && window.__evolutioFrame.windowActive)`));
   const statusB = await play2b.eval(`fetch("/api/status", { credentials: "same-origin" }).then(r => r.json())`);
   if (statusB.coreBuildTag !== "rebuilt-by-mind-B") {
     throw new Error(`Expected coreBuildTag="rebuilt-by-mind-B" in Core B, got: ${JSON.stringify(statusB)}`);
@@ -385,6 +401,7 @@ try {
   keeperOrigin = new URL(keeperUrl).origin;
   keeperToken = new URL(keeperUrl).hash.slice(1);
 
+  await closeTab(play2b);
   const play2aBack = await openTab(playUrl);
   await waitFor("Core A returned frame loaded", async () => (await play2aBack.eval("location.pathname")) === "/frame/");
   const statusBackA = await play2aBack.eval(`fetch("/api/status", { credentials: "same-origin" }).then(r => r.json())`);
@@ -394,10 +411,7 @@ try {
   const activeCoreId = activeCoreA;
   console.log("PASS 2c/5 returned from Core B to Core A and running core is Core A:", statusBackA.coreBuildTag);
 
-  play.close();
-  play2.close();
-  play2b.close();
-  play2aBack.close();
+  await closeTab(play2aBack);
   srv.proc.kill("SIGTERM");
   await sleep(400);
 
@@ -421,7 +435,7 @@ try {
     throw new Error(`Crash fallback did not restore previous core! got: ${JSON.stringify(stAfterCrash)}`);
   }
   console.log("PASS 3/4 crashing kernel replaced automatically by previous working core:", activeCoreId);
-  play3.close();
+  await closeTab(play3);
   srv.proc.kill("SIGTERM");
   await sleep(400);
 
@@ -445,7 +459,7 @@ try {
     throw new Error(`Hang fallback did not restore previous core! got: ${JSON.stringify(stAfterHang)}`);
   }
   console.log("PASS 4/4 hanging kernel killed after alive timeout and replaced by previous core:", activeCoreId);
-  play4.close();
+  await closeTab(play4);
 
   console.log("L5_CORE_REBUILD PASSED (5/5).");
 } finally {

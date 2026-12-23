@@ -1028,8 +1028,30 @@
     return `Shaped by ${clean}`;
   }
 
+  function formatAge(ageSecs) {
+    const s = Math.max(0, Math.floor(Number(ageSecs) || 0));
+    if (s < 60) return "Just now";
+    if (s < 3600) {
+      const m = Math.round(s / 60);
+      return m === 1 ? "1 minute ago" : `${m} minutes ago`;
+    }
+    if (s < 86400) {
+      const h = Math.round(s / 3600);
+      return h === 1 ? "1 hour ago" : `${h} hours ago`;
+    }
+    const d = Math.round(s / 86400);
+    return d === 1 ? "1 day ago" : `${d} days ago`;
+  }
+
+  function formatMomentKind(kind) {
+    if (kind === "birth") return "Saved before a new version";
+    if (kind === "replaced") return "Moment replaced during recovery";
+    return "World checkpoint";
+  }
+
   function initRecovery() {
     const listEl = document.getElementById("lives-list");
+    const momentsEl = document.getElementById("moments-list");
     const showAllEl = document.getElementById("show-all-fates");
 
     async function loadLives() {
@@ -1044,7 +1066,6 @@
         li.className = "note";
         li.textContent = "No versions recorded yet.";
         listEl.appendChild(li);
-        return;
       }
 
       for (const life of visible) {
@@ -1128,6 +1149,58 @@
 
         li.append(leading, actions);
         listEl.appendChild(li);
+      }
+
+      if (momentsEl) {
+        momentsEl.innerHTML = "";
+        const moments = data.moments || [];
+        if (moments.length === 0) {
+          const li = document.createElement("li");
+          li.className = "note";
+          li.textContent = "No earlier world moments saved yet.";
+          momentsEl.appendChild(li);
+        } else {
+          for (const mom of moments) {
+            const li = document.createElement("li");
+            li.className = "row";
+
+            const main = document.createElement("div");
+            main.className = "row-main";
+            const title = document.createElement("div");
+            title.className = "row-title";
+            title.textContent = `${formatMomentKind(mom.kind)} — ${formatAge(mom.ageSecs)}`;
+            const meta = document.createElement("div");
+            meta.className = "row-meta";
+            const kb = Math.max(1, Math.round((mom.sizeBytes || 0) / 1024));
+            meta.textContent = `${mom.lifeTitle || "World"} (${kb} KB)`;
+            main.append(title, meta);
+
+            const actions = document.createElement("div");
+            actions.className = "row-actions";
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.textContent = "Bring back this moment";
+            btn.addEventListener("click", async () => {
+              btn.disabled = true;
+              try {
+                await api("/api/recovery/restore-moment", {
+                  method: "POST",
+                  body: JSON.stringify({ moment: mom.id }),
+                });
+                setStatus("Brought back that moment. The moment it replaced was kept in this list.");
+                await loadLives();
+              } catch (err) {
+                setStatus(err.message, true);
+              } finally {
+                btn.disabled = false;
+              }
+            });
+            actions.appendChild(btn);
+
+            li.append(main, actions);
+            momentsEl.appendChild(li);
+          }
+        }
       }
     }
 

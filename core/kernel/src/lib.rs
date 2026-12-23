@@ -33,7 +33,10 @@ use crate::secrets::SecretStore;
 use crate::security::{OriginGuard, OriginKind};
 use crate::store::{MindConfig, Store, now_epoch_ms};
 use crate::vendor::{DEFAULT_JSDELIVR_BASE, DEFAULT_VENDOR_TIMEOUT};
-use crate::wish::{ActiveWishInfo, ProbeReport, QueuedWish, WishCommand, arm_frame_watchdog};
+use crate::wish::{
+    ActiveWishInfo, BirthDecision, PendingSaveRequest, ProbeReport, QueuedWish, WishCommand,
+    arm_frame_watchdog, resume_held_birth_on_boot,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -154,7 +157,8 @@ pub struct WishCoordinator {
     pub ask_waiter: Option<(String, oneshot::Sender<String>)>,
     pub choose_waiter: Option<(String, Vec<String>, oneshot::Sender<String>)>,
     pub probe_waiters: HashMap<String, mpsc::UnboundedSender<ProbeReport>>,
-    pub save_waiter: Option<oneshot::Sender<()>>,
+    pub save_waiter: Option<PendingSaveRequest>,
+    pub birth_decision_waiter: Option<oneshot::Sender<BirthDecision>>,
     pub last_failed_attempt: Option<FailedAttempt>,
 }
 
@@ -174,6 +178,7 @@ pub struct AppState {
     pub frame_generation: AtomicU64,
     pub trial_waiting_hidden: AtomicBool,
     pub frame_health: Mutex<FrameHealth>,
+    pub last_save_error: Mutex<Option<String>>,
     pub rate_limits: Mutex<RateTracker>,
     pub wish_coord: tokio::sync::Mutex<WishCoordinator>,
     pub pending_core_build: tokio::sync::Mutex<Option<PendingCoreBuild>>,
@@ -181,6 +186,7 @@ pub struct AppState {
     pub wish_tx: mpsc::UnboundedSender<WishCommand>,
     pub trial_timeout: Duration,
     pub watchdog_timeout: Duration,
+    pub birth_save_timeout: Duration,
     pub thinking_pulse_interval: Duration,
     pub relaunch_requested: AtomicBool,
     pub shutdown: CancellationToken,
@@ -195,6 +201,25 @@ impl AppState {
         let coord = self.wish_coord.lock().await;
         coord.active.as_ref().is_some_and(|w| w.phase == "choosing")
     }
+    pub fn set_save_error(&self, err: Option<String>) {
+        let changed = {
+            let mut slot = self.last_save_error.lock().unwrap();
+            if *slot != err {
+                *slot = err.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.emit("status", serde_json::json!({ "saveError": err }));
+        }
+    }
+
+    pub fn last_save_error(&self) -> Option<String> {
+        self.last_save_error.lock().unwrap().clone()
+    }
+
     pub fn emit(&self, event: &str, data: serde_json::Value) {
         let _ = self.events_tx.send(SseEvent {
             event: event.to_string(),
@@ -339,6 +364,7 @@ pub async fn start_servers(
 ) -> Result<RunningServers, String> {
     let store = Store::open(cfg.data_dir.clone())?;
     let pending_wd = store.load_pending_watchdog();
+    let held_birth = store.load_held_birth();
 
     let play_listener = if let Some(port) = cfg.fixed_play_port {
         TcpListener::bind(("127.0.0.1", port))
@@ -408,6 +434,7 @@ pub async fn start_servers(
         frame_generation: AtomicU64::new(1),
         trial_waiting_hidden: AtomicBool::new(false),
         frame_health: Mutex::new(FrameHealth::default()),
+        last_save_error: Mutex::new(None),
         rate_limits: Mutex::new(RateTracker::default()),
         wish_coord: tokio::sync::Mutex::new(WishCoordinator::default()),
         pending_core_build: tokio::sync::Mutex::new(None),
@@ -415,6 +442,12 @@ pub async fn start_servers(
         wish_tx,
         trial_timeout: cfg.trial_timeout,
         watchdog_timeout: cfg.watchdog_timeout,
+        birth_save_timeout: std::env::var("EVOLUTIO_BIRTH_SAVE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&n| n >= 1)
+            .map(Duration::from_secs)
+            .unwrap_or(Duration::from_secs(10)),
         thinking_pulse_interval: Duration::from_secs(20),
         relaunch_requested: AtomicBool::new(false),
         shutdown: shutdown.clone(),
@@ -423,6 +456,17 @@ pub async fn start_servers(
     // If an unproven frame update survived a restart, immediately arm its rollback watchdog (B5b).
     if let Some(wd) = pending_wd {
         arm_frame_watchdog(state.clone(), wd.new_life, wd.previous_life);
+    }
+
+    // If a birth was held waiting for its save before a restart, restore it immediately so
+    // `/api/status` reports `phase: "save-held"` and `POST /api/birth` can resolve it.
+    if let Some(held) = held_birth {
+        let matches_cur = state.store.lock().unwrap().current_life_id() == held.parent_id;
+        if matches_cur {
+            resume_held_birth_on_boot(state.clone(), held).await;
+        } else {
+            state.store.lock().unwrap().clear_held_birth();
+        }
     }
 
     wish::spawn_wish_loop(state.clone(), wish_rx, shutdown.clone());

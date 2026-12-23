@@ -9,8 +9,8 @@ use evolutio::minds::StreamLimits;
 use evolutio::store::{Fate, Limits, MindConfig, MindKind, MindsFile};
 use evolutio::vendor::{fetch_vendor_file, validate_exact_package};
 use evolutio::wish::{
-    ProbeReport, answer_wish, choose_litter, deliver_probe_report, enqueue_wish,
-    enqueue_wish_with_options, stop_wish,
+    ProbeReport, answer_wish, choose_litter, deliver_probe_report, deliver_save_answer,
+    enqueue_wish, enqueue_wish_with_options, stop_wish,
 };
 use evolutio::{RunMode, ServeWindowController, ServerConfig, WindowController, start_servers};
 use tempfile::TempDir;
@@ -157,6 +157,11 @@ else:
                     ),
                 )
                 .await;
+            } else if ev.event == "status"
+                && ev.data.get("saveRequest") == Some(&serde_json::json!(true))
+            {
+                let req = ev.data["request"].as_str().unwrap_or("");
+                let _ = deliver_save_answer(&ps, req, "nothing", None).await;
             }
         }
     });
@@ -308,6 +313,11 @@ async fn b4_hidden_window_waits_without_failing_then_births_on_one_mind_call() {
                 .await;
                 tokio::time::sleep(Duration::from_millis(1100)).await;
                 deliver_probe_report(&ps, ok_probe(tid, cand, kind)).await;
+            } else if ev.event == "status"
+                && ev.data.get("saveRequest") == Some(&serde_json::json!(true))
+            {
+                let req = ev.data["request"].as_str().unwrap_or("");
+                let _ = deliver_save_answer(&ps, req, "nothing", None).await;
             }
         }
     });
@@ -376,6 +386,11 @@ async fn b5_persistent_watchdog_survives_restart_and_rolls_back() {
                         ),
                     )
                     .await;
+                } else if ev.event == "status"
+                    && ev.data.get("saveRequest") == Some(&serde_json::json!(true))
+                {
+                    let req = ev.data["request"].as_str().unwrap_or("");
+                    let _ = deliver_save_answer(&ps, req, "nothing", None).await;
                 }
             }
         });
@@ -481,7 +496,6 @@ else:
     let ps = running.state.clone();
     let base_c = base.clone();
     let cookie_c = cookie.clone();
-    let life_for_save = init_life.clone();
     tokio::spawn(async move {
         let mut rx = ps.events_tx.subscribe();
         let http = reqwest::Client::new();
@@ -499,8 +513,9 @@ else:
             } else if ev.event == "status"
                 && ev.data.get("saveRequest") == Some(&serde_json::json!(true))
             {
+                let cur_life = ps.store.lock().unwrap().current_life_id().to_string();
                 let _ = http
-                    .put(format!("{base_c}/api/save?life={life_for_save}"))
+                    .put(format!("{base_c}/api/save?life={cur_life}"))
                     .header("cookie", &cookie_c)
                     .header("origin", &base_c)
                     .body("LIVING-WORLD-BYTES-42")
@@ -796,6 +811,11 @@ sys.stdout.flush()
                     ),
                 )
                 .await;
+            } else if ev.event == "status"
+                && ev.data.get("saveRequest") == Some(&serde_json::json!(true))
+            {
+                let req = ev.data["request"].as_str().unwrap_or("");
+                let _ = deliver_save_answer(&ps, req, "nothing", None).await;
             }
         }
     });
@@ -1103,6 +1123,11 @@ async fn l5_keeper_limit_above_120s_reaches_wish_and_emits_thinking_sign_of_life
                     ),
                 )
                 .await;
+            } else if ev.event == "status"
+                && ev.data.get("saveRequest") == Some(&serde_json::json!(true))
+            {
+                let req = ev.data["request"].as_str().unwrap_or("");
+                let _ = deliver_save_answer(&ps, req, "nothing", None).await;
             }
         }
     });
@@ -1342,6 +1367,11 @@ else:
                     )
                     .await;
                 }
+            } else if ev.event == "status"
+                && ev.data.get("saveRequest") == Some(&serde_json::json!(true))
+            {
+                let req = ev.data["request"].as_str().unwrap_or("");
+                let _ = deliver_save_answer(&ps, req, "nothing", None).await;
             }
         }
     });

@@ -18,15 +18,18 @@ use tokio_util::sync::CancellationToken;
 use crate::AppState;
 use crate::core_rebuild::sync_core_for_life;
 use crate::minds::{ChatMessage, MessageRole, MindRequest, stream_mind_with_limits};
+use crate::store::{HeldWish, SaveLoadError, SaveWhich, is_disk_full_error, plain_disk_error};
 use crate::wish::{
-    ProbeReport, answer_wish, choose_litter, deliver_probe_report, enqueue_wish_with_options,
-    notify_save_completed, request_save_before_transition, stop_wish,
+    ProbeReport, answer_wish, choose_litter, deliver_birth_decision, deliver_probe_report,
+    deliver_save_answer, enqueue_wish_with_options, notify_save_put_result,
+    request_save_before_transition, stop_wish,
 };
 
 pub async fn api_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let (life, limits, mind) = {
+    let (life, fresh, limits, mind) = {
         let store = state.store.lock().unwrap();
         let life = store.current_life_id().to_string();
+        let fresh = store.all_lives().len() == 1 && !store.has_any_world_save();
         let limits = store.load_limits().unwrap_or_default();
         let minds = store.load_minds().unwrap_or_default();
         let active_mind = minds.active.as_deref().and_then(|id| {
@@ -36,18 +39,21 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Json<serde_json::
                 .find(|m| m.id == id)
                 .map(|m| serde_json::json!({"name": m.name}))
         });
-        (life, limits, active_mind)
+        (life, fresh, limits, active_mind)
     };
     let wish = {
         let coord = state.wish_coord.lock().await;
         coord.active.clone()
     };
+    let save_error = state.last_save_error();
     Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "life": life,
+        "fresh": fresh,
         "frameGeneration": state.frame_generation(),
         "mind": mind,
         "wish": wish,
+        "saveError": save_error,
         "limits": limits,
         "mode": state.mode,
     }))
@@ -347,7 +353,14 @@ pub async fn api_portrait_put(
 
     match res {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(e) => {
+            let status = if is_disk_full_error(&e) {
+                StatusCode::INSUFFICIENT_STORAGE
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, plain_disk_error(&e)).into_response()
+        }
     }
 }
 
@@ -355,13 +368,31 @@ pub async fn api_portrait_put(
 pub struct SaveQuery {
     #[serde(default)]
     life: Option<String>,
+    #[serde(default)]
+    which: Option<String>,
+    #[serde(default)]
+    request: Option<String>,
 }
 
-/// B14: Only accepts ids of known lives; rejects traversal, absolute paths, and UNC paths.
+/// B14 + "A world is never lost":
+/// - `200 OK` with bytes when a save exists and reads cleanly;
+/// - `204 No Content` ONLY when no save exists;
+/// - `500 Internal Server Error` with a plain message when a save exists on disk but cannot be read.
 pub async fn api_save_get(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SaveQuery>,
 ) -> Response {
+    let which = match q.which.as_deref() {
+        None | Some("") | Some("latest") => SaveWhich::Latest,
+        Some("previous") => SaveWhich::Previous,
+        Some(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Save selector must be \"latest\" or \"previous\".",
+            )
+                .into_response();
+        }
+    };
     let res = {
         let store = state.store.lock().unwrap();
         let target = match q.life {
@@ -371,7 +402,7 @@ pub async fn api_save_get(
             Some(id) => id,
             None => store.current_life_id().to_string(),
         };
-        store.load_world_state(&target)
+        store.load_world_state_which(&target, which)
     };
     match res {
         Ok(Some(bytes)) => (
@@ -386,12 +417,24 @@ pub async fn api_save_get(
         )
             .into_response(),
         Ok(None) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+        Err(SaveLoadError::InvalidLife) => {
+            (StatusCode::BAD_REQUEST, "Unknown life id.").into_response()
+        }
+        Err(SaveLoadError::Io(e)) => {
+            tracing::warn!("Failed reading saved world from disk: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not read the saved world from disk.",
+            )
+                .into_response()
+        }
     }
 }
 
-/// B6: Every save names its life (`?life=<id>`), saves from candidates are refused,
-/// and saves up to 64 MiB are accepted while keeping the previous save.
+/// B6 + S5 + "A world is never lost":
+/// Every save names its life (`?life=<id>`), saves from candidates are refused,
+/// disk errors return a plain player-facing sentence with zero paths and update `/api/status`
+/// `saveError`, and birth save requests receive the real success or failure result.
 pub async fn api_save_put(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -418,7 +461,12 @@ pub async fn api_save_put(
     };
 
     if body.len() > 64 * 1024 * 1024 {
-        return (StatusCode::PAYLOAD_TOO_LARGE, "Save exceeds 64 MiB limit.").into_response();
+        let msg = "Your world save is larger than the 64 MiB limit.".to_string();
+        state.set_save_error(Some(msg.clone()));
+        if q.request.is_some() {
+            notify_save_put_result(&state, q.request.as_deref(), Err(msg.clone())).await;
+        }
+        return (StatusCode::PAYLOAD_TOO_LARGE, msg).into_response();
     }
 
     let (res, is_current) = {
@@ -430,14 +478,143 @@ pub async fn api_save_put(
         (store.save_world_state(&life_id, &body), is_cur)
     };
 
-    if is_current {
-        notify_save_completed(&state).await;
-    }
-
     match res {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Ok(()) => {
+            state.set_save_error(None);
+            if is_current {
+                notify_save_put_result(&state, q.request.as_deref(), Ok(body.to_vec())).await;
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => {
+            tracing::warn!("PUT /api/save failed: {e}");
+            let plain = plain_disk_error(&e);
+            state.set_save_error(Some(plain.clone()));
+            if is_current {
+                notify_save_put_result(&state, q.request.as_deref(), Err(plain.clone())).await;
+            }
+            let status = if is_disk_full_error(&e) {
+                StatusCode::INSUFFICIENT_STORAGE
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, plain).into_response()
+        }
     }
+}
+
+#[derive(Deserialize)]
+pub struct SaveAnswerBody {
+    #[serde(default, alias = "id")]
+    request: String,
+    #[serde(alias = "status")]
+    result: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// Companion to `PUT /api/save` for answering a birth save request with `"nothing"` or `"failed"`.
+/// Also accepts `"saved"` (after `PUT /api/save`) and aliases `id`/`status` for bridge compatibility.
+pub async fn api_save_answer(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<SaveAnswerBody>,
+) -> Response {
+    if body.result.trim() == "saved" {
+        return Json(serde_json::json!({"ok": true})).into_response();
+    }
+    match deliver_save_answer(&state, &body.request, &body.result, body.reason).await {
+        Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BirthActionBody {
+    action: String,
+}
+
+/// Resolves a held birth (`phase: "save-held"`) with `{"action": "retry" | "proceed"}`.
+pub async fn api_birth(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<BirthActionBody>,
+) -> Response {
+    match deliver_birth_decision(&state, &body.action).await {
+        Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e})),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn api_held_wish_get(State(state): State<Arc<AppState>>) -> Response {
+    let held = {
+        let store = state.store.lock().unwrap();
+        store.load_held_wish()
+    };
+    match held {
+        Some(hw) => (
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(hw),
+        )
+            .into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct HeldWishBody {
+    text: String,
+    #[serde(default = "default_litter")]
+    litter: u8,
+}
+
+pub async fn api_held_wish_put(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<HeldWishBody>,
+) -> Response {
+    let text = body.text.trim().to_string();
+    if text.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "Held wish text must not be empty."})),
+        )
+            .into_response();
+    }
+    let hw = HeldWish {
+        text,
+        litter: if body.litter >= 3 { 3 } else { 1 },
+    };
+    let res = {
+        let store = state.store.lock().unwrap();
+        store.save_held_wish(&hw)
+    };
+    match res {
+        Ok(()) => Json(hw).into_response(),
+        Err(e) => {
+            let status = if is_disk_full_error(&e) {
+                StatusCode::INSUFFICIENT_STORAGE
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (
+                status,
+                Json(serde_json::json!({"error": plain_disk_error(&e)})),
+            )
+                .into_response()
+        }
+    }
+}
+
+pub async fn api_held_wish_delete(State(state): State<Arc<AppState>>) -> Response {
+    let store = state.store.lock().unwrap();
+    store.clear_held_wish();
+    StatusCode::NO_CONTENT.into_response()
 }
 
 #[derive(Deserialize)]

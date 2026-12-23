@@ -1,11 +1,22 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::paths::{normalize_genome_path, resolve_under_root_no_symlinks};
+use crate::security::random_hex;
 
-use super::io::{self, atomic_write};
-use super::{Limits, MindsFile, PendingWatchdog, Store};
+use super::io::{self, atomic_write, now_epoch_ms, now_iso8601, sha256_hex};
+use super::{
+    HeldBirth, HeldWish, Limits, MindsFile, PendingWatchdog, SaveLoadError, SaveWhich, Store,
+    WorldMoment,
+};
+
+const CHECKPOINT_MIN_SPACING_MS: u64 = 10 * 60 * 1000; // 10 minutes
+const BUCKET_TEN_MIN_MS: u64 = 10 * 60 * 1000;
+const BUCKET_HOUR_MS: u64 = 60 * 60 * 1000;
+const BUCKET_DAY_MS: u64 = 24 * 60 * 60 * 1000;
+const BUCKET_WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+const MAX_MOMENTS_COUNT: usize = 64;
 
 impl Store {
     pub fn materialize_tree_to_dir(
@@ -163,8 +174,30 @@ impl Store {
         Ok(tree)
     }
 
-    /// Saves world state strictly for a known life id, rotating any prior `latest.bin` to `previous.bin`.
+    /// Returns true if any world save exists anywhere in the store (used for `/api/status` `fresh`).
+    pub fn has_any_world_save(&self) -> bool {
+        let saves_dir = self.root.join("saves");
+        for life in &self.lives {
+            let d = saves_dir.join(&life.id);
+            if d.join("latest.bin").exists() || d.join("previous.bin").exists() {
+                return true;
+            }
+        }
+        !self.list_world_moments().is_empty()
+    }
+
+    /// Saves world state strictly for a known life id, rotating any prior distinct `latest.bin`
+    /// to `previous.bin` and recording spaced checkpoints under `saves/moments/`.
     pub fn save_world_state(&self, life_id: &str, bytes: &[u8]) -> Result<(), String> {
+        self.save_world_state_at(life_id, bytes, now_epoch_ms())
+    }
+
+    pub fn save_world_state_at(
+        &self,
+        life_id: &str,
+        bytes: &[u8],
+        now_ms: u64,
+    ) -> Result<(), String> {
         if !self.has_life(life_id) {
             return Err("unknown life id for save".to_string());
         }
@@ -172,19 +205,42 @@ impl Store {
         fs::create_dir_all(&dir).map_err(|e| format!("create save dir: {e}"))?;
         let latest = dir.join("latest.bin");
         let previous = dir.join("previous.bin");
-        if latest.is_file() {
-            let _ = fs::copy(&latest, &previous);
+        if latest.is_file()
+            && let Ok(old_bytes) = fs::read(&latest)
+            && old_bytes != bytes
+        {
+            atomic_write(&previous, &old_bytes)?;
         }
-        atomic_write(&latest, bytes)
+        atomic_write(&latest, bytes)?;
+        // Spaced checkpoints are best-effort once `latest.bin` is safely written so a near-full
+        // disk never breaks live saving when `latest.bin` itself succeeded.
+        let _ = self.maybe_record_checkpoint(life_id, bytes, now_ms);
+        Ok(())
     }
 
     /// Loads world state strictly for a known life id (walking `parent` chain to nearest ancestor).
     pub fn load_world_state(&self, life_id: &str) -> Result<Option<Vec<u8>>, String> {
+        match self.load_world_state_which(life_id, SaveWhich::Latest) {
+            Ok(opt) => Ok(opt),
+            Err(SaveLoadError::InvalidLife) => Err("unknown life id for save".to_string()),
+            Err(SaveLoadError::Io(e)) => Err(e),
+        }
+    }
+
+    /// Truthful save loader distinguishing `Ok(None)` (no save exists) from `Err(SaveLoadError::Io)`
+    /// (a save file exists on disk but could not be read).
+    pub fn load_world_state_which(
+        &self,
+        life_id: &str,
+        which: SaveWhich,
+    ) -> Result<Option<Vec<u8>>, SaveLoadError> {
         if !self.has_life(life_id) {
-            return Err("unknown life id for save".to_string());
+            return Err(SaveLoadError::InvalidLife);
         }
         let mut cursor = Some(life_id.to_string());
         let mut visited = 0usize;
+        let mut skipped_latest = false;
+
         while let Some(id) = cursor {
             if visited > 10_000 {
                 break;
@@ -192,20 +248,287 @@ impl Store {
             visited += 1;
             let save_dir = self.root.join("saves").join(&id);
             let latest = save_dir.join("latest.bin");
-            if latest.is_file()
-                && let Ok(bytes) = fs::read(&latest)
-            {
-                return Ok(Some(bytes));
-            }
             let prev = save_dir.join("previous.bin");
-            if prev.is_file()
-                && let Ok(bytes) = fs::read(&prev)
-            {
-                return Ok(Some(bytes));
+
+            match which {
+                SaveWhich::Latest => {
+                    if latest.exists() {
+                        return fs::read(&latest)
+                            .map(Some)
+                            .map_err(|e| SaveLoadError::Io(format!("read latest save: {e}")));
+                    }
+                    if prev.exists() {
+                        return fs::read(&prev)
+                            .map(Some)
+                            .map_err(|e| SaveLoadError::Io(format!("read previous save: {e}")));
+                    }
+                }
+                SaveWhich::Previous => {
+                    if !skipped_latest && prev.exists() {
+                        return fs::read(&prev)
+                            .map(Some)
+                            .map_err(|e| SaveLoadError::Io(format!("read previous save: {e}")));
+                    }
+                    if !skipped_latest && latest.exists() {
+                        // This life has only `latest.bin` so far; look in its parent chain for the save before it.
+                        skipped_latest = true;
+                    } else if skipped_latest && latest.exists() {
+                        return fs::read(&latest)
+                            .map(Some)
+                            .map_err(|e| SaveLoadError::Io(format!("read ancestor save: {e}")));
+                    } else if skipped_latest && prev.exists() {
+                        return fs::read(&prev).map(Some).map_err(|e| {
+                            SaveLoadError::Io(format!("read ancestor previous save: {e}"))
+                        });
+                    }
+                }
             }
+
             cursor = self.get_life(&id).and_then(|l| l.parent.clone());
         }
         Ok(None)
+    }
+
+    fn moments_dir(&self) -> PathBuf {
+        self.root.join("saves").join("moments")
+    }
+
+    pub fn list_world_moments(&self) -> Vec<WorldMoment> {
+        let index_path = self.moments_dir().join("index.json");
+        let Ok(raw) = fs::read(&index_path) else {
+            return Vec::new();
+        };
+        let mut items: Vec<WorldMoment> = serde_json::from_slice(&raw).unwrap_or_default();
+        items.retain(|m| self.moments_dir().join(format!("{}.bin", m.id)).is_file());
+        items.sort_by_key(|a| std::cmp::Reverse(a.at_ms));
+        items
+    }
+
+    fn save_moments_index(&self, moments: &[WorldMoment]) -> Result<(), String> {
+        let dir = self.moments_dir();
+        fs::create_dir_all(&dir).map_err(|e| format!("create moments dir: {e}"))?;
+        let bytes = serde_json::to_vec_pretty(moments).map_err(|e| e.to_string())?;
+        atomic_write(&dir.join("index.json"), &bytes)
+    }
+
+    fn maybe_record_checkpoint(
+        &self,
+        life_id: &str,
+        bytes: &[u8],
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let existing = self.list_world_moments();
+        let sha = sha256_hex(bytes);
+        if existing
+            .first()
+            .is_some_and(|m| m.life_id == life_id && m.sha256 == sha)
+        {
+            return Ok(());
+        }
+        let last_checkpoint_ms = existing
+            .iter()
+            .filter(|m| m.kind == "checkpoint")
+            .map(|m| m.at_ms)
+            .max();
+        let should_record = match last_checkpoint_ms {
+            None => true,
+            Some(prev_ms) => now_ms.saturating_sub(prev_ms) >= CHECKPOINT_MIN_SPACING_MS,
+        };
+        if should_record {
+            let _ = self.record_world_moment_at(life_id, "checkpoint", bytes, now_ms)?;
+        }
+        Ok(())
+    }
+
+    pub fn record_birth_moment(&self, life_id: &str, bytes: &[u8]) -> Result<WorldMoment, String> {
+        self.record_world_moment_at(life_id, "birth", bytes, now_epoch_ms())
+    }
+
+    pub fn record_world_moment_at(
+        &self,
+        life_id: &str,
+        kind: &str,
+        bytes: &[u8],
+        now_ms: u64,
+    ) -> Result<WorldMoment, String> {
+        if !self.has_life(life_id) {
+            return Err("unknown life id for moment".to_string());
+        }
+        let dir = self.moments_dir();
+        fs::create_dir_all(&dir).map_err(|e| format!("create moments dir: {e}"))?;
+
+        let life_title = self
+            .get_life(life_id)
+            .map(|l| l.title.clone())
+            .unwrap_or_else(|| "World".to_string());
+        let moment = WorldMoment {
+            id: format!("mom-{}", random_hex(6)),
+            life_id: life_id.to_string(),
+            life_title,
+            kind: kind.to_string(),
+            at_ms: now_ms,
+            at: now_iso8601(),
+            size_bytes: bytes.len() as u64,
+            sha256: sha256_hex(bytes),
+        };
+        atomic_write(&dir.join(format!("{}.bin", moment.id)), bytes)?;
+
+        let mut moments = self.list_world_moments();
+        moments.push(moment.clone());
+        self.prune_world_moments(&mut moments, now_ms);
+        self.save_moments_index(&moments)?;
+        Ok(moment)
+    }
+
+    /// Keeps spaced checkpoints (~10m, ~1h, ~1d, ~1w), birth saves, and replaced moments
+    /// within the fixed total byte budget (`self.moments_max_bytes`).
+    fn prune_world_moments(&self, moments: &mut Vec<WorldMoment>, now_ms: u64) {
+        moments.sort_by_key(|a| std::cmp::Reverse(a.at_ms));
+
+        // Step 1: Thin dense older checkpoints into spaced age buckets (10m, 1h, 1d, 1w).
+        // Keep the newest checkpoint and the closest representative for each coarser age bucket.
+        let targets = [
+            BUCKET_TEN_MIN_MS,
+            BUCKET_HOUR_MS,
+            BUCKET_DAY_MS,
+            BUCKET_WEEK_MS,
+        ];
+        let mut keep_checkpoints: BTreeSet<String> = BTreeSet::new();
+        let checkpoints: Vec<&WorldMoment> =
+            moments.iter().filter(|m| m.kind == "checkpoint").collect();
+        if let Some(newest) = checkpoints.first() {
+            keep_checkpoints.insert(newest.id.clone());
+        }
+        for (idx, &target_age) in targets.iter().enumerate() {
+            let min_age = if idx == 0 {
+                BUCKET_TEN_MIN_MS / 2
+            } else {
+                targets[idx - 1]
+            };
+            let max_age = if idx + 1 < targets.len() {
+                targets[idx + 1]
+            } else {
+                u64::MAX
+            };
+            if let Some(best) = checkpoints
+                .iter()
+                .filter(|m| {
+                    let age = now_ms.saturating_sub(m.at_ms);
+                    age >= min_age && age < max_age
+                })
+                .min_by_key(|m| now_ms.saturating_sub(m.at_ms).abs_diff(target_age))
+            {
+                keep_checkpoints.insert(best.id.clone());
+            }
+        }
+        // Keep checkpoints younger than 10 minutes or chosen as a bucket representative.
+        let mut removed_ids = Vec::new();
+        moments.retain(|m| {
+            if m.kind != "checkpoint" {
+                return true;
+            }
+            let age = now_ms.saturating_sub(m.at_ms);
+            if age < BUCKET_TEN_MIN_MS || keep_checkpoints.contains(&m.id) {
+                true
+            } else {
+                removed_ids.push(m.id.clone());
+                false
+            }
+        });
+
+        // Step 2: Enforce fixed total size budget and count cap by dropping the oldest moments first
+        // (always keeping at least the newest moment if it fits or is the only one).
+        let mut total_bytes: u64 = moments.iter().map(|m| m.size_bytes).sum();
+        while moments.len() > 1
+            && (total_bytes > self.moments_max_bytes || moments.len() > MAX_MOMENTS_COUNT)
+        {
+            if let Some(oldest) = moments.pop() {
+                total_bytes = total_bytes.saturating_sub(oldest.size_bytes);
+                removed_ids.push(oldest.id);
+            }
+        }
+
+        let dir = self.moments_dir();
+        for id in removed_ids {
+            let _ = fs::remove_file(dir.join(format!("{id}.bin")));
+        }
+    }
+
+    /// Brings back an earlier saved moment into the current life, keeping the replaced moment
+    /// as a `"replaced"` entry so nothing is lost.
+    pub fn restore_world_moment(
+        &self,
+        moment_id: &str,
+    ) -> Result<(WorldMoment, Option<WorldMoment>), String> {
+        let norm = normalize_genome_path(moment_id, false).map_err(|_| "Invalid moment id.")?;
+        if norm.contains('/') {
+            return Err("Invalid moment id.".to_string());
+        }
+        let moments = self.list_world_moments();
+        let target = moments
+            .into_iter()
+            .find(|m| m.id == norm)
+            .ok_or_else(|| "That saved moment is no longer available.".to_string())?;
+
+        let moment_path = self.moments_dir().join(format!("{}.bin", target.id));
+        let bytes = fs::read(&moment_path)
+            .map_err(|_| "Could not read that saved moment from disk.".to_string())?;
+
+        let cur_life = self.current_life_id().to_string();
+        let cur_latest_path = self.root.join("saves").join(&cur_life).join("latest.bin");
+        let replaced_moment = if cur_latest_path.is_file()
+            && let Ok(existing) = fs::read(&cur_latest_path)
+            && existing != bytes
+        {
+            Some(self.record_world_moment_at(&cur_life, "replaced", &existing, now_epoch_ms())?)
+        } else {
+            None
+        };
+
+        // Write restored bytes into current life's latest.bin (keeping prior latest in previous.bin).
+        let dir = self.root.join("saves").join(&cur_life);
+        fs::create_dir_all(&dir).map_err(|e| format!("create save dir: {e}"))?;
+        if cur_latest_path.is_file()
+            && let Ok(old_bytes) = fs::read(&cur_latest_path)
+            && old_bytes != bytes
+        {
+            atomic_write(&dir.join("previous.bin"), &old_bytes)?;
+        }
+        atomic_write(&cur_latest_path, &bytes)?;
+
+        Ok((target, replaced_moment))
+    }
+
+    pub fn load_held_wish(&self) -> Option<HeldWish> {
+        let raw = fs::read(self.root.join("held_wish.json")).ok()?;
+        let hw: HeldWish = serde_json::from_slice(&raw).ok()?;
+        if hw.text.trim().is_empty() {
+            return None;
+        }
+        Some(hw)
+    }
+
+    pub fn save_held_wish(&self, wish: &HeldWish) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(wish).map_err(|e| e.to_string())?;
+        atomic_write(&self.root.join("held_wish.json"), &bytes)
+    }
+
+    pub fn clear_held_wish(&self) {
+        let _ = fs::remove_file(self.root.join("held_wish.json"));
+    }
+
+    pub fn load_held_birth(&self) -> Option<HeldBirth> {
+        let raw = fs::read(self.root.join("held_birth.json")).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
+    pub fn save_held_birth(&self, held: &HeldBirth) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(held).map_err(|e| e.to_string())?;
+        atomic_write(&self.root.join("held_birth.json"), &bytes)
+    }
+
+    pub fn clear_held_birth(&self) {
+        let _ = fs::remove_file(self.root.join("held_birth.json"));
     }
 
     pub fn save_portrait(&self, life_id: &str, bytes: &[u8], ext: &str) -> Result<(), String> {

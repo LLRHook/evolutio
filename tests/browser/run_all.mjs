@@ -21,6 +21,7 @@ const suites = [
   { name: "l1_e2e", file: path.join(here, "l1_e2e.mjs") },
   { name: "l5_keeper", file: path.join(here, "l5_keeper.mjs") },
   { name: "l5_trial_and_say", file: path.join(here, "l5_trial_and_say.mjs") },
+  { name: "l5_world_never_lost", file: path.join(here, "l5_world_never_lost.mjs") },
   { name: "l5_core_rebuild", file: path.join(here, "l5_core_rebuild.mjs") },
 ];
 

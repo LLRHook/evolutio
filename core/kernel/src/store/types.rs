@@ -138,3 +138,72 @@ pub struct PendingWatchdog {
     pub new_life: String,
     pub previous_life: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldWish {
+    pub text: String,
+    #[serde(default = "default_held_litter")]
+    pub litter: u8,
+}
+
+fn default_held_litter() -> u8 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldCandidate {
+    pub candidate_id: String,
+    pub title: String,
+    pub summary: String,
+    pub tree: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait_ext: Option<String>,
+    pub touches_frame: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub built_core_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldBirth {
+    pub wish_id: String,
+    pub wish_text: String,
+    pub litter: u8,
+    pub parent_id: String,
+    pub mind_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub litter_tag: Option<String>,
+    pub reason: String,
+    pub winner: HeldCandidate,
+    #[serde(default)]
+    pub siblings: Vec<HeldCandidate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorldMoment {
+    pub id: String,
+    pub life_id: String,
+    pub life_title: String,
+    /// `"birth"`, `"checkpoint"`, or `"replaced"`.
+    pub kind: String,
+    pub at_ms: u64,
+    pub at: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveWhich {
+    Latest,
+    Previous,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveLoadError {
+    InvalidLife,
+    Io(String),
+}

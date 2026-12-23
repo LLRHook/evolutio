@@ -14,12 +14,30 @@ use tokio_util::sync::CancellationToken;
 use crate::AppState;
 use crate::security::random_hex;
 
-pub use self::birth::arm_frame_watchdog;
+pub use self::birth::{arm_frame_watchdog, resume_held_birth_on_boot};
 use self::birth::{birth_candidate, record_stillborn};
 use self::grow::{CandidateOutcome, grow_candidate};
 pub use self::trial::{ProbeReport, TrialFailure, deliver_probe_report, run_trial};
 
 const MAX_TRIAL_RETRIES: usize = 4;
+
+#[derive(Debug, Clone)]
+pub enum SaveReply {
+    Saved(Vec<u8>),
+    NothingToSave,
+    Failed(String),
+}
+
+pub struct PendingSaveRequest {
+    pub request_id: String,
+    pub tx: oneshot::Sender<SaveReply>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BirthDecision {
+    Retry,
+    Proceed,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LitterCandidateView {
@@ -35,6 +53,8 @@ pub struct ActiveWishInfo {
     pub text: String,
     pub litter: u8,
     pub phase: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -86,6 +106,7 @@ async fn take_next_queued(state: &Arc<AppState>) -> Option<QueuedWish> {
         text: next.text.clone(),
         litter: next.litter,
         phase: "thinking".to_string(),
+        reason: None,
         ask: None,
         candidates: Vec::new(),
     });
@@ -130,6 +151,8 @@ pub async fn stop_wish(state: &Arc<AppState>, wish_id: &str) -> bool {
         }
         coord.ask_waiter = None;
         coord.choose_waiter = None;
+        coord.birth_decision_waiter = None;
+        coord.save_waiter = None;
         return true;
     }
     let before = coord.queue.len();
@@ -185,30 +208,124 @@ pub async fn choose_litter(
     Ok(())
 }
 
-pub async fn notify_save_completed(state: &Arc<AppState>) {
+pub async fn notify_save_put_result(
+    state: &Arc<AppState>,
+    request_id: Option<&str>,
+    result: Result<Vec<u8>, String>,
+) {
     let mut coord = state.wish_coord.lock().await;
-    if let Some(tx) = coord.save_waiter.take() {
-        let _ = tx.send(());
+    let matches = coord.save_waiter.as_ref().is_some_and(|w| {
+        request_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none_or(|id| w.request_id == id)
+    });
+    if matches && let Some(waiter) = coord.save_waiter.take() {
+        let reply = match result {
+            Ok(bytes) => SaveReply::Saved(bytes),
+            Err(reason) => SaveReply::Failed(reason),
+        };
+        let _ = waiter.tx.send(reply);
     }
 }
 
-/// Asks the running game to save and waits briefly for `PUT /api/save`.
-pub async fn request_save_before_transition(state: &Arc<AppState>) {
+pub async fn deliver_save_answer(
+    state: &Arc<AppState>,
+    request_id: &str,
+    result: &str,
+    reason: Option<String>,
+) -> Result<(), String> {
+    let reply = match result.trim() {
+        "nothing" => SaveReply::NothingToSave,
+        "failed" => SaveReply::Failed(
+            reason
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "The running game could not save your world.".to_string()),
+        ),
+        _ => {
+            return Err("Save answer result must be \"nothing\" or \"failed\".".to_string());
+        }
+    };
+    let mut coord = state.wish_coord.lock().await;
+    let req_clean = request_id.trim();
+    let matches = coord
+        .save_waiter
+        .as_ref()
+        .is_some_and(|w| req_clean.is_empty() || w.request_id == req_clean);
+    if matches && let Some(waiter) = coord.save_waiter.take() {
+        let _ = waiter.tx.send(reply);
+    }
+    Ok(())
+}
+
+pub async fn deliver_birth_decision(state: &Arc<AppState>, action: &str) -> Result<(), String> {
+    let decision = match action.trim() {
+        "retry" => BirthDecision::Retry,
+        "proceed" => BirthDecision::Proceed,
+        _ => return Err("Birth action must be \"retry\" or \"proceed\".".to_string()),
+    };
+    let mut coord = state.wish_coord.lock().await;
+    let Some(tx) = coord.birth_decision_waiter.take() else {
+        return Err("No birth is currently waiting for a decision.".to_string());
+    };
+    let _ = tx.send(decision);
+    Ok(())
+}
+
+/// Asks the running game to save and waits up to `timeout` for `PUT /api/save` or `POST /api/save/answer`.
+/// Returns `None` if cancelled before an answer arrived.
+pub async fn request_save_with_timeout(
+    state: &Arc<AppState>,
+    wish_id: Option<&str>,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Option<SaveReply> {
+    let request_id = format!("save-{}", random_hex(6));
     let (tx, rx) = oneshot::channel();
     {
         let mut coord = state.wish_coord.lock().await;
-        coord.save_waiter = Some(tx);
+        coord.save_waiter = Some(PendingSaveRequest {
+            request_id: request_id.clone(),
+            tx,
+        });
     }
     state.emit(
         "status",
         serde_json::json!({
+            "wish": wish_id,
             "phase": "saving",
-            "saveRequest": true
+            "saveRequest": true,
+            "request": request_id,
+            "saveRequestId": request_id
         }),
     );
-    let _ = tokio::time::timeout(Duration::from_millis(1200), rx).await;
+    let outcome = tokio::select! {
+        _ = cancel.cancelled() => None,
+        res = tokio::time::timeout(timeout, rx) => match res {
+            Ok(Ok(reply)) => Some(reply),
+            Ok(Err(_)) => Some(SaveReply::Failed("The save request was interrupted.".to_string())),
+            Err(_) => Some(SaveReply::Failed(format!(
+                "The running game did not finish saving within {} seconds.",
+                timeout.as_secs().max(1)
+            ))),
+        }
+    };
     let mut coord = state.wish_coord.lock().await;
-    coord.save_waiter = None;
+    if coord
+        .save_waiter
+        .as_ref()
+        .is_some_and(|w| w.request_id == request_id)
+    {
+        coord.save_waiter = None;
+    }
+    outcome
+}
+
+/// Best-effort short save request for manual transitions (return, hand edit, close).
+pub async fn request_save_before_transition(state: &Arc<AppState>) {
+    let cancel = CancellationToken::new();
+    let _ = request_save_with_timeout(state, None, Duration::from_millis(1200), &cancel).await;
 }
 
 async fn run_wish(state: Arc<AppState>, wish: QueuedWish) {
@@ -512,4 +629,6 @@ async fn clear_active_wish(state: &Arc<AppState>) {
     coord.cancel = None;
     coord.ask_waiter = None;
     coord.choose_waiter = None;
+    coord.birth_decision_waiter = None;
+    coord.save_waiter = None;
 }

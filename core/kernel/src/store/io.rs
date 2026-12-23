@@ -177,6 +177,31 @@ pub fn trim_ascii_whitespace(mut s: &[u8]) -> &[u8] {
     s
 }
 
+pub fn is_disk_full_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("no space left")
+        || low.contains("enospc")
+        || low.contains("disk full")
+        || low.contains("os error 28")
+        || low.contains("not enough space")
+        || low.contains("storagefull")
+        || low.contains("quota exceeded")
+}
+
+/// Converts any low-level disk/filesystem error into a plain player-facing sentence with zero paths.
+pub fn plain_disk_error(err: &str) -> String {
+    if is_disk_full_error(err) {
+        return "Your disk is full, so Evolutio could not save your changes. Free up some space and try again."
+            .to_string();
+    }
+    let low = err.to_ascii_lowercase();
+    if low.contains("permission denied") || low.contains("read-only file system") {
+        return "Evolutio could not write to its data folder. Check disk permissions and try again."
+            .to_string();
+    }
+    "Could not save to disk. Check that you have free disk space and try again.".to_string()
+}
+
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

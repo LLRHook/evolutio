@@ -285,7 +285,11 @@ pub async fn page_recovery() -> Html<String> {
     <span>Show kept hand edits, unchosen variants and versions that did not survive</span>
   </label>
 </p>
-<ul id="lives-list" class="list"></ul>"#,
+<ul id="lives-list" class="list"></ul>
+
+<h2>Earlier moments of your world</h2>
+<p class="note">Evolutio keeps snapshots before each new version and spaced checkpoints over time. Bringing back an earlier moment keeps the moment you are replacing too.</p>
+<ul id="moments-list" class="list"></ul>"#,
     )
 }
 

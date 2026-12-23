@@ -16,7 +16,7 @@ use crate::minds::{
 };
 use crate::protocol::{ProtocolEvent, ProtocolParser};
 use crate::security::random_hex;
-use crate::store::{MindConfig, touches_frame_or_bridge};
+use crate::store::{MindConfig, plain_disk_error, touches_frame_or_bridge};
 use crate::vendor::fetch_vendor_file;
 use crate::{AppState, FailedAttempt};
 
@@ -142,16 +142,16 @@ pub(super) async fn grow_candidate(
         if let Some(ref attempt) = resume_attempt {
             let dir = store
                 .candidate_dir(&candidate_id)
-                .map_err(GrowFailure::non_resumable)?;
+                .map_err(|e| GrowFailure::non_resumable(plain_disk_error(&e)))?;
             let _ = std::fs::remove_dir_all(&dir);
             store
                 .materialize_tree_to_dir(&attempt.tree, &dir)
-                .map_err(GrowFailure::non_resumable)?;
+                .map_err(|e| GrowFailure::non_resumable(plain_disk_error(&e)))?;
             dir
         } else {
             store
                 .create_candidate_from_current(&candidate_id)
-                .map_err(GrowFailure::non_resumable)?
+                .map_err(|e| GrowFailure::non_resumable(plain_disk_error(&e)))?
         }
     };
 
@@ -383,7 +383,7 @@ pub(super) async fn grow_candidate(
                         (
                             store
                                 .snapshot_dir_to_tree(&candidate_dir)
-                                .map_err(GrowFailure::non_resumable)?,
+                                .map_err(|e| GrowFailure::non_resumable(plain_disk_error(&e)))?,
                             store.root().to_path_buf(),
                         )
                     };
@@ -546,7 +546,7 @@ pub(super) async fn grow_candidate(
                     let store = state.store.lock().unwrap();
                     store
                         .snapshot_dir_to_tree(&candidate_dir)
-                        .map_err(GrowFailure::non_resumable)?
+                        .map_err(|e| GrowFailure::non_resumable(plain_disk_error(&e)))?
                 };
                 let check_frame = touches_frame_or_bridge(&parent_tree, &tree);
                 loop {
@@ -618,7 +618,7 @@ pub(super) async fn grow_candidate(
                     let store = state.store.lock().unwrap();
                     store
                         .snapshot_dir_to_tree(&candidate_dir)
-                        .map_err(GrowFailure::non_resumable)?
+                        .map_err(|e| GrowFailure::non_resumable(plain_disk_error(&e)))?
                 };
                 let check_frame = touches_frame_or_bridge(&parent_tree, &tree);
                 loop {

@@ -35,7 +35,8 @@ with open(${JSON.stringify(LOG_FILE)}, "a") as f:
 def varied_html(tag, extra_js=""):
     return f"""<!doctype html><html><body style="margin:0;background:#111;">
 <canvas id="c" width="320" height="240" style="width:100vw;height:100vh;display:block;"></canvas>
-<script>
+<script type="module">
+import {{ evo }} from "/bridge/evo.js";
 const c = document.getElementById("c");
 const ctx = c.getContext("2d");
 function drawVaried() {{

@@ -496,6 +496,7 @@ pub async fn api_limits_set(
 
 pub async fn api_recovery_list(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let store = state.store.lock().unwrap();
+    let now_ms = crate::store::now_epoch_ms();
     let lives: Vec<_> = store
         .list_summaries()
         .into_iter()
@@ -515,9 +516,27 @@ pub async fn api_recovery_list(State(state): State<Arc<AppState>>) -> Json<serde
             })
         })
         .collect();
+    let moments: Vec<_> = store
+        .list_world_moments()
+        .into_iter()
+        .map(|m| {
+            let age_secs = now_ms.saturating_sub(m.at_ms) / 1000;
+            serde_json::json!({
+                "id": m.id,
+                "lifeId": m.life_id,
+                "lifeTitle": m.life_title,
+                "kind": m.kind,
+                "at": m.at,
+                "atMs": m.at_ms,
+                "ageSecs": age_secs,
+                "sizeBytes": m.size_bytes,
+            })
+        })
+        .collect();
     Json(serde_json::json!({
         "current": store.current_life_id(),
-        "lives": lives
+        "lives": lives,
+        "moments": moments
     }))
 }
 
@@ -595,6 +614,46 @@ pub async fn api_recovery_return(
                 .into_response()
         }
         Err(e) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": e}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RestoreMomentReq {
+    moment: String,
+}
+
+pub async fn api_recovery_restore_moment(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RestoreMomentReq>,
+) -> Response {
+    let res = {
+        let store = state.store.lock().unwrap();
+        store
+            .restore_world_moment(&req.moment)
+            .map(|(restored, replaced)| (store.current_life_id().to_string(), restored, replaced))
+    };
+    match res {
+        Ok((cur_life, restored, replaced)) => {
+            state.set_save_error(None);
+            state.emit(
+                "returned",
+                serde_json::json!({
+                    "life": cur_life,
+                    "reloadFrame": false
+                }),
+            );
+            Json(serde_json::json!({
+                "ok": true,
+                "moment": restored.id,
+                "replacedMoment": replaced.map(|m| m.id),
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e})),
+        )
+            .into_response(),
     }
 }
 

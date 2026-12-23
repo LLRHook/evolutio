@@ -3,20 +3,25 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use base64::Engine;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 use crate::core_rebuild::{activate_rebuilt_core_for_tree, core_tree_hash};
 use crate::security::random_hex;
 use crate::store::{
-    Fate, Life, PendingWatchdog, changed_prefixes, now_epoch_ms, now_iso8601,
-    touches_frame_or_bridge,
+    Fate, HeldBirth, HeldCandidate, Life, PendingWatchdog, changed_prefixes, now_epoch_ms,
+    now_iso8601, plain_disk_error, touches_frame_or_bridge,
 };
 
 use super::actions::decode_data_url_portrait;
 use super::grow::CandidateOutcome;
 use super::trial::run_trial;
-use super::{QueuedWish, request_save_before_transition};
+use super::{
+    ActiveWishInfo, BirthDecision, QueuedWish, SaveReply, clear_active_wish,
+    request_save_before_transition, request_save_with_timeout,
+};
 
 /// Arms the 8-second frame-alive watchdog (persisted on disk so restarts preserve it).
 pub fn arm_frame_watchdog(state: Arc<AppState>, new_life_id: String, previous_life_id: String) {
@@ -76,6 +81,222 @@ pub fn arm_frame_watchdog(state: Arc<AppState>, new_life_id: String, previous_li
     });
 }
 
+fn to_held_candidate(c: &CandidateOutcome) -> HeldCandidate {
+    let (portrait_b64, portrait_ext) = match c.portrait {
+        Some((ref bytes, ext)) => (
+            Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+            Some(ext.to_string()),
+        ),
+        None => (None, None),
+    };
+    HeldCandidate {
+        candidate_id: c.candidate_id.clone(),
+        title: c.title.clone(),
+        summary: c.summary.clone(),
+        tree: c.tree.clone(),
+        portrait_b64,
+        portrait_ext,
+        touches_frame: c.touches_frame,
+        built_core_id: c.built_core_id.clone(),
+    }
+}
+
+fn from_held_candidate(c: HeldCandidate) -> CandidateOutcome {
+    let portrait = match (c.portrait_b64, c.portrait_ext.as_deref()) {
+        (Some(b64), Some("webp")) => base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .ok()
+            .map(|b| (b, "webp")),
+        (Some(b64), Some("png")) => base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .ok()
+            .map(|b| (b, "png")),
+        _ => None,
+    };
+    CandidateOutcome {
+        candidate_id: c.candidate_id,
+        title: c.title,
+        summary: c.summary,
+        tree: c.tree,
+        portrait,
+        touches_frame: c.touches_frame,
+        built_core_id: c.built_core_id,
+    }
+}
+
+/// Restores a persisted `held_birth.json` on startup so `/api/status` reports `phase: "save-held"`
+/// and `POST /api/birth` (`retry` or `proceed`) can resolve it across a restart.
+pub async fn resume_held_birth_on_boot(state: Arc<AppState>, held: HeldBirth) {
+    let cancel = CancellationToken::new();
+    {
+        let mut coord = state.wish_coord.lock().await;
+        coord.active = Some(ActiveWishInfo {
+            id: held.wish_id.clone(),
+            text: held.wish_text.clone(),
+            litter: held.litter,
+            phase: "save-held".to_string(),
+            reason: Some(held.reason.clone()),
+            ask: None,
+            candidates: Vec::new(),
+        });
+        coord.cancel = Some(cancel.clone());
+    }
+
+    let shutdown = state.shutdown.clone();
+    tokio::spawn(async move {
+        let wish = QueuedWish {
+            id: held.wish_id.clone(),
+            text: held.wish_text.clone(),
+            litter: held.litter,
+            continue_last: false,
+        };
+        let winner = from_held_candidate(held.winner);
+        let siblings: Vec<CandidateOutcome> =
+            held.siblings.into_iter().map(from_held_candidate).collect();
+        let saved_bytes = wait_while_birth_held(
+            &state,
+            &wish,
+            &winner,
+            &siblings,
+            &held.parent_id,
+            &held.mind_name,
+            held.litter_tag.clone(),
+            held.reason,
+            cancel.clone(),
+            shutdown,
+        )
+        .await;
+        match saved_bytes {
+            Some(opt_bytes) => {
+                commit_birth_now(
+                    &state,
+                    &wish,
+                    winner,
+                    siblings,
+                    &held.parent_id,
+                    &held.mind_name,
+                    held.litter_tag,
+                    opt_bytes,
+                )
+                .await;
+                clear_active_wish(&state).await;
+            }
+            None => {
+                if !state.shutdown.is_cancelled() {
+                    state.store.lock().unwrap().clear_held_birth();
+                    state.emit(
+                        "failed",
+                        serde_json::json!({ "wish": wish.id, "reason": "Stopped." }),
+                    );
+                    clear_active_wish(&state).await;
+                }
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_while_birth_held(
+    state: &Arc<AppState>,
+    wish: &QueuedWish,
+    winner: &CandidateOutcome,
+    siblings: &[CandidateOutcome],
+    parent_id: &str,
+    mind_name: &str,
+    litter_tag: Option<String>,
+    mut reason: String,
+    cancel: CancellationToken,
+    shutdown: CancellationToken,
+) -> Option<Option<Vec<u8>>> {
+    loop {
+        let held_record = HeldBirth {
+            wish_id: wish.id.clone(),
+            wish_text: wish.text.clone(),
+            litter: wish.litter,
+            parent_id: parent_id.to_string(),
+            mind_name: mind_name.to_string(),
+            litter_tag: litter_tag.clone(),
+            reason: reason.clone(),
+            winner: to_held_candidate(winner),
+            siblings: siblings.iter().map(to_held_candidate).collect(),
+        };
+        {
+            let store = state.store.lock().unwrap();
+            let _ = store.save_held_birth(&held_record);
+        }
+
+        let (dec_tx, dec_rx) = oneshot::channel();
+        {
+            let mut coord = state.wish_coord.lock().await;
+            if let Some(a) = coord.active.as_mut() {
+                a.phase = "save-held".to_string();
+                a.reason = Some(reason.clone());
+            }
+            coord.birth_decision_waiter = Some(dec_tx);
+        }
+        state.emit(
+            "status",
+            serde_json::json!({
+                "wish": wish.id,
+                "phase": "save-held",
+                "reason": reason
+            }),
+        );
+        state.emit(
+            "say",
+            serde_json::json!({
+                "wish": wish.id,
+                "text": reason
+            }),
+        );
+
+        let decision = tokio::select! {
+            _ = shutdown.cancelled() => return None,
+            _ = cancel.cancelled() => return None,
+            res = dec_rx => match res {
+                Ok(d) => d,
+                Err(_) => return None,
+            },
+        };
+
+        match decision {
+            BirthDecision::Proceed => {
+                {
+                    let mut coord = state.wish_coord.lock().await;
+                    if let Some(a) = coord.active.as_mut() {
+                        a.reason = None;
+                    }
+                }
+                return Some(None);
+            }
+            BirthDecision::Retry => {
+                {
+                    let mut coord = state.wish_coord.lock().await;
+                    if let Some(a) = coord.active.as_mut() {
+                        a.phase = "saving".to_string();
+                        a.reason = None;
+                    }
+                }
+                match request_save_with_timeout(
+                    state,
+                    Some(&wish.id),
+                    state.birth_save_timeout,
+                    &cancel,
+                )
+                .await
+                {
+                    None => return None,
+                    Some(SaveReply::Saved(bytes)) => return Some(Some(bytes)),
+                    Some(SaveReply::NothingToSave) => return Some(None),
+                    Some(SaveReply::Failed(next_reason)) => {
+                        reason = next_reason;
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(super) async fn birth_candidate(
     state: &Arc<AppState>,
     wish: &QueuedWish,
@@ -85,13 +306,96 @@ pub(super) async fn birth_candidate(
     mind_name: &str,
     litter_tag: Option<String>,
 ) {
-    request_save_before_transition(state).await;
+    let cancel = {
+        let coord = state.wish_coord.lock().await;
+        coord.cancel.clone().unwrap_or_default()
+    };
 
+    let saved_bytes =
+        match request_save_with_timeout(state, Some(&wish.id), state.birth_save_timeout, &cancel)
+            .await
+        {
+            None => {
+                state.emit(
+                    "failed",
+                    serde_json::json!({ "wish": wish.id, "reason": "Stopped." }),
+                );
+                return;
+            }
+            Some(SaveReply::Saved(bytes)) => Some(bytes),
+            Some(SaveReply::NothingToSave) => None,
+            Some(SaveReply::Failed(reason)) => {
+                match wait_while_birth_held(
+                    state,
+                    wish,
+                    &winner,
+                    &siblings,
+                    parent_id,
+                    mind_name,
+                    litter_tag.clone(),
+                    reason,
+                    cancel.clone(),
+                    state.shutdown.clone(),
+                )
+                .await
+                {
+                    Some(opt_bytes) => opt_bytes,
+                    None => {
+                        if !state.shutdown.is_cancelled() {
+                            let store = state.store.lock().unwrap();
+                            store.clear_held_birth();
+                            store.remove_candidate(&winner.candidate_id);
+                            for s in &siblings {
+                                store.remove_candidate(&s.candidate_id);
+                            }
+                            drop(store);
+                            state.emit(
+                                "failed",
+                                serde_json::json!({ "wish": wish.id, "reason": "Stopped." }),
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
+        };
+
+    commit_birth_now(
+        state,
+        wish,
+        winner,
+        siblings,
+        parent_id,
+        mind_name,
+        litter_tag,
+        saved_bytes,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_birth_now(
+    state: &Arc<AppState>,
+    wish: &QueuedWish,
+    winner: CandidateOutcome,
+    siblings: Vec<CandidateOutcome>,
+    parent_id: &str,
+    mind_name: &str,
+    litter_tag: Option<String>,
+    saved_bytes: Option<Vec<u8>>,
+) {
     let new_life_id = format!("life-{}", random_hex(6));
     let mut sibling_ids = Vec::new();
 
     {
         let mut store = state.store.lock().unwrap();
+        store.clear_held_birth();
+        if let Some(ref bytes) = saved_bytes {
+            let _ = store.record_birth_moment(parent_id, bytes);
+        } else if let Ok(Some(existing)) = store.load_world_state(parent_id) {
+            let _ = store.record_birth_moment(parent_id, &existing);
+        }
+
         for sib in &siblings {
             let sib_id = format!("life-{}", random_hex(6));
             let sib_life = Life {
@@ -131,7 +435,7 @@ pub(super) async fn birth_candidate(
             tracing::error!("Failed recording life: {e}");
             state.emit(
                 "failed",
-                serde_json::json!({"wish": wish.id, "reason": "Could not save the new version to disk. Check that you have free disk space."}),
+                serde_json::json!({"wish": wish.id, "reason": plain_disk_error(&e)}),
             );
             return;
         }
@@ -152,7 +456,7 @@ pub(super) async fn birth_candidate(
             }
             state.emit(
                 "failed",
-                serde_json::json!({"wish": wish.id, "reason": "Could not switch to the new version on disk. Check that you have free disk space."}),
+                serde_json::json!({"wish": wish.id, "reason": plain_disk_error(&e)}),
             );
             return;
         }
