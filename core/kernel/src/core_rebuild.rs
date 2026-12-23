@@ -907,9 +907,9 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
         let bin_exists = bin_path.is_file();
         if state.failures >= 2 || !bin_exists {
             let notice = if !bin_exists {
-                "Your rebuilt core could not be found, so Evolutio switched back to the previous working core.".to_string()
+                "Your own core could not be found, so Evolutio switched back to the last one that worked.".to_string()
             } else {
-                "Your rebuilt core did not finish cleanly twice in a row, so Evolutio switched back to the previous working core. You can switch back in Keeper -> Core.".to_string()
+                "Your own core closed unexpectedly twice, so Evolutio switched back to the last one that worked. To try yours again, open Core.".to_string()
             };
             tracing::warn!(
                 bad_core = %active_id,
@@ -949,7 +949,7 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
             Err(e) => {
                 let _ = fs::remove_file(&status_file);
                 let _ = fs::remove_file(&err_file);
-                let notice = "The rebuilt core could not be started, so Evolutio switched back to the previous working core. You can switch back in Keeper -> Core.".to_string();
+                let notice = "Your own core could not start, so Evolutio switched back to the last one that worked. To try yours again, open Core.".to_string();
                 tracing::warn!("Could not start rebuilt core {active_id}: {e}; reverting.");
                 if !fall_back_from(data_dir, &active_id, true, &notice) {
                     return None;
@@ -1063,7 +1063,7 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
             // The unfinished-start count was already incremented before spawn; at two in a row,
             // switch back to the previous/built-in core immediately so the next start is clean.
             if recorded_failures >= 2 {
-                let notice = "Your rebuilt core did not finish cleanly twice in a row, so Evolutio switched back to the previous working core. You can switch back in Keeper -> Core.".to_string();
+                let notice = "Your own core closed unexpectedly twice, so Evolutio switched back to the last one that worked. To try yours again, open Core.".to_string();
                 let reverted = update_launcher_core_state(data_dir, &active_id, |s| {
                     if s.failures >= 2 {
                         let bad = s.active.take();
@@ -1121,7 +1121,7 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
             let _ = child.kill();
             let _ = child.wait();
             let notice = format!(
-                "The rebuilt core did not respond within {} seconds, so Evolutio switched back to the previous working core. You can switch back in Keeper -> Core.",
+                "Your own core did not answer within {} seconds, so Evolutio switched back to the last one that worked. To try yours again, open Core.",
                 timeout.as_secs()
             );
             tracing::warn!(
@@ -1135,7 +1135,7 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
         }
 
         let code = early_exit.unwrap_or(1);
-        let notice = "The rebuilt core stopped during startup, so Evolutio switched back to the previous working core. You can switch back in Keeper -> Core.".to_string();
+        let notice = "Your own core stopped while starting, so Evolutio switched back to the last one that worked. To try yours again, open Core.".to_string();
         tracing::warn!("Rebuilt core {active_id} exited before ready (code {code}); reverting.");
         if !fall_back_from(data_dir, &active_id, true, &notice) {
             return None;
