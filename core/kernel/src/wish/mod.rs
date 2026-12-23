@@ -588,7 +588,7 @@ async fn run_wish(state: Arc<AppState>, wish: QueuedWish) {
             "failed",
             serde_json::json!({
                 "wish": wish.id,
-                "reason": "Stopped before choosing from the litter."
+                "reason": "Stopped."
             }),
         );
         clear_active_wish(&state).await;
