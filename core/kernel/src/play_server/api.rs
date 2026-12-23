@@ -161,6 +161,30 @@ pub async fn api_lives(State(state): State<Arc<AppState>>) -> Json<serde_json::V
 }
 
 #[derive(Deserialize)]
+pub struct RulesQuery {
+    #[serde(default)]
+    at: Option<String>,
+}
+
+pub async fn api_rules(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<RulesQuery>,
+) -> Response {
+    let res = {
+        let store = state.store.lock().unwrap();
+        store.list_rule_files(q.at.as_deref())
+    };
+    match res {
+        Ok(files) => Json(serde_json::json!({ "rules": files })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
 pub struct ReturnBody {
     life: String,
 }

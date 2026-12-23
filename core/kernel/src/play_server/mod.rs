@@ -28,6 +28,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/wish/answer", post(api::api_wish_answer))
         .route("/choose", post(api::api_choose))
         .route("/lives", get(api::api_lives))
+        .route("/rules", get(api::api_rules))
         .route("/return", post(api::api_return))
         .route("/portrait/{life}", get(api::api_portrait))
         .route("/ask", post(api::api_ask))

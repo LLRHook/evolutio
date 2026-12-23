@@ -191,29 +191,38 @@ pub async fn api_minds_add(
             .into_response();
     }
 
-    let save_res = {
+    let (save_res, active_mind) = {
         let store = state.store.lock().unwrap();
         let mut file = store.load_minds().unwrap_or_default();
         file.minds.push(cfg.clone());
         if req.select || file.active.is_none() {
             file.active = Some(id.clone());
         }
-        store.save_minds(&file)
+        let active_view = file.active.as_deref().and_then(|aid| {
+            file.minds
+                .iter()
+                .find(|m| m.id == aid)
+                .map(|m| serde_json::json!({"name": m.name}))
+        });
+        (store.save_minds(&file), active_view)
     };
 
     match save_res {
-        Ok(()) => Json(serde_json::json!({
-            "mind": {
-                "id": cfg.id,
-                "name": cfg.name,
-                "kind": cfg.kind,
-                "base_url": cfg.base_url,
-                "model": cfg.model,
-                "command": cfg.command,
-                "args": cfg.args,
-            }
-        }))
-        .into_response(),
+        Ok(()) => {
+            state.emit("status", serde_json::json!({"mind": active_mind}));
+            Json(serde_json::json!({
+                "mind": {
+                    "id": cfg.id,
+                    "name": cfg.name,
+                    "kind": cfg.kind,
+                    "base_url": cfg.base_url,
+                    "model": cfg.model,
+                    "command": cfg.command,
+                    "args": cfg.args,
+                }
+            }))
+            .into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": e})),
@@ -301,18 +310,32 @@ pub async fn api_minds_select(
     State(state): State<Arc<AppState>>,
     Json(req): Json<MindIdReq>,
 ) -> Response {
-    let store = state.store.lock().unwrap();
-    let mut file = store.load_minds().unwrap_or_default();
-    if !file.minds.iter().any(|m| m.id == req.id) {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Mind not found."})),
+    let (res, active_mind) = {
+        let store = state.store.lock().unwrap();
+        let mut file = store.load_minds().unwrap_or_default();
+        let Some(found_name) = file
+            .minds
+            .iter()
+            .find(|m| m.id == req.id)
+            .map(|m| m.name.clone())
+        else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "Mind not found."})),
+            )
+                .into_response();
+        };
+        file.active = Some(req.id);
+        (
+            store.save_minds(&file),
+            Some(serde_json::json!({"name": found_name})),
         )
-            .into_response();
-    }
-    file.active = Some(req.id);
-    match store.save_minds(&file) {
-        Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
+    };
+    match res {
+        Ok(()) => {
+            state.emit("status", serde_json::json!({"mind": active_mind}));
+            Json(serde_json::json!({"ok": true})).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": e})),
@@ -326,14 +349,26 @@ pub async fn api_minds_remove(
     Json(req): Json<MindIdReq>,
 ) -> Response {
     state.secrets.delete_key(&req.id);
-    let store = state.store.lock().unwrap();
-    let mut file = store.load_minds().unwrap_or_default();
-    file.minds.retain(|m| m.id != req.id);
-    if file.active.as_deref() == Some(req.id.as_str()) {
-        file.active = file.minds.first().map(|m| m.id.clone());
-    }
-    match store.save_minds(&file) {
-        Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
+    let (res, active_mind) = {
+        let store = state.store.lock().unwrap();
+        let mut file = store.load_minds().unwrap_or_default();
+        file.minds.retain(|m| m.id != req.id);
+        if file.active.as_deref() == Some(req.id.as_str()) {
+            file.active = file.minds.first().map(|m| m.id.clone());
+        }
+        let active_view = file.active.as_deref().and_then(|aid| {
+            file.minds
+                .iter()
+                .find(|m| m.id == aid)
+                .map(|m| serde_json::json!({"name": m.name}))
+        });
+        (store.save_minds(&file), active_view)
+    };
+    match res {
+        Ok(()) => {
+            state.emit("status", serde_json::json!({"mind": active_mind}));
+            Json(serde_json::json!({"ok": true})).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": e})),

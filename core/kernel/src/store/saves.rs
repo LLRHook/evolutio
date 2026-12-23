@@ -85,6 +85,62 @@ impl Store {
         }
     }
 
+    /// Lists sorted `.js` filenames directly inside `game/rules/` for the current life,
+    /// a named life, or a nursery candidate.
+    pub fn list_rule_files(&self, at: Option<&str>) -> Result<Vec<String>, String> {
+        let collect_from_tree = |tree: &BTreeMap<String, String>| -> Vec<String> {
+            let mut out = Vec::new();
+            for key in tree.keys() {
+                if let Some(name) = key.strip_prefix("game/rules/")
+                    && !name.contains('/')
+                    && name.ends_with(".js")
+                    && !crate::paths::is_ignored_worktree_name(name)
+                {
+                    out.push(name.to_string());
+                }
+            }
+            out.sort();
+            out
+        };
+
+        let Some(raw_id) = at.filter(|s| !s.is_empty()) else {
+            return Ok(collect_from_tree(&self.current_life().tree));
+        };
+
+        let norm_id = normalize_genome_path(raw_id, false).map_err(|e| e.to_string())?;
+        if norm_id.contains('/') {
+            return Err("invalid identifier".to_string());
+        }
+        if let Some(life) = self.get_life(&norm_id) {
+            return Ok(collect_from_tree(&life.tree));
+        }
+
+        let dir = self.candidate_dir(&norm_id)?;
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let rules_dir =
+            resolve_under_root_no_symlinks(&dir, "game/rules").map_err(|e| e.to_string())?;
+        let Ok(rd) = fs::read_dir(&rules_dir) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if crate::paths::is_ignored_worktree_name(&name_str) || !name_str.ends_with(".js") {
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(entry.path())
+                && meta.is_file()
+            {
+                out.push(name_str.to_string());
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
     pub fn snapshot_dir_to_tree(&self, dir: &Path) -> Result<BTreeMap<String, String>, String> {
         self.snapshot_dir_to_tree_opts(dir, false)
     }
