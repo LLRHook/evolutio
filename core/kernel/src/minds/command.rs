@@ -13,6 +13,53 @@ use super::{
     MessageRole, MindError, MindEvent, MindRequest, StreamLimits, StreamOutcome, find_on_path,
 };
 
+/// RAII working directory for command minds: holds an exclusive sidecar lock file
+/// (`evolutio-cmd-<id>.lock` beside the folder, keeping the working directory itself completely
+/// empty) so startup cleanup of another Evolutio copy never deletes an active folder, and removes
+/// both folder and lock file on every return or cancellation path.
+struct CmdTempDir {
+    path: PathBuf,
+    lock_path: PathBuf,
+    _lock: Option<std::fs::File>,
+}
+
+impl CmdTempDir {
+    fn create() -> Result<Self, MindError> {
+        let dir_name = format!("evolutio-cmd-{}", random_hex(8));
+        let root = std::env::temp_dir();
+        let path = root.join(&dir_name);
+        let lock_path = root.join(format!("{dir_name}.lock"));
+        std::fs::create_dir_all(&path).map_err(|_| {
+            MindError::fatal("Could not prepare a clean working folder for the AI tool.")
+        })?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .ok()
+            .inspect(|f| {
+                let _ = f.try_lock();
+            });
+        Ok(Self {
+            path,
+            lock_path,
+            _lock: lock,
+        })
+    }
+}
+
+impl Drop for CmdTempDir {
+    fn drop(&mut self) {
+        if let Some(f) = self._lock.take() {
+            let _ = f.unlock();
+        }
+        let _ = std::fs::remove_dir_all(&self.path);
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
 pub(crate) async fn stream_command(
     cfg: &MindConfig,
     req: &MindRequest,
@@ -32,10 +79,8 @@ pub(crate) async fn stream_command(
     let args = effective_command_args(is_claude, &cfg.args);
     let stream_json = uses_stream_json(&args);
 
-    let tmp_dir = std::env::temp_dir().join(format!("evolutio-cmd-{}", random_hex(8)));
-    std::fs::create_dir_all(&tmp_dir).map_err(|_| {
-        MindError::fatal("Could not prepare a clean working folder for the AI tool.")
-    })?;
+    let tmp_dir_guard = CmdTempDir::create()?;
+    let tmp_dir = &tmp_dir_guard.path;
 
     let mut prompt = String::new();
     if !req.system.is_empty() {
@@ -52,7 +97,7 @@ pub(crate) async fn stream_command(
 
     let mut cmd = tokio::process::Command::new(&program);
     cmd.args(&args)
-        .current_dir(&tmp_dir)
+        .current_dir(tmp_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -76,7 +121,6 @@ pub(crate) async fn stream_command(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(_) => {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err(MindError::fatal(
                 "Could not start the AI tool on this computer. Check that it is still installed in Keeper -> Minds.",
             ));
@@ -127,6 +171,7 @@ pub(crate) async fn stream_command(
     let mut pending_utf8 = Vec::new();
     let mut line_buf = String::new();
     let mut total_bytes = 0usize;
+    let mut emitted_text = false;
     let mut json_state = StreamJsonState::default();
 
     let result = loop {
@@ -137,9 +182,12 @@ pub(crate) async fn stream_command(
             }
             _ = tokio::time::sleep_until(overall_deadline) => {
                 let _ = child.kill().await;
-                break Err(MindError::fatal(
-                    "The mind spent too long thinking without finishing. Try again, or raise the time limit in Keeper -> Limits.",
-                ));
+                let msg = if emitted_text || json_state.saw_stream_text {
+                    "The mind took too long to finish its reply. Try again, or raise the time limit in Keeper -> Limits."
+                } else {
+                    "The mind spent too long thinking without finishing. Try again, or raise the time limit in Keeper -> Limits."
+                };
+                break Err(MindError::fatal(msg));
             }
             _ = tokio::time::sleep(idle_limit) => {
                 let _ = child.kill().await;
@@ -253,6 +301,8 @@ pub(crate) async fn stream_command(
                             let is_ws_only = valid_chunk.bytes().all(|b| b.is_ascii_whitespace());
                             if is_ws_only {
                                 let _ = tx.try_send(MindEvent::Thinking);
+                            } else {
+                                emitted_text = true;
                             }
                             if tx.send(MindEvent::Text(valid_chunk)).await.is_err() {
                                 let _ = child.kill().await;
@@ -271,7 +321,7 @@ pub(crate) async fn stream_command(
         }
     };
 
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    drop(tmp_dir_guard);
     result
 }
 

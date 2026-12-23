@@ -13,8 +13,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 use crate::core_rebuild::{
-    detect_build_capabilities, detect_toolchain, dismiss_upgrade_notice, install_private_toolchain,
-    load_core_state, revert_to_builtin_core, sync_core_for_life,
+    activate_existing_core, core_binary_path, detect_build_capabilities, detect_toolchain,
+    dismiss_upgrade_notice, install_private_toolchain, load_core_state, revert_to_builtin_core,
+    sync_core_for_life,
 };
 use crate::minds::{
     ChatMessage, MessageRole, MindRequest, discover_minds, list_models, stream_mind_with_limits,
@@ -680,15 +681,15 @@ pub async fn api_core_status(State(state): State<Arc<AppState>>) -> Json<serde_j
             info
         })
     };
-    let fallback_notice = state
-        .startup_fallback_notice
-        .lock()
-        .unwrap()
-        .clone()
-        .or(core_state.fallback_notice);
+    let fallback_notice = core_state.fallback_notice.clone();
+    let reverted_core = core_state.last_reverted_core.clone().filter(|cid| {
+        core_state.active.as_deref() != Some(cid.as_str())
+            && core_binary_path(&data_dir, cid).is_file()
+    });
     Json(serde_json::json!({
         "activeCore": core_state.active,
         "previousCore": core_state.previous,
+        "revertedCore": reverted_core,
         "unproven": core_state.unproven,
         "failures": core_state.failures,
         "upgradeNotice": core_state.upgrade_notice,
@@ -765,6 +766,38 @@ pub async fn api_core_revert(State(state): State<Arc<AppState>>) -> Response {
         });
     }
     Json(serde_json::json!({"ok": true, "relaunching": had_rebuilt})).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct CoreActivateReq {
+    #[serde(rename = "coreId")]
+    core_id: String,
+}
+
+pub async fn api_core_activate(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CoreActivateReq>,
+) -> Response {
+    let data_dir = {
+        let store = state.store.lock().unwrap();
+        store.root().to_path_buf()
+    };
+    match activate_existing_core(&data_dir, req.core_id.trim()) {
+        Ok(_) => {
+            state.relaunch_requested.store(true, Ordering::SeqCst);
+            let shutdown = state.shutdown.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                shutdown.cancel();
+            });
+            Json(serde_json::json!({"ok": true, "relaunching": true})).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e})),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn api_core_dismiss_upgrade(State(state): State<Arc<AppState>>) -> Response {

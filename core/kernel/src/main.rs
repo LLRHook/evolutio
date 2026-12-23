@@ -9,8 +9,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use evolutio::core_rebuild::{
-    ALREADY_OPEN_EXIT_CODE, RELAUNCH_EXIT_CODE, is_already_open_error, run_launcher_if_needed,
-    run_launcher_loop, signal_core_ready, take_startup_fallback_notice,
+    ALREADY_OPEN_EXIT_CODE, RELAUNCH_EXIT_CODE, cleanup_stale_startup_dirs, healthy_duration,
+    is_already_open_error, peek_fallback_notice, relaunch_args, run_launcher_if_needed,
+    run_launcher_loop, signal_core_closed, signal_core_healthy, signal_core_ready,
+    write_child_startup_error,
 };
 use evolutio::embed::embedded_initial_tree;
 use evolutio::paths::normalize_genome_path;
@@ -138,7 +140,9 @@ fn main() {
 
     if let Err(msg) = check_data_dir_compatibility(&data_dir) {
         eprintln!("{msg}");
-        if !args.serve {
+        if is_child {
+            write_child_startup_error(&msg);
+        } else if !args.serve {
             show_startup_error("Evolutio", &msg);
         }
         std::process::exit(1);
@@ -148,28 +152,27 @@ fn main() {
         std::process::exit(exit_code);
     }
 
-    let startup_fallback = take_startup_fallback_notice(&data_dir);
-    if let Some(ref msg) = startup_fallback {
+    if let Some(msg) = peek_fallback_notice(&data_dir) {
         eprintln!("Evolutio: {msg}");
     }
 
     if args.serve {
-        let mut fallback_once = startup_fallback;
+        let mut cur_args = raw_args.clone();
+        let mut initial_recover = args.recover;
         loop {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .expect("build tokio runtime");
             let data_for_rt = data_dir.clone();
-            let fb = fallback_once.take();
+            let recover_this = initial_recover;
             let res = rt.block_on(async move {
-                let cfg = ServerConfig::for_cli(data_for_rt, RunMode::Serve);
+                let cfg = ServerConfig::for_cli(data_for_rt.clone(), RunMode::Serve);
                 let running = start_servers(cfg, Arc::new(ServeWindowController)).await?;
-                if let Some(msg) = fb {
-                    *running.state.startup_fallback_notice.lock().unwrap() = Some(msg);
-                }
+                cleanup_stale_startup_dirs(&data_for_rt);
                 signal_core_ready();
-                let keeper_url = if args.recover {
+                spawn_serve_healthy_monitor(running.shutdown.clone());
+                let keeper_url = if recover_this {
                     running.state.keeper_page_url("recovery")
                 } else {
                     running.keeper_url.clone()
@@ -181,25 +184,28 @@ fn main() {
                     "Note: serve mode is for development; a browser tab cannot be stopped from leaving the page."
                 );
 
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {
-                        running.shutdown.cancel();
-                    }
-                    _ = running.shutdown.cancelled() => {}
-                }
+                wait_for_serve_shutdown(&running.shutdown).await;
                 let relaunch = running.state.relaunch_requested.load(Ordering::SeqCst);
                 Ok::<bool, String>(relaunch)
             });
             drop(rt);
 
             match res {
-                Ok(true) if is_child => std::process::exit(RELAUNCH_EXIT_CODE),
+                Ok(true) if is_child => {
+                    signal_core_closed();
+                    std::process::exit(RELAUNCH_EXIT_CODE);
+                }
                 Ok(true) => {
-                    if let Some(code) = run_launcher_loop(&data_dir, &raw_args) {
+                    cur_args = relaunch_args(&cur_args);
+                    initial_recover = false;
+                    if let Some(code) = run_launcher_loop(&data_dir, &cur_args) {
                         std::process::exit(code);
                     }
                 }
-                Ok(false) => return,
+                Ok(false) => {
+                    signal_core_closed();
+                    return;
+                }
                 Err(e) => {
                     eprintln!("Error: {e}");
                     let code = if is_already_open_error(&e) {
@@ -207,6 +213,9 @@ fn main() {
                     } else {
                         1
                     };
+                    if is_child {
+                        write_child_startup_error(&e);
+                    }
                     std::process::exit(code);
                 }
             }
@@ -215,7 +224,12 @@ fn main() {
 
     let relaunch_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let relaunch_for_bg = relaunch_flag.clone();
-    let fallback_for_win = startup_fallback;
+    let runtime_handle_slot: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let runtime_handle_for_boot = runtime_handle_slot.clone();
+    let shutdown_slot: Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let shutdown_for_boot = shutdown_slot.clone();
 
     let data_dir_win = data_dir.clone();
     // Native window mode: servers run on a background Tokio thread; tao/wry owns the main thread.
@@ -223,7 +237,8 @@ fn main() {
     let res = run_native_window(args.recover, move |window_control| {
         let (tx, rx) = oneshot::channel();
         let data_dir_bg = data_dir_win.clone();
-        std::thread::Builder::new()
+        let shutdown_slot_inner = shutdown_for_boot.clone();
+        let jh = std::thread::Builder::new()
             .name("evolutio-runtime".to_string())
             .spawn(move || {
                 let rt = tokio::runtime::Builder::new_multi_thread()
@@ -235,18 +250,21 @@ fn main() {
                     let cfg = ServerConfig::for_cli(data_dir_bg.clone(), RunMode::Window);
                     match start_servers(cfg, window_control).await {
                         Ok(running) => {
-                            if let Some(msg) = fallback_for_win {
-                                *running.state.startup_fallback_notice.lock().unwrap() = Some(msg);
-                            }
+                            cleanup_stale_startup_dirs(&data_dir_bg);
                             let play_url = running.play_url.clone();
                             let recovery_url = running.state.keeper_page_url("recovery");
                             let shutdown = running.shutdown.clone();
+                            *shutdown_slot_inner.lock().unwrap() = Some(shutdown.clone());
                             let state_close = running.state.clone();
                             let state_relaunch = running.state.clone();
                             let handle_close = rt_handle.clone();
 
                             // Monitor for post-trial hangs in native window mode (B3).
                             spawn_stuck_page_monitor(running.state.clone(), shutdown.clone());
+                            // Monitor BOTH page heartbeats AND window event loop for 5-min `healthy` (B1).
+                            spawn_window_healthy_monitor(running.state.clone(), shutdown.clone());
+                            // Catch SIGTERM / Ctrl+C so intentional termination marks `closed` cleanly.
+                            spawn_window_signal_watcher(running.state.clone(), shutdown.clone());
 
                             tracing::info!(
                                 play_port = running.play_addr.port(),
@@ -286,28 +304,173 @@ fn main() {
                 });
             })
             .map_err(|e| format!("failed spawning runtime thread: {e}"))?;
+        *runtime_handle_for_boot.lock().unwrap() = Some(jh);
 
         rx.blocking_recv()
             .map_err(|_| "runtime thread exited before servers started".to_string())?
     });
 
+    // Ensure the background server thread stops and releases the data-folder `.lock` BEFORE
+    // exiting or relaunching a new core process!
+    if let Some(tok) = shutdown_slot.lock().unwrap().take() {
+        tok.cancel();
+    }
+    if let Some(jh) = runtime_handle_slot.lock().unwrap().take() {
+        let _ = jh.join();
+    }
+
     if let Err(e) = res {
         eprintln!("Error: {e}");
-        show_startup_error("Evolutio", &e);
         let code = if is_already_open_error(&e) {
             ALREADY_OPEN_EXIT_CODE
         } else {
             1
         };
+        if is_child {
+            // D1: A child core never shows a modal dialog before exiting; the launcher shows it.
+            write_child_startup_error(&e);
+        } else {
+            show_startup_error("Evolutio", &e);
+        }
         std::process::exit(code);
     }
     if relaunch_flag.load(Ordering::SeqCst) {
+        signal_core_closed();
         if is_child {
             std::process::exit(RELAUNCH_EXIT_CODE);
         }
-        if let Some(code) = run_launcher_loop(&data_dir, &raw_args) {
+        // D3 + C: Built-in program switching to a rebuilt core reopens via the launcher without `--recover`.
+        let next_args = relaunch_args(&raw_args);
+        if let Some(code) = run_launcher_loop(&data_dir, &next_args) {
             std::process::exit(code);
         }
+        // Fallback reverted all the way to built-in after an event loop already ran in this process:
+        // start a clean built-in process (required on macOS/GTK where EventLoop is single-use).
+        if let Ok(exe) = std::env::current_exe()
+            && let Ok(st) = std::process::Command::new(exe).args(&next_args).status()
+        {
+            std::process::exit(st.code().unwrap_or(0));
+        }
+    }
+}
+
+async fn wait_for_serve_shutdown(shutdown: &tokio_util::sync::CancellationToken) {
+    // Only a launched child core has EVOLUTIO_CORE_STATUS_FILE and needs to catch SIGTERM to
+    // record `closed`. Installing a Tokio SIGTERM handler in the built-in process would persist
+    // across `drop(rt)` and cause `run_launcher_loop` to ignore SIGTERM after a core relaunch!
+    #[cfg(unix)]
+    if std::env::var_os("EVOLUTIO_CORE_STATUS_FILE").is_some() {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    signal_core_closed();
+                    shutdown.cancel();
+                }
+                _ = sigterm.recv() => {
+                    signal_core_closed();
+                    shutdown.cancel();
+                }
+                _ = shutdown.cancelled() => {}
+            }
+            return;
+        }
+    }
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            signal_core_closed();
+            shutdown.cancel();
+        }
+        _ = shutdown.cancelled() => {}
+    }
+}
+
+fn spawn_serve_healthy_monitor(shutdown: tokio_util::sync::CancellationToken) {
+    tokio::spawn(async move {
+        let target = healthy_duration();
+        tokio::select! {
+            _ = shutdown.cancelled() => {}
+            _ = tokio::time::sleep(target) => {
+                signal_core_healthy();
+            }
+        }
+    });
+}
+
+/// Signals `healthy` ONLY after BOTH page heartbeats (`/api/alive`) AND the native window's own
+/// event loop (`ping_window_loop`) have stayed responsive continuously for `healthy_duration()` (5 min).
+fn spawn_window_healthy_monitor(
+    state: Arc<evolutio::AppState>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    tokio::spawn(async move {
+        let target = healthy_duration();
+        let tick = (target / 4).clamp(Duration::from_millis(250), Duration::from_secs(2));
+        let mut streak_start: Option<std::time::Instant> = None;
+
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = tokio::time::sleep(tick) => {
+                    let last_alive = state.frame_health.lock().unwrap().last_alive_ms;
+                    let page_ok = last_alive > 0 && now_epoch_ms().saturating_sub(last_alive) <= 12_000;
+                    let wc = state.window_control.clone();
+                    let loop_ok = tokio::task::spawn_blocking(move || wc.ping_window_loop())
+                        .await
+                        .unwrap_or(false);
+
+                    if page_ok && loop_ok {
+                        let start = *streak_start.get_or_insert_with(std::time::Instant::now);
+                        if start.elapsed() >= target {
+                            signal_core_healthy();
+                            break;
+                        }
+                    } else {
+                        streak_start = None;
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn spawn_window_signal_watcher(
+    state: Arc<evolutio::AppState>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    // Only a launched child core needs a SIGTERM handler (to mark `closed`); keeping default
+    // SIGTERM in the built-in process ensures `run_launcher_loop` still responds to SIGTERM.
+    #[cfg(unix)]
+    if std::env::var_os("EVOLUTIO_CORE_STATUS_FILE").is_some() {
+        tokio::spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = shutdown.cancelled() => {}
+                _ = tokio::signal::ctrl_c() => {
+                    signal_core_closed();
+                    shutdown.cancel();
+                    state.window_control.exit_for_relaunch();
+                }
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    signal_core_closed();
+                    shutdown.cancel();
+                    state.window_control.exit_for_relaunch();
+                }
+            }
+        });
+    } else {
+        let _ = (state, shutdown);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (state, shutdown);
     }
 }
 

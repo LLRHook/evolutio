@@ -60,6 +60,11 @@ pub trait WindowController: Send + Sync {
     fn exit_for_relaunch(&self) -> bool {
         false
     }
+    /// Verifies that the native window's own event loop is actively answering events.
+    /// Used together with page heartbeats to decide when a rebuilt core is `healthy`.
+    fn ping_window_loop(&self) -> bool {
+        true
+    }
 }
 
 pub struct ServeWindowController;
@@ -187,7 +192,6 @@ pub struct AppState {
     pub pending_core_build: tokio::sync::Mutex<Option<PendingCoreBuild>>,
     pub core_build_gate: tokio::sync::Mutex<()>,
     pub core_build_waiting: AtomicUsize,
-    pub startup_fallback_notice: Mutex<Option<String>>,
     pub trial_mutex: tokio::sync::Mutex<()>,
     pub wish_tx: mpsc::UnboundedSender<WishCommand>,
     pub trial_timeout: Duration,
@@ -465,7 +469,6 @@ pub async fn start_servers(
         pending_core_build: tokio::sync::Mutex::new(None),
         core_build_gate: tokio::sync::Mutex::new(()),
         core_build_waiting: AtomicUsize::new(0),
-        startup_fallback_notice: Mutex::new(None),
         trial_mutex: tokio::sync::Mutex::new(()),
         wish_tx,
         trial_timeout: cfg.trial_timeout,

@@ -399,7 +399,10 @@ pub async fn page_core() -> Html<String> {
 
 <h2>Active core</h2>
 <p id="core-active-note" class="note"></p>
-<p><button type="button" id="core-revert-btn" class="hidden">Switch back to built-in core</button></p>
+<p class="inline-actions">
+  <button type="button" id="core-revert-btn" class="hidden">Switch back to built-in core</button>
+  <button type="button" id="core-restore-reverted-btn" class="hidden primary">Switch back to my rebuilt core</button>
+</p>
 
 <h2>What this computer can rebuild</h2>
 <p id="core-caps-note" class="note"></p>

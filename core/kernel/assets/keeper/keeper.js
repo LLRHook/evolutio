@@ -1223,11 +1223,13 @@
     const declineBtn = document.getElementById("core-decline-btn");
     const activeNote = document.getElementById("core-active-note");
     const revertBtn = document.getElementById("core-revert-btn");
+    const restoreRevertedBtn = document.getElementById("core-restore-reverted-btn");
     const capsNote = document.getElementById("core-caps-note");
     const tcNote = document.getElementById("core-toolchain-note");
     const installTcBtn = document.getElementById("core-install-tc-btn");
 
     let currentPendingId = "";
+    let currentRevertedCore = "";
     let allowDelayTimer = null;
 
     function armAllowDelay(buildId) {
@@ -1271,6 +1273,15 @@
       } else {
         activeNote.textContent = "Running the installed built-in core.";
         revertBtn.classList.add("hidden");
+      }
+
+      if (data.revertedCore && restoreRevertedBtn) {
+        currentRevertedCore = data.revertedCore;
+        restoreRevertedBtn.textContent = `Switch back to my rebuilt core (${data.revertedCore})`;
+        restoreRevertedBtn.classList.remove("hidden");
+      } else if (restoreRevertedBtn) {
+        currentRevertedCore = "";
+        restoreRevertedBtn.classList.add("hidden");
       }
 
       if (capsNote && data.capabilities && data.capabilities.playerSummary) {
@@ -1375,6 +1386,24 @@
 
     allowBtn.addEventListener("click", () => decide(true));
     declineBtn.addEventListener("click", () => decide(false));
+
+    if (restoreRevertedBtn) {
+      restoreRevertedBtn.addEventListener("click", async () => {
+        if (!currentRevertedCore) return;
+        restoreRevertedBtn.disabled = true;
+        setStatus("Switching back to your rebuilt core...");
+        try {
+          await api("/api/core/activate", {
+            method: "POST",
+            body: JSON.stringify({ coreId: currentRevertedCore }),
+          });
+          setStatus("Switched back to your rebuilt core. Evolutio is restarting now.");
+        } catch (err) {
+          setStatus(err.message, true);
+          restoreRevertedBtn.disabled = false;
+        }
+      });
+    }
 
     installTcBtn.addEventListener("click", async () => {
       installTcBtn.disabled = true;

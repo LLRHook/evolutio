@@ -541,7 +541,18 @@ impl Store {
                 return Err(e);
             }
         }
-        atomic_write(&self.root.join("current"), life_id.as_bytes())?;
+        if let Err(e) = atomic_write(&self.root.join("current"), life_id.as_bytes()) {
+            // D5: If writing `current` fails, restore the previous version's files and remove
+            // the switching marker so the failed switch can never take effect at the next start.
+            if materialize {
+                if !self.current.is_empty() {
+                    let cur = self.current.clone();
+                    let _ = self.materialize_life(&cur);
+                }
+                self.clear_switching_marker();
+            }
+            return Err(e);
+        }
         self.current = life_id.to_string();
         if materialize {
             self.clear_switching_marker();

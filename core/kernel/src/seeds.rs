@@ -4,6 +4,7 @@ use std::io::{Cursor, Read};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use icu_normalizer::ComposingNormalizerBorrowed;
 use serde::{Deserialize, Serialize};
 use tar::EntryType;
 
@@ -11,7 +12,7 @@ use crate::core_rebuild::sync_core_for_life;
 use crate::embed::embedded_initial_tree;
 use crate::paths::{is_ignored_worktree_name, normalize_genome_path};
 use crate::security::random_hex;
-use crate::store::{Fate, Life, Store, now_iso8601};
+use crate::store::{Fate, Life, Store, now_iso8601, plain_disk_error};
 
 pub const MAX_SEED_COMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_SEED_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
@@ -20,9 +21,26 @@ pub const MAX_GENOME_FILE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_WORLD_BIN_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 pub const MAX_PORTRAIT_BYTES: usize = 512 * 1024;
-pub const MAX_PATH_COMPONENT_BYTES: usize = 255;
+// Leave headroom for atomic `.tmp.<hex>` suffixes so 255-byte filesystems never hit ENAMETOOLONG.
+pub const MAX_PATH_COMPONENT_BYTES: usize = 240;
 pub const MAX_PATH_DEPTH: usize = 32;
 pub const MAX_PATH_TOTAL_BYTES: usize = 512;
+
+/// Normalizes a path via Unicode NFC + full case folding (so `Ä`/`ä`, `é` NFC/NFD, `ß`/`SS`,
+/// and `Rules`/`rules` produce identical keys across macOS, Windows, and Linux filesystems).
+fn unicode_fold_path(path: &str) -> String {
+    let nfc = ComposingNormalizerBorrowed::new_nfc();
+    let step1 = nfc.normalize(path);
+    let mut folded = String::with_capacity(step1.len());
+    for ch in step1.chars() {
+        for up in ch.to_uppercase() {
+            for lo in up.to_lowercase() {
+                folded.push(lo);
+            }
+        }
+    }
+    nfc.normalize(&folded).into_owned()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -396,9 +414,9 @@ pub fn parse_untrusted_seed(compressed: &[u8]) -> Result<ParsedSeed, String> {
             if clean.is_empty() || !seen_paths.insert(clean.clone()) {
                 return Err(format!("Duplicate or empty path in seed: {raw_path}"));
             }
-            if !seen_lower_paths.insert(clean.to_ascii_lowercase()) {
+            if !seen_lower_paths.insert(unicode_fold_path(&clean)) {
                 return Err(format!(
-                    "Paths differing only by letter case are not allowed in seeds: {raw_path}"
+                    "Paths differing only by letter case or Unicode form are not allowed in seeds: {raw_path}"
                 ));
             }
             if clean.len() > MAX_PATH_TOTAL_BYTES {
@@ -413,10 +431,9 @@ pub fn parse_untrusted_seed(compressed: &[u8]) -> Result<ParsedSeed, String> {
                 );
             }
             if segs.iter().any(|s| s.len() > MAX_PATH_COMPONENT_BYTES) {
-                return Err(
-                    "This seed contains a file or folder name longer than 255 bytes and was refused."
-                        .to_string(),
-                );
+                return Err(format!(
+                    "This seed contains a file or folder name longer than {MAX_PATH_COMPONENT_BYTES} bytes and was refused."
+                ));
             }
             clean
         };
@@ -477,11 +494,11 @@ pub fn parse_untrusted_seed(compressed: &[u8]) -> Result<ParsedSeed, String> {
                 return Err(format!("Hidden or backup path in seed refused: {norm}"));
             }
             if let Some(first_seg) = norm.split('/').next() {
-                let lower = first_seg.to_ascii_lowercase();
+                let folded = unicode_fold_path(first_seg);
                 if matches!(
-                    lower.as_str(),
+                    folded.as_str(),
                     "core" | "game" | "frame" | "bridge" | "engine" | "mind" | "memory"
-                ) && first_seg != lower
+                ) && first_seg != folded
                 {
                     return Err(format!(
                         "Case-colliding folder name in seed refused: {norm}"
@@ -554,7 +571,9 @@ pub fn parse_untrusted_seed(compressed: &[u8]) -> Result<ParsedSeed, String> {
         .map(|m| m.app_version.clone())
         .unwrap_or_default();
 
-    let includes_player_memory = genome_files.contains_key("memory/player.md");
+    let includes_player_memory = genome_files
+        .keys()
+        .any(|k| k == "memory" || k.starts_with("memory/"));
     let inspection = SeedInspection {
         title,
         note,
@@ -590,37 +609,55 @@ fn validate_seed_paths_conflict_free(
             || k.starts_with("mind/")
             || k == "memory/player.md"
         {
-            all_paths.insert(k.to_ascii_lowercase(), k.clone());
+            all_paths.insert(unicode_fold_path(k), k.clone());
         }
     }
-    let mut seed_lower = BTreeSet::new();
+    let mut seed_folded = BTreeSet::new();
     for k in seed_files.keys() {
-        let lower = k.to_ascii_lowercase();
-        if !seed_lower.insert(lower.clone()) {
+        let folded = unicode_fold_path(k);
+        if !seed_folded.insert(folded.clone()) {
             return Err(format!(
-                "Paths differing only by letter case are not allowed in seeds: {k}"
+                "Paths differing only by letter case or Unicode form are not allowed in seeds: {k}"
             ));
         }
-        if let Some(existing) = all_paths.get(&lower)
+        if let Some(existing) = all_paths.get(&folded)
             && existing != k
         {
             return Err(format!(
-                "Path {k} collides with {existing} when letter case is ignored."
+                "Path {k} collides with {existing} when letter case or Unicode form is ignored."
             ));
         }
-        all_paths.insert(lower, k.clone());
+        all_paths.insert(folded, k.clone());
     }
 
-    let mut dir_prefixes = BTreeSet::new();
-    for lower_path in all_paths.keys() {
-        let mut cursor = lower_path.as_str();
+    // Track every folder prefix using its Unicode-folded key AND original spelling so
+    // `game/Rules/a.js` + `game/rules/b.js` are refused as colliding folder names, AND a
+    // top-level file named `game`, `core`, `frame`, `bridge`, `engine`, `mind`, or `memory`
+    // is refused cleanly before touching disk.
+    let mut dir_prefixes: BTreeMap<String, String> = BTreeMap::new();
+    for reserved_dir in [
+        "core", "game", "frame", "bridge", "engine", "mind", "memory",
+    ] {
+        dir_prefixes.insert(reserved_dir.to_string(), reserved_dir.to_string());
+    }
+    for orig in all_paths.values() {
+        let mut cursor = orig.as_str();
         while let Some((dir, _)) = cursor.rsplit_once('/') {
-            dir_prefixes.insert(dir.to_string());
+            let folded_dir = unicode_fold_path(dir);
+            if let Some(prev_dir) = dir_prefixes.get(&folded_dir) {
+                if prev_dir != dir {
+                    return Err(format!(
+                        "Folder names {dir} and {prev_dir} collide when letter case or Unicode form is ignored."
+                    ));
+                }
+            } else {
+                dir_prefixes.insert(folded_dir, dir.to_string());
+            }
             cursor = dir;
         }
     }
-    for (lower_path, orig) in &all_paths {
-        if dir_prefixes.contains(lower_path) {
+    for (folded_path, orig) in &all_paths {
+        if dir_prefixes.contains_key(folded_path) {
             return Err(format!(
                 "Seed has both a file and a folder named \"{orig}\" and was refused."
             ));
@@ -670,8 +707,8 @@ pub fn grow_seed_into_store_with_options(
     let has_foreign_core = parsed.inspection.includes_core_changes;
     let has_foreign_mind = parsed.inspection.includes_mind_guides;
     for (rel, bytes) in parsed.genome_files {
-        if rel == "memory/player.md" {
-            // Stranger's memory/player.md is never used (Finding 21).
+        if rel == "memory" || rel.starts_with("memory/") {
+            // Everything under memory/ from a stranger's seed is always left out.
             continue;
         }
         if rel.starts_with("core/") && !allow_core_code {
@@ -686,14 +723,14 @@ pub fn grow_seed_into_store_with_options(
     let mut tree = BTreeMap::new();
     for (rel, bytes) in merged_bytes {
         let norm = normalize_genome_path(&rel, false).map_err(|e| e.to_string())?;
-        let sha = store.put_object(&bytes)?;
+        let sha = store.put_object(&bytes).map_err(|e| plain_disk_error(&e))?;
         tree.insert(norm, sha);
     }
 
     // Finding 3: Write files into `genome/` BEFORE recording the version in `lives.jsonl`.
     // Preserve any unrecorded player hand edits first, suppress the watcher, and if ANY step
     // fails, restore the previous version's files before returning so the watcher never sees
-    // half-written seed files.
+    // half-written seed files. Never expose local filesystem paths in player-facing errors.
     let prev_life_id = store.current_life_id().to_string();
     store.suppress_watch_for_ms(5000);
     if !prev_life_id.is_empty() {
@@ -706,7 +743,7 @@ pub fn grow_seed_into_store_with_options(
         let _ = store.materialize_life(&prev_life_id);
         store.clear_switching_marker();
         store.suppress_watch_for_ms(5000);
-        return Err(e);
+        return Err(plain_disk_error(&e));
     }
 
     let core_modified = crate::core_rebuild::tree_differs_from_builtin_core(&tree);
@@ -730,7 +767,7 @@ pub fn grow_seed_into_store_with_options(
         let _ = store.materialize_life(&prev_life_id);
         store.clear_switching_marker();
         store.suppress_watch_for_ms(5000);
-        return Err(e);
+        return Err(plain_disk_error(&e));
     }
 
     if let Some(world_bytes) = parsed.world_bin
@@ -739,7 +776,7 @@ pub fn grow_seed_into_store_with_options(
         let _ = store.materialize_life(&prev_life_id);
         store.clear_switching_marker();
         store.suppress_watch_for_ms(5000);
-        return Err(e);
+        return Err(plain_disk_error(&e));
     }
     if let Some((portrait_bytes, ext)) = parsed.portrait {
         let _ = store.save_portrait(&new_life_id, &portrait_bytes, ext);
@@ -750,7 +787,7 @@ pub fn grow_seed_into_store_with_options(
         let _ = store.materialize_life(&prev_life_id);
         store.clear_switching_marker();
         store.suppress_watch_for_ms(5000);
-        return Err(e);
+        return Err(plain_disk_error(&e));
     }
     store.clear_switching_marker();
     store.suppress_watch_for_ms(2000);

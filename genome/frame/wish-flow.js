@@ -122,6 +122,9 @@ export class WishFlow {
       if (ev.life) this.currentLife = ev.life;
       if (ev.fresh === false) { this.isFresh = false; this.coil.lockLit(); }
       if ("saveError" in ev) this.coil.setSaveError(ev.saveError || "");
+      if (ev.coreFallbackNotice) {
+        this.coil.setCoreFallbackNotice(ev.coreFallbackNotice, () => void evo.ackCoreFallback());
+      }
       if (ev.saveRequest) this.stage.sendToGame({ type: "evo:save-request", id: ev.request || ev.saveRequestId || ev.wish || "" });
       if (ev.phase === "waiting-visible") this.coil.setState("waiting-hidden");
       if (ev.phase === "save-held") {
@@ -249,6 +252,9 @@ export class WishFlow {
       if (st.life) this.currentLife = st.life;
       if (st.mode) this.mode = st.mode;
       if ("saveError" in st) this.coil.setSaveError(st.saveError || "");
+      if (st.coreFallbackNotice) {
+        this.coil.setCoreFallbackNotice(st.coreFallbackNotice, () => void evo.ackCoreFallback());
+      }
       const hadMind = this.mindConnected;
       this.mindConnected = Boolean(st.mind && st.mind.name);
       this.mindName = this.mindConnected ? st.mind.name : null;

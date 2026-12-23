@@ -279,6 +279,25 @@
   text-shadow: 0 1px 10px color-mix(in srgb, var(--field-edge) 88%, black);
 }
 
+.coil-fallback-notice {
+  margin-top: 8px;
+  padding: 4px 10px;
+  max-width: min(52ch, 90vw);
+  margin-left: auto;
+  margin-right: auto;
+  font-size: clamp(0.84rem, 1.18vw, 0.94rem);
+  line-height: 1.38;
+  text-align: center;
+  text-wrap: balance;
+  color: var(--specimen);
+  pointer-events: auto;
+  text-shadow: 0 1px 10px color-mix(in srgb, var(--field-edge) 88%, black);
+}
+
+.coil-fallback-text {
+  margin: 0;
+}
+
 @keyframes coil-breathe {
   0%, 100% { transform: scale(1) rotate(0deg); }
   50% { transform: scale(1.07) rotate(-8deg); }

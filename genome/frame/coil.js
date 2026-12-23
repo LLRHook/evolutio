@@ -43,6 +43,8 @@ export class CoilView {
     this.pendingWishText = "";
     this.keeperHint = "";
     this.saveError = "";
+    this.coreFallbackNotice = "";
+    this._coreFallbackAcked = false;
 
     // Preserve focus and draft text across window resizes (M7).
     window.addEventListener("resize", () => this._handleResize());
@@ -170,31 +172,86 @@ export class CoilView {
     this.handlers.onLayoutChange?.();
   }
 
+  setCoreFallbackNotice(message, onShown) {
+    const next = String(message || "").trim();
+    if (next === this.coreFallbackNotice) return;
+    this.coreFallbackNotice = next;
+    this._syncSaveErrorEl();
+    if (next) {
+      this.announce(next);
+      if (!this._coreFallbackAcked && typeof onShown === "function") {
+        this._coreFallbackAcked = true;
+        requestAnimationFrame(() => onShown());
+      }
+    }
+    this.handlers.onLayoutChange?.();
+  }
+
   _syncSaveErrorEl() {
     if (!this.root) return;
     const scrim = this.root.querySelector(".coil-scrim") || this.root;
     let el = this.root.querySelector("#save-error-note");
     if (!this.saveError) {
       if (el) el.remove();
-      if (scrim.classList?.contains("coil-scrim") && this.state === "resting") {
+    } else {
+      if (!el) {
+        el = document.createElement("p");
+        el.id = "save-error-note";
+        el.className = "coil-save-error";
+        el.setAttribute("role", "status");
+        el.setAttribute("aria-live", "polite");
+        scrim.appendChild(el);
+      } else if (el.parentElement !== scrim) {
+        scrim.appendChild(el);
+      }
+      el.textContent = this.saveError;
+    }
+
+    let fb = this.root.querySelector("#core-fallback-note");
+    if (!this.coreFallbackNotice) {
+      if (fb) fb.remove();
+    } else {
+      if (!fb) {
+        fb = document.createElement("div");
+        fb.id = "core-fallback-note";
+        fb.className = "coil-fallback-notice";
+        fb.setAttribute("role", "status");
+        fb.setAttribute("aria-live", "polite");
+        const p = document.createElement("p");
+        p.className = "coil-fallback-text";
+        fb.appendChild(p);
+        const actions = document.createElement("div");
+        actions.className = "coil-actions";
+        const openCoreBtn = document.createElement("button");
+        openCoreBtn.type = "button";
+        openCoreBtn.id = "action-open-core-notice";
+        openCoreBtn.className = "quiet-btn";
+        openCoreBtn.textContent = "Open Core";
+        openCoreBtn.addEventListener("click", () => this.handlers.onOpenKeeper?.("core"));
+        const dismissBtn = document.createElement("button");
+        dismissBtn.type = "button";
+        dismissBtn.id = "action-dismiss-core-notice";
+        dismissBtn.className = "quiet-btn";
+        dismissBtn.textContent = "Dismiss";
+        dismissBtn.addEventListener("click", () => this.setCoreFallbackNotice(""));
+        actions.appendChild(openCoreBtn);
+        actions.appendChild(dismissBtn);
+        fb.appendChild(actions);
+        scrim.appendChild(fb);
+      } else if (fb.parentElement !== scrim) {
+        scrim.appendChild(fb);
+      }
+      const p = fb.querySelector(".coil-fallback-text");
+      if (p) p.textContent = this.coreFallbackNotice;
+    }
+
+    if (scrim.classList?.contains("coil-scrim")) {
+      if (this.saveError || this.coreFallbackNotice) {
+        scrim.dataset.hasText = "true";
+      } else if (this.state === "resting") {
         scrim.dataset.hasText = "false";
       }
-      return;
     }
-    if (scrim.classList?.contains("coil-scrim")) {
-      scrim.dataset.hasText = "true";
-    }
-    if (!el) {
-      el = document.createElement("p");
-      el.id = "save-error-note";
-      el.className = "coil-save-error";
-      el.setAttribute("role", "status");
-      el.setAttribute("aria-live", "polite");
-      scrim.appendChild(el);
-    } else if (el.parentElement !== scrim) {
-      scrim.appendChild(el);
-    }
-    el.textContent = this.saveError;
   }
 
   setMeta({ muted, speedLabel, mindName }) {

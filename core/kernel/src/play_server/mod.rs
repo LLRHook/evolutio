@@ -43,6 +43,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/portrait/{life}", get(api::api_portrait))
         .route("/ask", post(api::api_ask))
         .route("/keeper", post(api::api_keeper))
+        .route("/core-fallback-ack", post(api::api_core_fallback_ack))
         .route("/probe", post(api::api_probe))
         .route("/alive", post(api::api_alive))
         .route("/events", get(api::api_events))

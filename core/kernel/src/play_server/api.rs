@@ -16,7 +16,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
-use crate::core_rebuild::sync_core_for_life;
+use crate::core_rebuild::{clear_fallback_notice, peek_fallback_notice, sync_core_for_life};
 use crate::minds::{ChatMessage, MessageRole, MindRequest, stream_mind_with_limits};
 use crate::store::{HeldWish, SaveLoadError, SaveWhich, is_disk_full_error, plain_disk_error};
 use crate::wish::{
@@ -26,7 +26,7 @@ use crate::wish::{
 };
 
 pub async fn api_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let (life, fresh, limits, mind) = {
+    let (life, fresh, limits, mind, data_dir) = {
         let store = state.store.lock().unwrap();
         let life = store.current_life_id().to_string();
         let fresh = store.all_lives().len() == 1 && !store.has_any_world_save();
@@ -39,14 +39,14 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Json<serde_json::
                 .find(|m| m.id == id)
                 .map(|m| serde_json::json!({"name": m.name}))
         });
-        (life, fresh, limits, active_mind)
+        (life, fresh, limits, active_mind, store.root().to_path_buf())
     };
     let wish = {
         let coord = state.wish_coord.lock().await;
         coord.active.clone()
     };
     let save_error = state.last_save_error();
-    let core_fallback_notice = state.startup_fallback_notice.lock().unwrap().clone();
+    let core_fallback_notice = peek_fallback_notice(&data_dir);
     Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "life": life,
@@ -796,6 +796,17 @@ pub struct KeeperBody {
 
 fn default_keeper_page() -> String {
     "minds".to_string()
+}
+
+/// Confirms that the game frame has displayed the one-time core fallback notice and clears
+/// it from disk (Decision D4). Gives the frame zero power to change, activate, or revert cores.
+pub async fn api_core_fallback_ack(State(state): State<Arc<AppState>>) -> Response {
+    let data_dir = {
+        let store = state.store.lock().unwrap();
+        store.root().to_path_buf()
+    };
+    let _ = clear_fallback_notice(&data_dir);
+    StatusCode::NO_CONTENT.into_response()
 }
 
 pub async fn api_keeper(

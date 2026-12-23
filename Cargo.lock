@@ -865,6 +865,7 @@ dependencies = [
  "gtk",
  "hyper",
  "hyper-util",
+ "icu_normalizer",
  "keyring",
  "muda",
  "notify",

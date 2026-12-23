@@ -9,9 +9,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::core_rebuild::{
     CoreBuildArtifact, CoreBuildKind, PendingCoreBuild, PendingCoreBuildInfo,
-    approval_baseline_core_tree, builtin_core_tree, classify_core_changes,
+    approval_baseline_core_tree, builtin_core_tree, classify_core_changes, core_subset,
     describe_core_permission_details, detect_build_capabilities, record_approved_core_tree,
-    run_core_build,
+    run_core_build_verified,
 };
 use crate::minds::{
     ChatMessage, MessageRole, MindError, MindEvent, MindRequest, StreamLimits, StreamOutcome,
@@ -457,6 +457,7 @@ pub(super) async fn grow_candidate(
                                 g = state.core_build_gate.lock() => g,
                             };
 
+                            let expected_core_hashes = core_subset(&cand_tree);
                             let (summary, warnings) =
                                 describe_core_permission_details(kind, &files, &seed_core_files);
                             let queued_count = state.core_build_waiting.load(Ordering::SeqCst);
@@ -534,11 +535,12 @@ pub(super) async fn grow_candidate(
                                         "Rebuilding the core"
                                     },
                                 );
-                                match run_core_build(
+                                match run_core_build_verified(
                                     &data_dir,
                                     &candidate_dir,
                                     kind,
                                     also_engine,
+                                    Some(&expected_core_hashes),
                                     cancel.clone(),
                                 )
                                 .await

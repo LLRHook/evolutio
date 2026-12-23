@@ -4,6 +4,7 @@ use std::sync::Arc;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::platform::run_return::EventLoopExtRunReturn;
 use tao::window::{Window, WindowBuilder};
 #[cfg(target_os = "linux")]
 use wry::WebViewBuilderExtUnix;
@@ -17,6 +18,8 @@ pub enum WindowCommand {
     Recreate(String),
     OpenExternal(String),
     ExitForRelaunch,
+    ExitClean,
+    HealthPing(std::sync::mpsc::SyncSender<()>),
 }
 
 pub struct NativeWindowController {
@@ -47,6 +50,18 @@ impl WindowController for NativeWindowController {
             .send_event(WindowCommand::ExitForRelaunch)
             .is_ok()
     }
+
+    fn ping_window_loop(&self) -> bool {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if self
+            .proxy
+            .send_event(WindowCommand::HealthPing(tx))
+            .is_err()
+        {
+            return false;
+        }
+        rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok()
+    }
 }
 
 pub struct NativeBootInfo {
@@ -58,12 +73,13 @@ pub struct NativeBootInfo {
     pub on_close_save: Box<dyn Fn() + Send + 'static>,
 }
 
-/// Runs the native tao + wry event loop on the main thread.
+/// Runs the native tao + wry event loop on the main thread, returning cleanly when the window
+/// closes or requests a core-switch relaunch (never calling `std::process::exit` directly).
 pub fn run_native_window<F>(initial_recover: bool, boot_servers: F) -> Result<(), String>
 where
     F: FnOnce(Arc<dyn WindowController>) -> Result<NativeBootInfo, String>,
 {
-    let event_loop = EventLoopBuilder::<WindowCommand>::with_user_event().build();
+    let mut event_loop = EventLoopBuilder::<WindowCommand>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let controller: Arc<dyn WindowController> = Arc::new(NativeWindowController {
         proxy: proxy.clone(),
@@ -106,7 +122,7 @@ where
         &data_dir,
     )?);
 
-    event_loop.run(move |event, _, control_flow| {
+    event_loop.run_return(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
 
         match event {
@@ -144,7 +160,13 @@ where
             Event::UserEvent(WindowCommand::OpenExternal(url)) => {
                 let _ = open::that(url);
             }
-            Event::UserEvent(WindowCommand::ExitForRelaunch) => {
+            Event::UserEvent(WindowCommand::HealthPing(tx)) => {
+                let _ = tx.send(());
+            }
+            Event::UserEvent(WindowCommand::ExitForRelaunch)
+            | Event::UserEvent(WindowCommand::ExitClean) => {
+                crate::core_rebuild::signal_core_closed();
+                drop(webview.take());
                 *control_flow = ControlFlow::Exit;
             }
             Event::WindowEvent {
@@ -152,11 +174,14 @@ where
                 ..
             } => {
                 (on_close_save)();
+                crate::core_rebuild::signal_core_closed();
+                drop(webview.take());
                 *control_flow = ControlFlow::Exit;
             }
             _ => {}
         }
     });
+    Ok(())
 }
 
 fn create_webview(

@@ -89,6 +89,14 @@ pub fn normalize_genome_path(raw: &str, allow_empty: bool) -> Result<String, Pat
         return Err(PathError::AbsoluteOrDrive);
     }
 
+    // Reject characters that Windows filesystems cannot write so seeds & paths stay portable.
+    if raw
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return Err(PathError::InvalidChars);
+    }
+
     let trimmed = raw.trim_end_matches('/');
     if trimmed.is_empty() {
         return if allow_empty {

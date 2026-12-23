@@ -203,9 +203,12 @@ where
         let next_chunk = tokio::select! {
             _ = cancel.cancelled() => return Err(MindError::fatal("Stopped.")),
             _ = tokio::time::sleep_until(overall_deadline) => {
-                return Err(MindError::fatal(
-                    "The mind spent too long thinking without finishing. Try again, or raise the time limit in Keeper -> Limits.",
-                ));
+                let msg = if emitted_bytes > 0 {
+                    "The mind took too long to finish its reply. Try again, or raise the time limit in Keeper -> Limits."
+                } else {
+                    "The mind spent too long thinking without finishing. Try again, or raise the time limit in Keeper -> Limits."
+                };
+                return Err(MindError::fatal(msg));
             }
             _ = tokio::time::sleep(limits.idle_timeout) => {
                 return Err(MindError::fatal(

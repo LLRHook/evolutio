@@ -25,13 +25,16 @@ pub const RELAUNCH_EXIT_CODE: i32 = 75;
 pub const ALREADY_OPEN_EXIT_CODE: i32 = 76;
 /// Default seconds a rebuilt kernel has to report itself alive before the launcher rolls back.
 pub const DEFAULT_ALIVE_TIMEOUT_SECS: u64 = 20;
-/// Default seconds after ready during which an abnormal exit still counts as a startup failure.
-pub const DEFAULT_POST_READY_WINDOW_SECS: u64 = 60;
+/// Default seconds of continuous page-heartbeat + window-loop health before a rebuilt core
+/// marks itself `healthy` and clears its unfinished-start count (5 minutes; adjustable for tests).
+pub const DEFAULT_HEALTHY_SECS: u64 = 300;
 const MAX_COMPILER_DIAG_BYTES: usize = 8 * 1024;
 const RUST_TOOLCHAIN_VERSION: &str = "1.100.1";
 const RUSTUP_VERSION: &str = "1.29.4";
 
-static READY_SIGNALED: AtomicBool = AtomicBool::new(false);
+static STATUS_READY: AtomicBool = AtomicBool::new(false);
+static STATUS_HEALTHY: AtomicBool = AtomicBool::new(false);
+static STATUS_CLOSED: AtomicBool = AtomicBool::new(false);
 
 fn build_staging_mutex() -> &'static tokio::sync::Mutex<()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -82,9 +85,14 @@ pub struct CoreState {
     /// Release core hashes for which the upgrade notice has already been raised once.
     #[serde(default)]
     pub noticed_release_hashes: Vec<String>,
-    /// Plain-language message shown once at the next start after a failing rebuilt core was reverted.
+    /// Plain-language message shown once in the frame after a failing rebuilt core was reverted.
+    /// Cleared from disk only after the page confirms it was shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_notice: Option<String>,
+    /// The rebuilt core most recently reverted automatically, kept on disk so the player can
+    /// switch back to it in one click from Keeper -> Core (e.g. after two power cuts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reverted_core: Option<String>,
     /// Snapshots of `core/` file hashes last explicitly approved by the player (keyed by `"last"` and `core_id`).
     #[serde(default)]
     pub approved_core_trees: BTreeMap<String, BTreeMap<String, String>>,
@@ -171,11 +179,58 @@ pub fn load_core_state(data_dir: &Path) -> CoreState {
                 upgrade_notice: None,
                 noticed_release_hashes: Vec::new(),
                 fallback_notice: None,
+                last_reverted_core: None,
                 approved_core_trees: BTreeMap::new(),
             };
         }
     }
     CoreState::default()
+}
+
+/// Serializes read-modify-write updates to `cores/state.json` across launcher and child processes
+/// so no writer can ever overwrite another writer's fresh state with a stale copy (B2).
+fn with_core_state_lock<T, F>(data_dir: &Path, f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    let dir = cores_dir(data_dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("create cores dir: {e}"))?;
+    let lock_path = dir.join(".state.lock");
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("open core state lock: {e}"))?;
+    lock_file
+        .lock()
+        .map_err(|e| format!("lock core state: {e}"))?;
+    let res = f();
+    let _ = lock_file.unlock();
+    res
+}
+
+/// Centralized launcher helper (B2): always reloads `cores/state.json` fresh under lock, checks
+/// that `active` is still `expected_active`, applies `f` to update only launcher fields, and saves
+/// atomically. If `active` changed while the core ran, leaves the player's choice untouched.
+pub fn update_launcher_core_state<F>(
+    data_dir: &Path,
+    expected_active: &str,
+    f: F,
+) -> Result<bool, String>
+where
+    F: FnOnce(&mut CoreState),
+{
+    with_core_state_lock(data_dir, || {
+        let mut state = load_core_state(data_dir);
+        if state.active.as_deref() != Some(expected_active) {
+            return Ok(false);
+        }
+        f(&mut state);
+        save_core_state(data_dir, &state)?;
+        Ok(true)
+    })
 }
 
 pub fn save_core_state(data_dir: &Path, state: &CoreState) -> Result<(), String> {
@@ -255,14 +310,16 @@ pub fn record_approved_core_tree(
     core_id: Option<&str>,
 ) {
     let subset = core_subset(candidate_tree);
-    let mut state = load_core_state(data_dir);
-    state
-        .approved_core_trees
-        .insert("last".to_string(), subset.clone());
-    if let Some(cid) = core_id {
-        state.approved_core_trees.insert(cid.to_string(), subset);
-    }
-    let _ = save_core_state(data_dir, &state);
+    let _ = with_core_state_lock(data_dir, || {
+        let mut state = load_core_state(data_dir);
+        state
+            .approved_core_trees
+            .insert("last".to_string(), subset.clone());
+        if let Some(cid) = core_id {
+            state.approved_core_trees.insert(cid.to_string(), subset);
+        }
+        save_core_state(data_dir, &state)
+    });
 }
 
 /// Returns the `core/` baseline to compare a build candidate against when requesting permission:
@@ -311,45 +368,53 @@ pub fn activate_rebuilt_core_for_tree(
     if !bin.is_file() {
         return Err(format!("Rebuilt core binary not found: {}", bin.display()));
     }
-    let mut cur = load_core_state(data_dir);
-    if let Some(hash) = core_hash
-        && !hash.is_empty()
-    {
-        cur.by_core_hash
-            .insert(hash.to_string(), core_id.to_string());
-    }
-    let base_hash = cur
-        .installed_core_hash
-        .clone()
-        .or_else(builtin_core_hash)
-        .unwrap_or_default();
-    let base_ver = cur
-        .installed_app_version
-        .clone()
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-    cur.core_origins.insert(
-        core_id.to_string(),
-        CoreOrigin {
-            base_core_hash: base_hash.clone(),
-            base_app_version: base_ver.clone(),
-        },
-    );
-    let next = CoreState {
-        active: Some(core_id.to_string()),
-        previous: cur.active,
-        failures: 0,
-        unproven: true,
-        by_core_hash: cur.by_core_hash,
-        installed_core_hash: cur.installed_core_hash.or(Some(base_hash)),
-        installed_app_version: cur.installed_app_version.or(Some(base_ver)),
-        core_origins: cur.core_origins,
-        upgrade_notice: None,
-        noticed_release_hashes: cur.noticed_release_hashes,
-        fallback_notice: None,
-        approved_core_trees: cur.approved_core_trees,
-    };
-    save_core_state(data_dir, &next)?;
-    Ok(next)
+    with_core_state_lock(data_dir, || {
+        let mut cur = load_core_state(data_dir);
+        if let Some(hash) = core_hash
+            && !hash.is_empty()
+        {
+            cur.by_core_hash
+                .insert(hash.to_string(), core_id.to_string());
+        }
+        let base_hash = cur
+            .installed_core_hash
+            .clone()
+            .or_else(builtin_core_hash)
+            .unwrap_or_default();
+        let base_ver = cur
+            .installed_app_version
+            .clone()
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        cur.core_origins.insert(
+            core_id.to_string(),
+            CoreOrigin {
+                base_core_hash: base_hash.clone(),
+                base_app_version: base_ver.clone(),
+            },
+        );
+        let prev = if cur.active.as_deref() == Some(core_id) {
+            cur.previous
+        } else {
+            cur.active
+        };
+        let next = CoreState {
+            active: Some(core_id.to_string()),
+            previous: prev,
+            failures: 0,
+            unproven: true,
+            by_core_hash: cur.by_core_hash,
+            installed_core_hash: cur.installed_core_hash.or(Some(base_hash)),
+            installed_app_version: cur.installed_app_version.or(Some(base_ver)),
+            core_origins: cur.core_origins,
+            upgrade_notice: None,
+            noticed_release_hashes: cur.noticed_release_hashes,
+            fallback_notice: None,
+            last_reverted_core: None,
+            approved_core_trees: cur.approved_core_trees,
+        };
+        save_core_state(data_dir, &next)?;
+        Ok(next)
+    })
 }
 
 /// Switches `cores/current` to match `target_life`'s ownership:
@@ -359,102 +424,203 @@ pub fn activate_rebuilt_core_for_tree(
 ///
 /// Returns `Ok(true)` if the active core changed and a relaunch is required.
 pub fn sync_core_for_life(data_dir: &Path, target_life: &Life) -> Result<bool, String> {
-    let mut cur = load_core_state(data_dir);
+    with_core_state_lock(data_dir, || {
+        let mut cur = load_core_state(data_dir);
 
-    let desired_active: Option<String> = if let Some(ref cid) = target_life.custom_core_id {
-        if core_binary_path(data_dir, cid).is_file() {
-            Some(cid.clone())
-        } else {
-            let target_hash = core_tree_hash(&target_life.tree);
-            cur.by_core_hash
-                .get(&target_hash)
-                .filter(|id| core_binary_path(data_dir, id).is_file())
-                .cloned()
-        }
-    } else if !target_life.core_modified {
-        // Player never changed this version's core: always run on the installed release's core.
-        None
-    } else {
-        // Player modified `core/` (e.g. engine-only `core/vita` change or legacy life without `custom_core_id`).
-        let target_hash = core_tree_hash(&target_life.tree);
-        if builtin_core_hash().as_deref() == Some(target_hash.as_str()) {
+        let desired_active: Option<String> = if let Some(ref cid) = target_life.custom_core_id {
+            if core_binary_path(data_dir, cid).is_file() {
+                Some(cid.clone())
+            } else {
+                let target_hash = core_tree_hash(&target_life.tree);
+                cur.by_core_hash
+                    .get(&target_hash)
+                    .filter(|id| core_binary_path(data_dir, id).is_file())
+                    .cloned()
+            }
+        } else if !target_life.core_modified {
+            // Player never changed this version's core: always run on the installed release's core.
             None
         } else {
-            cur.by_core_hash
-                .get(&target_hash)
-                .filter(|id| core_binary_path(data_dir, id).is_file())
-                .cloned()
+            // Player modified `core/` (e.g. engine-only `core/vita` change or legacy life without `custom_core_id`).
+            let target_hash = core_tree_hash(&target_life.tree);
+            if builtin_core_hash().as_deref() == Some(target_hash.as_str()) {
+                None
+            } else {
+                cur.by_core_hash
+                    .get(&target_hash)
+                    .filter(|id| core_binary_path(data_dir, id).is_file())
+                    .cloned()
+            }
+        };
+
+        if desired_active == cur.active {
+            return Ok(false);
         }
-    };
 
-    if desired_active == cur.active {
-        return Ok(false);
-    }
-
-    cur.previous = cur.active.take();
-    cur.active = desired_active.clone();
-    cur.failures = 0;
-    cur.unproven = desired_active.is_some();
-    if desired_active.is_none() {
-        cur.upgrade_notice = None;
-    }
-    save_core_state(data_dir, &cur)?;
-    Ok(true)
+        cur.previous = cur.active.take();
+        cur.active = desired_active.clone();
+        cur.failures = 0;
+        cur.unproven = desired_active.is_some();
+        if desired_active.is_none() {
+            cur.upgrade_notice = None;
+        }
+        save_core_state(data_dir, &cur)?;
+        Ok(true)
+    })
 }
 
 pub fn revert_to_builtin_core(data_dir: &Path) -> Result<CoreState, String> {
-    let cur = load_core_state(data_dir);
-    let next = CoreState {
-        active: None,
-        previous: None,
-        failures: 0,
-        unproven: false,
-        by_core_hash: cur.by_core_hash,
-        installed_core_hash: builtin_core_hash().or(cur.installed_core_hash),
-        installed_app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-        core_origins: cur.core_origins,
-        upgrade_notice: None,
-        noticed_release_hashes: cur.noticed_release_hashes,
-        fallback_notice: None,
-        approved_core_trees: cur.approved_core_trees,
-    };
-    save_core_state(data_dir, &next)?;
-    Ok(next)
+    with_core_state_lock(data_dir, || {
+        let cur = load_core_state(data_dir);
+        let next = CoreState {
+            active: None,
+            previous: None,
+            failures: 0,
+            unproven: false,
+            by_core_hash: cur.by_core_hash,
+            installed_core_hash: builtin_core_hash().or(cur.installed_core_hash),
+            installed_app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            core_origins: cur.core_origins,
+            upgrade_notice: None,
+            noticed_release_hashes: cur.noticed_release_hashes,
+            fallback_notice: None,
+            last_reverted_core: None,
+            approved_core_trees: cur.approved_core_trees,
+        };
+        save_core_state(data_dir, &next)?;
+        Ok(next)
+    })
 }
 
-/// Consumes any one-time fallback notice recorded when a failing rebuilt core was reverted,
-/// returning the plain-language message so the next start can display it once.
-pub fn take_startup_fallback_notice(data_dir: &Path) -> Option<String> {
-    let mut cur = load_core_state(data_dir);
-    let notice = cur.fallback_notice.take()?;
-    let _ = save_core_state(data_dir, &cur);
-    Some(notice)
+/// Reactivates an existing rebuilt core binary kept on disk (e.g. after two power cuts caused
+/// an automatic fallback) with a single click from Keeper -> Core (Decision A).
+pub fn activate_existing_core(data_dir: &Path, core_id: &str) -> Result<CoreState, String> {
+    if core_id.is_empty()
+        || core_id.contains('/')
+        || core_id.contains('\\')
+        || core_id.contains("..")
+    {
+        return Err("Invalid core identifier.".to_string());
+    }
+    let bin = core_binary_path(data_dir, core_id);
+    if !bin.is_file() {
+        return Err("That rebuilt core is no longer installed on disk.".to_string());
+    }
+    with_core_state_lock(data_dir, || {
+        let mut cur = load_core_state(data_dir);
+        let prev = if cur.active.as_deref() == Some(core_id) {
+            cur.previous.take()
+        } else {
+            cur.active.take()
+        };
+        cur.active = Some(core_id.to_string());
+        cur.previous = prev;
+        cur.failures = 0;
+        cur.unproven = true;
+        cur.fallback_notice = None;
+        if cur.last_reverted_core.as_deref() == Some(core_id) {
+            cur.last_reverted_core = None;
+        }
+        save_core_state(data_dir, &cur)?;
+        Ok(cur)
+    })
+}
+
+/// Reads any pending one-time fallback notice WITHOUT clearing it from disk.
+/// Cleared only by `clear_fallback_notice` after the game frame confirms it was shown (D4).
+pub fn peek_fallback_notice(data_dir: &Path) -> Option<String> {
+    load_core_state(data_dir).fallback_notice
+}
+
+/// Clears `fallback_notice` from `cores/state.json` after the game frame confirms display (D4).
+pub fn clear_fallback_notice(data_dir: &Path) -> Result<(), String> {
+    with_core_state_lock(data_dir, || {
+        let mut cur = load_core_state(data_dir);
+        if cur.fallback_notice.take().is_some() {
+            save_core_state(data_dir, &cur)?;
+        }
+        Ok(())
+    })
 }
 
 /// Dismisses the one-time release-upgrade notice in Keeper -> Core while keeping the player's custom core running.
 pub fn dismiss_upgrade_notice(data_dir: &Path) -> Result<CoreState, String> {
-    let mut cur = load_core_state(data_dir);
-    if let Some(ref notice) = cur.upgrade_notice
-        && !cur.noticed_release_hashes.contains(&notice.new_core_hash)
-    {
-        cur.noticed_release_hashes
-            .push(notice.new_core_hash.clone());
-    }
-    cur.upgrade_notice = None;
-    save_core_state(data_dir, &cur)?;
-    Ok(cur)
+    with_core_state_lock(data_dir, || {
+        let mut cur = load_core_state(data_dir);
+        if let Some(ref notice) = cur.upgrade_notice
+            && !cur.noticed_release_hashes.contains(&notice.new_core_hash)
+        {
+            cur.noticed_release_hashes
+                .push(notice.new_core_hash.clone());
+        }
+        cur.upgrade_notice = None;
+        save_core_state(data_dir, &cur)?;
+        Ok(cur)
+    })
 }
 
-/// Signals to the launcher (if we were launched as a child) that Evolutio is ready:
+fn flush_core_status_file() {
+    let path = match std::env::var("EVOLUTIO_CORE_STATUS_FILE") {
+        Ok(p) if !p.trim().is_empty() => p,
+        _ => return,
+    };
+    let mut out = String::new();
+    if STATUS_READY.load(Ordering::SeqCst) {
+        out.push_str("ready\n");
+    }
+    if STATUS_HEALTHY.load(Ordering::SeqCst) {
+        out.push_str("healthy\n");
+    }
+    if STATUS_CLOSED.load(Ordering::SeqCst) {
+        out.push_str("closed\n");
+    }
+    if !out.is_empty() {
+        let _ = atomic_write(Path::new(&path), out.as_bytes());
+    }
+}
+
+/// Signals to the launcher that Evolutio reached `ready`:
 /// - In `serve` mode: right after the servers bind and start answering.
 /// - In native window mode: only after the window's page has sent its first `/api/alive` heartbeat.
 pub fn signal_core_ready() {
-    if let Ok(path) = std::env::var("EVOLUTIO_READY_FILE")
-        && !path.trim().is_empty()
-        && !READY_SIGNALED.swap(true, Ordering::SeqCst)
-    {
-        let _ = atomic_write(Path::new(&path), b"alive\n");
+    if !STATUS_READY.swap(true, Ordering::SeqCst) {
+        flush_core_status_file();
     }
+}
+
+/// Signals to the launcher that BOTH page heartbeats AND the native window event loop stayed
+/// responsive continuously for `healthy_duration()` (default 5 minutes).
+pub fn signal_core_healthy() {
+    if !STATUS_HEALTHY.swap(true, Ordering::SeqCst) {
+        flush_core_status_file();
+    }
+}
+
+/// Signals to the launcher that the child ended intentionally (window close, Keeper relaunch,
+/// or caught SIGTERM/SIGINT), clearing the unfinished-start count.
+pub fn signal_core_closed() {
+    if !STATUS_CLOSED.swap(true, Ordering::SeqCst) {
+        flush_core_status_file();
+    }
+}
+
+/// Writes a plain startup error from a child core so the launcher (never the child) can display
+/// a native message box after the child exits immediately (D1).
+pub fn write_child_startup_error(msg: &str) {
+    if let Ok(path) = std::env::var("EVOLUTIO_STARTUP_ERROR_FILE")
+        && !path.trim().is_empty()
+    {
+        let _ = atomic_write(Path::new(&path), msg.as_bytes());
+    }
+}
+
+/// Strips `--recover` from CLI arguments so relaunches never pass `--recover` on (Decision C).
+pub fn relaunch_args(raw_args: &[String]) -> Vec<String> {
+    raw_args
+        .iter()
+        .filter(|a| a.as_str() != "--recover")
+        .cloned()
+        .collect()
 }
 
 pub fn alive_timeout() -> Duration {
@@ -466,13 +632,93 @@ pub fn alive_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
-pub fn post_ready_stable_window() -> Duration {
-    let secs = std::env::var("EVOLUTIO_CORE_STABLE_WINDOW_SECS")
+pub fn healthy_duration() -> Duration {
+    let secs = std::env::var("EVOLUTIO_CORE_HEALTHY_SECS")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&n| n >= 1)
-        .unwrap_or(DEFAULT_POST_READY_WINDOW_SECS);
+        .unwrap_or(DEFAULT_HEALTHY_SECS);
     Duration::from_secs(secs)
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct CoreStatusProgress {
+    ready: bool,
+    healthy: bool,
+    closed: bool,
+}
+
+fn read_core_status(path: &Path) -> CoreStatusProgress {
+    let Ok(text) = fs::read_to_string(path) else {
+        return CoreStatusProgress::default();
+    };
+    let mut progress = CoreStatusProgress::default();
+    for tok in text.split_whitespace() {
+        match tok {
+            "ready" => progress.ready = true,
+            "healthy" => progress.healthy = true,
+            "closed" => progress.closed = true,
+            _ => {}
+        }
+    }
+    progress
+}
+
+/// Cleans up leftover `toolchain.staging-*` folders inside our locked `data_dir` and stale
+/// `evolutio-cmd-*` folders in the system temp directory that are not in use by any running copy.
+pub fn cleanup_stale_startup_dirs(data_dir: &Path) {
+    if let Ok(rd) = fs::read_dir(data_dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("toolchain.staging-") && entry.path().is_dir() {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
+    let tmp_root = std::env::temp_dir();
+    if let Ok(rd) = fs::read_dir(&tmp_root) {
+        let now = std::time::SystemTime::now();
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if !s.starts_with("evolutio-cmd-") {
+                continue;
+            }
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let lock_path = tmp_root.join(format!("{s}.lock"));
+            if lock_path.is_file() {
+                if let Ok(f) = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lock_path)
+                    && f.try_lock().is_ok()
+                {
+                    let _ = f.unlock();
+                    drop(f);
+                    let _ = fs::remove_dir_all(&p);
+                    let _ = fs::remove_file(&lock_path);
+                }
+            } else {
+                // Legacy empty folder with no lock file: remove only if empty and older than 10 min.
+                let is_empty = fs::read_dir(&p)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false);
+                let is_old = fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|age| age > Duration::from_secs(600));
+                if is_empty && is_old {
+                    let _ = fs::remove_dir_all(&p);
+                }
+            }
+        }
+    }
 }
 
 /// Self-launching supervisor.
@@ -482,9 +728,10 @@ pub fn post_ready_stable_window() -> Duration {
 ///   guard so the child never outlives its launcher, and returns `None` to run this kernel.
 /// - When `cores/current` is `builtin` (no rebuilt core active), returns `None` so the built-in
 ///   kernel runs directly in-process with zero extra child process.
-/// - When `cores/current` names a rebuilt core, supervises it with the 20-second alive check,
-///   a 60-second post-ready crash window (two consecutive abnormal exits revert and notify on
-///   next start), automatic crash/hang fallback, and relaunch on exit 75.
+/// - When `cores/current` names a rebuilt core, records an unfinished start atomically BEFORE
+///   spawning the child, monitors the single `EVOLUTIO_CORE_STATUS_FILE` (`ready`, `healthy`,
+///   `closed`), keeps immediate fallback before `ready`, and reverts after two unfinished starts
+///   in a row while keeping the reverted core available for one-click restore in Keeper -> Core.
 pub fn run_launcher_if_needed(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
     if raw_args.iter().any(|a| a == "--recover") {
         // Recovery must never depend on a rebuilt core.
@@ -496,23 +743,28 @@ pub fn run_launcher_if_needed(data_dir: &Path, raw_args: &[String]) -> Option<i3
         return None;
     }
 
-    let mut initial = load_core_state(data_dir);
+    let initial = load_core_state(data_dir);
     let my_hash = builtin_core_hash();
     let my_ver = env!("CARGO_PKG_VERSION").to_string();
 
     let Some(active_id) = initial.active.clone() else {
-        // Running built-in core directly: record the installed release hash/version best-effort
-        // when the data folder already exists (never creating files in a fresh/empty dir prematurely).
         if data_dir.join("lives.jsonl").is_file() {
-            let changed = initial.installed_core_hash != my_hash
-                || initial.installed_app_version.as_deref() != Some(my_ver.as_str())
-                || initial.upgrade_notice.is_some();
-            if changed {
-                initial.installed_core_hash = my_hash;
-                initial.installed_app_version = Some(my_ver);
-                initial.upgrade_notice = None;
-                let _ = save_core_state(data_dir, &initial);
-            }
+            let _ = with_core_state_lock(data_dir, || {
+                let mut cur = load_core_state(data_dir);
+                if cur.active.is_some() {
+                    return Ok(());
+                }
+                let changed = cur.installed_core_hash != my_hash
+                    || cur.installed_app_version.as_deref() != Some(my_ver.as_str())
+                    || cur.upgrade_notice.is_some();
+                if changed {
+                    cur.installed_core_hash = my_hash.clone();
+                    cur.installed_app_version = Some(my_ver.clone());
+                    cur.upgrade_notice = None;
+                    save_core_state(data_dir, &cur)?;
+                }
+                Ok(())
+            });
         }
         return None;
     };
@@ -520,38 +772,71 @@ pub fn run_launcher_if_needed(data_dir: &Path, raw_args: &[String]) -> Option<i3
     // Both the player (custom active core) and a newly installed release may have changed the core.
     // Keep the player's custom core running and record a one-time notice for Keeper -> Core.
     if let Some(ref new_hash) = my_hash {
-        let origin = initial.core_origins.get(&active_id).cloned();
-        let prev_hash = origin
-            .as_ref()
-            .map(|o| o.base_core_hash.as_str())
-            .or(initial.installed_core_hash.as_deref());
-        let prev_ver = origin
-            .as_ref()
-            .map(|o| o.base_app_version.clone())
-            .or_else(|| initial.installed_app_version.clone())
-            .unwrap_or_else(|| "an earlier version".to_string());
+        let _ = update_launcher_core_state(data_dir, &active_id, |st| {
+            let origin = st.core_origins.get(&active_id).cloned();
+            let prev_hash = origin
+                .as_ref()
+                .map(|o| o.base_core_hash.as_str())
+                .or(st.installed_core_hash.as_deref());
+            let prev_ver = origin
+                .as_ref()
+                .map(|o| o.base_app_version.clone())
+                .or_else(|| st.installed_app_version.clone())
+                .unwrap_or_else(|| "an earlier version".to_string());
 
-        let release_core_changed = prev_hash.is_some_and(|h| !h.is_empty() && h != new_hash);
-        if release_core_changed && !initial.noticed_release_hashes.contains(new_hash) {
-            initial.upgrade_notice = Some(CoreUpgradeNotice {
-                new_version: my_ver.clone(),
-                new_core_hash: new_hash.clone(),
-                previous_version: prev_ver,
-            });
-            initial.noticed_release_hashes.push(new_hash.clone());
-            initial.installed_core_hash = Some(new_hash.clone());
-            initial.installed_app_version = Some(my_ver);
-            let _ = save_core_state(data_dir, &initial);
-        } else if initial.installed_core_hash.as_deref() != Some(new_hash.as_str())
-            || initial.installed_app_version.as_deref() != Some(my_ver.as_str())
-        {
-            initial.installed_core_hash = Some(new_hash.clone());
-            initial.installed_app_version = Some(my_ver);
-            let _ = save_core_state(data_dir, &initial);
-        }
+            let release_core_changed = prev_hash.is_some_and(|h| !h.is_empty() && h != new_hash);
+            if release_core_changed && !st.noticed_release_hashes.contains(new_hash) {
+                st.upgrade_notice = Some(CoreUpgradeNotice {
+                    new_version: my_ver.clone(),
+                    new_core_hash: new_hash.clone(),
+                    previous_version: prev_ver,
+                });
+                st.noticed_release_hashes.push(new_hash.clone());
+                st.installed_core_hash = Some(new_hash.clone());
+                st.installed_app_version = Some(my_ver.clone());
+            } else if st.installed_core_hash.as_deref() != Some(new_hash.as_str())
+                || st.installed_app_version.as_deref() != Some(my_ver.as_str())
+            {
+                st.installed_core_hash = Some(new_hash.clone());
+                st.installed_app_version = Some(my_ver.clone());
+            }
+        });
     }
 
     run_launcher_loop(data_dir, raw_args)
+}
+
+/// Non-blocking check (with a brief grace window for a copy that is mid-exit) whether another
+/// Evolutio process already holds `<data_dir>/.lock`. Called by the launcher before touching
+/// `cores/state.json` so opening a second copy never counts as an unfinished start or reverts
+/// an active rebuilt core (Decision D1).
+fn is_data_dir_already_open(data_dir: &Path) -> bool {
+    let lock_path = data_dir.join(".lock");
+    if !lock_path.exists() {
+        return false;
+    }
+    for attempt in 0..12 {
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(f) => match f.try_lock() {
+                Ok(()) => {
+                    let _ = f.unlock();
+                    return false;
+                }
+                Err(_) => {
+                    if attempt == 11 {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            },
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 /// Runs the supervisor loop after a rebuilt core is active (either at startup or after an
@@ -562,37 +847,72 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
     let timeout = alive_timeout();
     let cores = cores_dir(data_dir);
     let _ = fs::create_dir_all(&cores);
+    let mut launch_args = relaunch_args(raw_args);
+    let is_serve_mode = launch_args.iter().any(|a| a == "serve");
 
     loop {
-        let mut state = load_core_state(data_dir);
+        if is_data_dir_already_open(data_dir) {
+            let msg = "Evolutio is already open for this world folder. Close the other Evolutio window before starting another one.";
+            eprintln!("Evolutio could not start: {msg}");
+            if !is_serve_mode {
+                crate::window::show_startup_error("Evolutio could not start", msg);
+            }
+            return Some(ALREADY_OPEN_EXIT_CODE);
+        }
+
+        let state = load_core_state(data_dir);
         let Some(active_id) = state.active.clone() else {
             // Reverted to built-in core: run in-process!
             return None;
         };
 
         let bin_path = core_binary_path(data_dir, &active_id);
-        if state.failures >= 2 || !bin_path.is_file() {
-            let bad = state.active.take();
-            state.active = state.previous.take();
-            state.failures = 0;
-            state.unproven = false;
-            let _ = save_core_state(data_dir, &state);
+        let bin_exists = bin_path.is_file();
+        if state.failures >= 2 || !bin_exists {
+            let notice = if !bin_exists {
+                "Your rebuilt core could not be found, so Evolutio switched back to the previous working core.".to_string()
+            } else {
+                "Your rebuilt core did not finish cleanly twice in a row, so Evolutio switched back to the previous working core. You can switch back in Keeper -> Core.".to_string()
+            };
+            let _ = update_launcher_core_state(data_dir, &active_id, |s| {
+                let bad = s.active.take();
+                s.active = s.previous.take();
+                if bin_exists {
+                    s.last_reverted_core = bad;
+                }
+                s.failures = 0;
+                s.unproven = false;
+                if s.fallback_notice.is_none() {
+                    s.fallback_notice = Some(notice.clone());
+                }
+            });
             tracing::warn!(
-                bad_core = bad.as_deref().unwrap_or(""),
-                fallback = state.active.as_deref().unwrap_or("builtin"),
-                "Skipping failing rebuilt core and falling back to previous working core"
+                bad_core = %active_id,
+                "Skipping rebuilt core after two unfinished starts (or missing binary) and falling back"
             );
+            eprintln!("Evolutio: {notice}");
             continue;
         }
 
-        let ready_file = cores.join(format!(".ready-{}", random_hex(6)));
-        let _ = fs::remove_file(&ready_file);
+        // Decision A (B1): Record the unfinished start on disk BEFORE spawning the child,
+        // using our fresh-reload launcher helper (B2).
+        let mut recorded_failures: u32 = 0;
+        let _ = update_launcher_core_state(data_dir, &active_id, |s| {
+            s.failures = s.failures.saturating_add(1);
+            recorded_failures = s.failures;
+        });
+
+        let status_file = cores.join(format!(".status-{}", random_hex(6)));
+        let err_file = cores.join(format!(".error-{}", random_hex(6)));
+        let _ = fs::remove_file(&status_file);
+        let _ = fs::remove_file(&err_file);
 
         let mut cmd = Command::new(&bin_path);
-        cmd.args(raw_args)
+        cmd.args(&launch_args)
             .env("EVOLUTIO_CORE_CHILD", "1")
             .env("EVOLUTIO_LAUNCHER_PID", std::process::id().to_string())
-            .env("EVOLUTIO_READY_FILE", &ready_file)
+            .env("EVOLUTIO_CORE_STATUS_FILE", &status_file)
+            .env("EVOLUTIO_STARTUP_ERROR_FILE", &err_file)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
@@ -600,30 +920,42 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
+                let _ = fs::remove_file(&status_file);
+                let _ = fs::remove_file(&err_file);
+                let notice = "The rebuilt core could not be started, so Evolutio switched back to the previous working core. You can switch back in Keeper -> Core.".to_string();
                 tracing::warn!("Could not start rebuilt core {active_id}: {e}; reverting.");
-                revert_failed_core(
-                    data_dir,
-                    &mut state,
-                    true,
-                    Some("The rebuilt core could not be started, so Evolutio switched back to the previous working core.".to_string()),
-                );
+                eprintln!("Evolutio: {notice}");
+                let _ = update_launcher_core_state(data_dir, &active_id, |s| {
+                    let bad = s.active.take();
+                    s.active = s.previous.take();
+                    s.last_reverted_core = bad;
+                    s.failures = 0;
+                    s.unproven = false;
+                    s.fallback_notice = Some(notice.clone());
+                });
                 continue;
             }
         };
 
-        // Wait up to `timeout` (default 20s) for the child to write its ready file.
+        // Wait up to `timeout` (default 20s) for the child to write `ready` to its status file.
         let deadline = Instant::now() + timeout;
         let mut became_ready = false;
         let mut early_exit: Option<i32> = None;
 
         loop {
-            if ready_file.is_file() {
+            let progress = read_core_status(&status_file);
+            if progress.ready {
                 became_ready = true;
                 break;
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    early_exit = Some(status.code().unwrap_or(1));
+                    // One final check in case ready was written right before exit.
+                    if read_core_status(&status_file).ready {
+                        became_ready = true;
+                    } else {
+                        early_exit = Some(status.code().unwrap_or(1));
+                    }
                     break;
                 }
                 Ok(None) => {}
@@ -638,133 +970,170 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        let _ = fs::remove_file(&ready_file);
-
         if became_ready {
-            let stable_window = post_ready_stable_window();
-            let ready_at = Instant::now();
-            let mut marked_stable = false;
+            let mut cleared_this_run = false;
 
             let exit_status = loop {
+                let progress = read_core_status(&status_file);
+                if (progress.healthy || progress.closed) && !cleared_this_run {
+                    cleared_this_run = true;
+                    let _ = update_launcher_core_state(data_dir, &active_id, |s| {
+                        s.failures = 0;
+                        s.unproven = false;
+                    });
+                }
                 match child.try_wait() {
                     Ok(Some(st)) => break Ok(st),
-                    Ok(None) => {
-                        if !marked_stable && ready_at.elapsed() >= stable_window {
-                            marked_stable = true;
-                            if state.unproven || state.failures > 0 {
-                                state.unproven = false;
-                                state.failures = 0;
-                                let _ = save_core_state(data_dir, &state);
-                            }
-                            break child.wait();
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(50)),
                     Err(e) => break Err(e),
                 }
             };
 
-            let (exit_code, is_clean) = match exit_status {
-                Ok(st) => {
-                    let code = st.code().unwrap_or(1);
-                    if code == RELAUNCH_EXIT_CODE {
-                        tracing::info!("Relaunching into updated core...");
-                        continue;
-                    }
-                    if code == ALREADY_OPEN_EXIT_CODE {
-                        // Another instance holds the data folder lock; never count as a core failure.
-                        return Some(ALREADY_OPEN_EXIT_CODE);
-                    }
-                    let clean = is_clean_child_exit(&st);
-                    (code, clean)
-                }
-                Err(_) => (1, false),
+            let final_progress = read_core_status(&status_file);
+            let child_err = fs::read_to_string(&err_file)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let _ = fs::remove_file(&status_file);
+            let _ = fs::remove_file(&err_file);
+
+            let exit_code = match exit_status {
+                Ok(st) => st.code().unwrap_or(1),
+                Err(_) => 1,
             };
 
-            if is_clean || marked_stable || ready_at.elapsed() >= stable_window {
-                if state.unproven || state.failures > 0 {
-                    state.unproven = false;
-                    state.failures = 0;
-                    let _ = save_core_state(data_dir, &state);
+            if exit_code == RELAUNCH_EXIT_CODE {
+                if !cleared_this_run {
+                    let _ = update_launcher_core_state(data_dir, &active_id, |s| {
+                        s.failures = 0;
+                        s.unproven = false;
+                    });
+                }
+                tracing::info!("Relaunching into updated core...");
+                launch_args = relaunch_args(&launch_args);
+                continue;
+            }
+
+            if exit_code == ALREADY_OPEN_EXIT_CODE {
+                if !cleared_this_run {
+                    let _ = update_launcher_core_state(data_dir, &active_id, |s| {
+                        s.failures = s.failures.saturating_sub(1);
+                    });
+                }
+                if !is_serve_mode {
+                    let msg = child_err
+                        .unwrap_or_else(|| "Evolutio is already open for this data folder.".into());
+                    crate::window::show_startup_error("Evolutio", &msg);
+                }
+                return Some(ALREADY_OPEN_EXIT_CODE);
+            }
+
+            if final_progress.healthy || final_progress.closed {
+                if !cleared_this_run {
+                    let _ = update_launcher_core_state(data_dir, &active_id, |s| {
+                        s.failures = 0;
+                        s.unproven = false;
+                    });
                 }
                 return Some(exit_code);
             }
 
-            // Abnormal exit within 60 s of ready counts as a failure; two in a row switch back
-            // and record a plain message for the next start.
-            let next_failures = state.failures.saturating_add(1);
-            if next_failures >= 2 {
-                let notice = "The rebuilt core closed unexpectedly twice right after starting, so Evolutio switched back to the previous working core.".to_string();
-                state.active = state.previous.take();
-                state.failures = 0;
-                state.unproven = false;
-                state.fallback_notice = Some(notice.clone());
-                let _ = save_core_state(data_dir, &state);
-                tracing::warn!(
-                    "Rebuilt core {active_id} crashed shortly after ready twice (exit {exit_code}); reverted to previous core."
-                );
-                eprintln!("Evolutio: {notice}");
+            // Decision A (B1): Child exited (even with exit code 0!) without `healthy` or `closed`.
+            // The unfinished-start count was already incremented before spawn; at two in a row,
+            // switch back to the previous/built-in core immediately so the next start is clean.
+            if recorded_failures >= 2 {
+                let notice = "Your rebuilt core did not finish cleanly twice in a row, so Evolutio switched back to the previous working core. You can switch back in Keeper -> Core.".to_string();
+                let reverted = update_launcher_core_state(data_dir, &active_id, |s| {
+                    if s.failures >= 2 {
+                        let bad = s.active.take();
+                        s.active = s.previous.take();
+                        s.last_reverted_core = bad;
+                        s.failures = 0;
+                        s.unproven = false;
+                        s.fallback_notice = Some(notice.clone());
+                    }
+                })
+                .unwrap_or(false);
+                if reverted {
+                    tracing::warn!(
+                        "Rebuilt core {active_id} had two unfinished starts in a row (exit {exit_code}); reverted."
+                    );
+                    eprintln!("Evolutio: {notice}");
+                }
             } else {
-                state.failures = next_failures;
-                let _ = save_core_state(data_dir, &state);
                 tracing::warn!(
-                    "Rebuilt core {active_id} exited abnormally {}s after ready (code {exit_code}, failure {next_failures}/2).",
-                    ready_at.elapsed().as_secs()
+                    "Rebuilt core {active_id} ended without reaching healthy or closed (exit {exit_code}, unfinished starts: {recorded_failures}/2)."
                 );
             }
             return Some(exit_code);
         }
 
-        // Either crashed early or hung past the alive timeout!
+        // Did NOT reach `ready`: either crashed early, already-open, or hung past alive timeout.
+        let child_err = fs::read_to_string(&err_file)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let _ = fs::remove_file(&status_file);
+        let _ = fs::remove_file(&err_file);
+
         if early_exit == Some(ALREADY_OPEN_EXIT_CODE) {
-            // Another Evolutio copy already holds the folder lock; never count as a core failure.
+            // Undo the pre-start count; another copy already holds the lock (B1 + D1).
+            let _ = update_launcher_core_state(data_dir, &active_id, |s| {
+                s.failures = s.failures.saturating_sub(1);
+            });
+            if !is_serve_mode {
+                let msg = child_err
+                    .unwrap_or_else(|| "Evolutio is already open for this data folder.".into());
+                crate::window::show_startup_error("Evolutio", &msg);
+            }
             return Some(ALREADY_OPEN_EXIT_CODE);
         }
+
+        if early_exit == Some(RELAUNCH_EXIT_CODE) {
+            let _ = update_launcher_core_state(data_dir, &active_id, |s| {
+                s.failures = 0;
+                s.unproven = false;
+            });
+            launch_args = relaunch_args(&launch_args);
+            continue;
+        }
+
         if early_exit.is_none() {
             let _ = child.kill();
             let _ = child.wait();
             let notice = format!(
-                "The rebuilt core did not respond within {} seconds, so Evolutio switched back to the previous working core.",
+                "The rebuilt core did not respond within {} seconds, so Evolutio switched back to the previous working core. You can switch back in Keeper -> Core.",
                 timeout.as_secs()
             );
             tracing::warn!(
-                "Rebuilt core {active_id} did not become alive within {}s; replacing with previous working core.",
+                "Rebuilt core {active_id} did not become ready within {}s; reverting.",
                 timeout.as_secs()
             );
             eprintln!("Evolutio: {notice}");
-            revert_failed_core(data_dir, &mut state, true, Some(notice));
+            let _ = update_launcher_core_state(data_dir, &active_id, |s| {
+                let bad = s.active.take();
+                s.active = s.previous.take();
+                s.last_reverted_core = bad;
+                s.failures = 0;
+                s.unproven = false;
+                s.fallback_notice = Some(notice.clone());
+            });
             continue;
         }
 
         let code = early_exit.unwrap_or(1);
-        let force_revert = state.unproven || state.failures + 1 >= 2;
-        let notice = "The rebuilt core stopped during startup, so Evolutio switched back to the previous working core.".to_string();
-        tracing::warn!(
-            "Rebuilt core {active_id} exited early (code {code}); force_revert={force_revert}"
-        );
+        let notice = "The rebuilt core stopped during startup, so Evolutio switched back to the previous working core. You can switch back in Keeper -> Core.".to_string();
+        tracing::warn!("Rebuilt core {active_id} exited before ready (code {code}); reverting.");
         eprintln!("Evolutio: {notice}");
-        revert_failed_core(
-            data_dir,
-            &mut state,
-            force_revert,
-            if force_revert { Some(notice) } else { None },
-        );
+        let _ = update_launcher_core_state(data_dir, &active_id, |s| {
+            let bad = s.active.take();
+            s.active = s.previous.take();
+            s.last_reverted_core = bad;
+            s.failures = 0;
+            s.unproven = false;
+            s.fallback_notice = Some(notice.clone());
+        });
     }
-}
-
-fn is_clean_child_exit(status: &std::process::ExitStatus) -> bool {
-    if status.success() {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        // SIGINT (2) and SIGTERM (15) are intentional shutdowns, not crashes.
-        if matches!(status.signal(), Some(2) | Some(15)) {
-            return true;
-        }
-    }
-    false
 }
 
 fn spawn_parent_death_guard() {
@@ -788,25 +1157,6 @@ fn spawn_parent_death_guard() {
                 }
             });
     }
-}
-
-fn revert_failed_core(
-    data_dir: &Path,
-    state: &mut CoreState,
-    revert_immediately: bool,
-    fallback_notice: Option<String>,
-) {
-    if revert_immediately {
-        state.active = state.previous.take();
-        state.failures = 0;
-        state.unproven = false;
-        if let Some(msg) = fallback_notice {
-            state.fallback_notice = Some(msg);
-        }
-    } else {
-        state.failures = state.failures.saturating_add(1);
-    }
-    let _ = save_core_state(data_dir, state);
 }
 
 /// Classifies changes under `core/` between `baseline_tree` and `candidate_tree`.
@@ -877,7 +1227,12 @@ pub fn describe_core_permission_details(
         .filter(|p| seed_set.contains(*p))
         .collect();
 
-    let mut warnings = Vec::new();
+    // Decision D2: Every core rebuild compiles and runs native code (build scripts, custom
+    // `build = ...`, proc-macros, or kernel code), so ALWAYS show the plain native-code warning.
+    let mut warnings = vec![
+        "Rebuilding Rust code compiles and runs native code that can do anything on your computer."
+            .to_string(),
+    ];
     if !build_scripts.is_empty() {
         warnings.push(format!(
             "Includes a Rust build script ({}) that runs native code on your computer during compilation.",
@@ -1436,6 +1791,27 @@ pub async fn run_core_build(
     also_build_engine: bool,
     cancel: CancellationToken,
 ) -> Result<CoreBuildArtifact, String> {
+    run_core_build_verified(
+        data_dir,
+        candidate_dir,
+        kind,
+        also_build_engine,
+        None,
+        cancel,
+    )
+    .await
+}
+
+/// Builds the simulation wasm engine / kernel after staging ONLY shipped `genome/` files and
+/// verifying that every staged `core/` file matches `expected_core_hashes` (Decision D2).
+pub async fn run_core_build_verified(
+    data_dir: &Path,
+    candidate_dir: &Path,
+    kind: CoreBuildKind,
+    also_build_engine: bool,
+    expected_core_hashes: Option<&BTreeMap<String, String>>,
+    cancel: CancellationToken,
+) -> Result<CoreBuildArtifact, String> {
     let tc = detect_toolchain(data_dir);
     let caps = detect_build_capabilities(data_dir);
     if !tc.available {
@@ -1465,7 +1841,7 @@ pub async fn run_core_build(
     // Use a stable staging path so `CARGO_ENCODED_RUSTFLAGS` stays identical across rebuilds,
     // allowing Cargo to reuse cached third-party crates while still stripping all local paths.
     let staging = cores_dir(data_dir).join("staging");
-    let content_hash = prepare_workspace_staging(candidate_dir, &staging)?;
+    let content_hash = prepare_workspace_staging(candidate_dir, &staging, expected_core_hashes)?;
 
     let target_dir = std::env::var("EVOLUTIO_CORE_TARGET_DIR")
         .ok()
@@ -1784,32 +2160,81 @@ async fn run_cargo(
     Ok(())
 }
 
-/// Writes the candidate's `core/` and `genome/` files into a clean Cargo workspace staging folder
-/// with fresh file timestamps (`fs::write`) and returns a deterministic content SHA-256 hash.
-fn prepare_workspace_staging(candidate_dir: &Path, staging: &Path) -> Result<String, String> {
+/// Writes the shipped `genome/` files (NEVER the player's or candidate's `genome/`) plus the
+/// candidate's `core/` files into a clean Cargo workspace staging folder with fresh file
+/// timestamps. When `expected_core_hashes` is provided, verifies right before building that every
+/// staged `core/` file matches the exact approved hashes (Decision D2).
+fn prepare_workspace_staging(
+    candidate_dir: &Path,
+    staging: &Path,
+    expected_core_hashes: Option<&BTreeMap<String, String>>,
+) -> Result<String, String> {
     let _ = fs::remove_dir_all(staging);
     fs::create_dir_all(staging.join("genome"))
         .map_err(|e| format!("create staging genome: {e}"))?;
     fs::create_dir_all(staging.join("core")).map_err(|e| format!("create staging core: {e}"))?;
 
     let mut staged_hashes: BTreeMap<String, String> = BTreeMap::new();
-    copy_tree_filtered(candidate_dir, candidate_dir, staging, &mut staged_hashes)?;
+    let mut staged_core_hashes: BTreeMap<String, String> = BTreeMap::new();
+
+    // Decision D2: Stage ONLY the shipped `genome/` files, NEVER the player's `genome/`.
+    let shipped = embedded_initial_tree()?;
+    for (rel, bytes) in shipped {
+        if rel.starts_with("core/") {
+            continue;
+        }
+        let dest = resolve_under_root_no_symlinks(&staging.join("genome"), &rel)
+            .map_err(|e| e.to_string())?;
+        if let Some(p) = dest.parent() {
+            fs::create_dir_all(p).map_err(|e| format!("mkdir {}: {e}", p.display()))?;
+        }
+        fs::write(&dest, &bytes).map_err(|e| format!("write shipped {rel}: {e}"))?;
+        staged_hashes.insert(format!("genome/{rel}"), sha256_hex(&bytes));
+    }
+
+    // Stage ONLY `core/` from candidate_dir.
+    let cand_core = candidate_dir.join("core");
+    if !cand_core.is_dir() {
+        return Err("Candidate is missing core/.".to_string());
+    }
+    copy_core_tree_filtered(
+        candidate_dir,
+        &cand_core,
+        staging,
+        &mut staged_hashes,
+        &mut staged_core_hashes,
+    )?;
 
     let core_cargo = candidate_dir.join("core/Cargo.toml");
     if !core_cargo.is_file() {
         return Err("Candidate is missing core/Cargo.toml.".to_string());
     }
     let cargo_bytes = fs::read(&core_cargo).map_err(|e| format!("read core/Cargo.toml: {e}"))?;
+    let cargo_sha = sha256_hex(&cargo_bytes);
     fs::write(staging.join("Cargo.toml"), &cargo_bytes)
         .map_err(|e| format!("stage workspace Cargo.toml: {e}"))?;
-    staged_hashes.insert("Cargo.toml".to_string(), sha256_hex(&cargo_bytes));
+    staged_hashes.insert("Cargo.toml".to_string(), cargo_sha.clone());
+    staged_core_hashes.insert("core/Cargo.toml".to_string(), cargo_sha);
 
     let core_lock = candidate_dir.join("core/Cargo.lock");
     if core_lock.is_file()
         && let Ok(lock_bytes) = fs::read(&core_lock)
     {
+        let lock_sha = sha256_hex(&lock_bytes);
         let _ = fs::write(staging.join("Cargo.lock"), &lock_bytes);
-        staged_hashes.insert("Cargo.lock".to_string(), sha256_hex(&lock_bytes));
+        staged_hashes.insert("Cargo.lock".to_string(), lock_sha.clone());
+        staged_core_hashes.insert("core/Cargo.lock".to_string(), lock_sha);
+    }
+
+    // Decision D2: Refuse immediately if anything under `core/` changed after permission was asked.
+    if let Some(expected) = expected_core_hashes
+        && staged_core_hashes != *expected
+    {
+        let _ = fs::remove_dir_all(staging);
+        return Err(
+            "Core files changed after permission was requested, so the build was refused."
+                .to_string(),
+        );
     }
 
     let mut hasher = Sha256::new();
@@ -1827,11 +2252,12 @@ fn prepare_workspace_staging(candidate_dir: &Path, staging: &Path) -> Result<Str
     Ok(out)
 }
 
-fn copy_tree_filtered(
+fn copy_core_tree_filtered(
     root: &Path,
     dir: &Path,
     staging: &Path,
     staged_hashes: &mut BTreeMap<String, String>,
+    staged_core_hashes: &mut BTreeMap<String, String>,
 ) -> Result<(), String> {
     let rd = fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
     for entry in rd.flatten() {
@@ -1848,29 +2274,26 @@ fn copy_tree_filtered(
             continue;
         }
         if meta.is_dir() {
-            copy_tree_filtered(root, &path, staging, staged_hashes)?;
+            copy_core_tree_filtered(root, &path, staging, staged_hashes, staged_core_hashes)?;
         } else if meta.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .map_err(|e| e.to_string())?
                 .to_string_lossy()
                 .replace('\\', "/");
-            if rel == "core/Cargo.toml" || rel == "core/Cargo.lock" {
+            if !rel.starts_with("core/") || rel == "core/Cargo.toml" || rel == "core/Cargo.lock" {
                 continue;
             }
-            let dest = if rel.starts_with("core/") {
-                resolve_under_root_no_symlinks(staging, &rel).map_err(|e| e.to_string())?
-            } else {
-                resolve_under_root_no_symlinks(&staging.join("genome"), &rel)
-                    .map_err(|e| e.to_string())?
-            };
+            let dest = resolve_under_root_no_symlinks(staging, &rel).map_err(|e| e.to_string())?;
             if let Some(p) = dest.parent() {
                 fs::create_dir_all(p).map_err(|e| format!("mkdir {}: {e}", p.display()))?;
             }
             let bytes = fs::read(&path).map_err(|e| format!("read {rel}: {e}"))?;
             // Write fresh bytes (never preserve stale mtime) so cargo sees current content.
             fs::write(&dest, &bytes).map_err(|e| format!("write {rel}: {e}"))?;
-            staged_hashes.insert(rel, sha256_hex(&bytes));
+            let sha = sha256_hex(&bytes);
+            staged_hashes.insert(rel.clone(), sha.clone());
+            staged_core_hashes.insert(rel, sha);
         }
     }
     Ok(())
