@@ -62,6 +62,12 @@ bash packaging/linux/build-appimage.sh "$PWD/target/release/evolutio" "$PWD/dist
    - Attaches GitHub build provenance attestations (`actions/attest-build-provenance`).
    - Creates the GitHub Release with all artifacts and checksums attached.
 
+## Recovery entries across platforms
+
+- **Linux (`.deb` and `.AppImage`)**: `packaging/linux/evolutio.desktop` includes a **Recover Evolutio** desktop action (`Exec=evolutio --recover`).
+- **Windows (`-setup.exe`)**: `packaging/windows/evolutio.iss` installs an **Evolutio Recovery** Start Menu shortcut (`--recover`).
+- **macOS (`.dmg` / `.app.zip`)**: No separate recovery app entry is shipped; automatic fallback after two unfinished starts (persisted before launch by the built-in launcher) covers recovery without a command line, and `evolutio --recover` remains available from Terminal.
+
 ## Unsigned / unnotarised releases
 
 Windows release binaries are currently unsigned, and macOS `.app` bundles are ad-hoc signed (`codesign --force --deep --sign -` and verified with `codesign --verify --deep --strict`) without Apple notarisation. The `README.md` documents honestly what Windows SmartScreen and macOS 15 Sequoia Gatekeeper will show and the exact steps players take to open Evolutio. When Developer ID / Authenticode signing certificates are added later, update the packaging jobs and `README.md` together.

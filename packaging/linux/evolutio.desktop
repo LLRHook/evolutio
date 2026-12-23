@@ -8,3 +8,8 @@ Icon=evolutio
 Terminal=false
 Categories=Game;Simulation;
 StartupWMClass=evolutio
+Actions=Recover;
+
+[Desktop Action Recover]
+Name=Recover Evolutio
+Exec=evolutio --recover

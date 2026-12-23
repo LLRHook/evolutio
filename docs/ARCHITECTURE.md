@@ -208,12 +208,12 @@ Snapshots carry a version and stay readable by later engines. Rules in `game/rul
 
 ## Rebuilding the core
 
-The binary is its own launcher. At start it reads `cores/current`. If that names a rebuilt kernel that has not failed to start twice, it runs that one instead. A rebuild:
+The built-in binary is its own launcher. Before starting a rebuilt core it writes an unfinished-start count atomically to `cores/state.json` (always reloading fresh so a player's core change made while the child ran is never overwritten). The child reports progress through a single status file (`ready` on the first window page heartbeat, `healthy` after 5 minutes of continuous page-heartbeat and window-event-loop responsiveness, `closed` on normal window close, Keeper relaunch, or caught `SIGTERM`/`SIGINT`). Only `healthy` or `closed` clears the unfinished-start count; an "already open" exit (`76`) undoes the count for that start and lets the launcher show the message. At two unfinished starts in a row — or immediately if the rebuilt core crashes or does not report `ready` within 20 seconds — the launcher switches back to the previous working core (or built-in), keeps the reverted core available for one-click restore in Keeper -> Core, and shows a one-time plain notice in the game frame (cleared from disk only after the page confirms display). A rebuild:
 
-1. asks in the keeper, showing what changed in plain words;
+1. asks in the keeper, showing every difference from the shipped or last-approved core in plain words and warning on every request that Rust compilation runs native code;
 2. finds cargo, or offers to download a private toolchain into the data folder;
-3. builds the wasm engine and the kernel from the genome's `core/`;
+3. stages only the shipped `genome/` alongside the approved `core/` files, verifies every staged `core/` file matches the approved hashes right before compiling, and builds the wasm engine and/or kernel;
 4. runs the new kernel with `--self-test`;
-5. switches to it on restart, and returns to the previous one if it is not alive within 20 seconds.
+5. switches to it automatically by reopening the window (never passing `--recover` on), and falls back automatically if it does not start or finish cleanly.
 
-The built-in kernel is never overwritten, so there is always one that works.
+The built-in kernel is never overwritten, and `--recover` always runs it directly, so there is always one that works.

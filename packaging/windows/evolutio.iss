@@ -42,6 +42,7 @@ Source: "{#MySourceDir}\THIRD-PARTY-LICENSES"; DestDir: "{app}"; Flags: ignoreve
 
 [Icons]
 Name: "{autoprograms}\Evolutio"; Filename: "{app}\evolutio.exe"; IconFilename: "{app}\evolutio.ico"
+Name: "{autoprograms}\Evolutio Recovery"; Filename: "{app}\evolutio.exe"; Parameters: "--recover"; IconFilename: "{app}\evolutio.ico"
 Name: "{autodesktop}\Evolutio"; Filename: "{app}\evolutio.exe"; IconFilename: "{app}\evolutio.ico"; Tasks: desktopicon
 
 [Run]
