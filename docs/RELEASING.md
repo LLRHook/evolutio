@@ -1,0 +1,67 @@
+# Releasing Evolutio
+
+This guide describes how to cut, verify, and publish a release of Evolutio.
+
+## Single source of truth for the version
+
+The release version lives in one place: `[workspace.package].version` in [Cargo.toml](../Cargo.toml).
+
+Every binary (`evolutio --version`, `/api/status`), every packaging script (`packaging/linux/build-deb.sh`, `packaging/linux/build-appimage.sh`, `packaging/macos/build-macos.sh`, `packaging/windows/build-windows.ps1`), and the GitHub Release workflow (`.github/workflows/release.yml`) read that single value directly. The release workflow refuses to proceed if the Git tag does not match `v<version>`.
+
+## Before the first public push or any release
+
+Run a full privacy and secret check over the repository and Git history before pushing publicly:
+
+1. Confirm no API keys, tokens, credentials, private emails, hostnames, or local filesystem paths appear in tracked files or commit messages.
+2. Confirm no third-party licence text required by bundled assets is missing (in particular `core/kernel/assets/fonts/OFL.txt` for Familjen Grotesk, which all packaging scripts include alongside the binary).
+3. Confirm a licence decision has been made by the project owner before publishing if you intend to grant reuse rights; until then, do not add or imply a licence file.
+
+## Pre-release verification
+
+Run formatting, linting, tests, and end-to-end suites locally on a clean checkout:
+
+```bash
+cargo fmt --all --check
+cargo xtask wasm
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build -p evolutio
+node tests/browser/run_all.mjs "$PWD/target/debug/evolutio" /tmp/evolutio-browser-check
+node tests/browser/l1_native.mjs "$PWD/target/debug/evolutio" /tmp/evolutio-native-check
+```
+
+For Linux package verification, build the release binary and both packages, unpack them into clean temporary folders, and verify `--version`, `--self-test`, and `serve`:
+
+```bash
+cargo xtask build --release
+bash packaging/linux/build-deb.sh "$PWD/target/release/evolutio" "$PWD/dist" amd64
+bash packaging/linux/build-appimage.sh "$PWD/target/release/evolutio" "$PWD/dist" x86_64
+```
+
+## Cutting a release
+
+1. Update `[workspace.package].version` in `Cargo.toml` (for example, `0.1.0`).
+2. Update `CHANGELOG.md` to date the release section and summarize player-visible changes.
+3. Commit the release preparation commit on `main` and push it once CI is green on all four platforms (`ubuntu-latest`, `windows-latest`, `macos-14`, `macos-15-intel`).
+4. Create an annotated tag matching `Cargo.toml`:
+   ```bash
+   git tag -a v0.1.0 -m "Evolutio 0.1.0"
+   git push origin v0.1.0
+   ```
+5. Pushing `v*` triggers `.github/workflows/release.yml`, which:
+   - Verifies that the tag matches `[workspace.package].version` in `Cargo.toml`.
+   - Builds and runs `--self-test` on Linux (`x86_64`), Windows (`x86_64`), macOS Apple Silicon (`arm64`), and macOS Intel (`x86_64`).
+   - Produces:
+     - `evolutio_<version>_amd64.deb`
+     - `Evolutio-<version>-x86_64.AppImage`
+     - `Evolutio-<version>-windows-x86_64-setup.exe`
+     - `Evolutio-<version>-windows-x86_64-portable.zip`
+     - `Evolutio-<version>-macos-arm64.dmg` and `.app.zip`
+     - `Evolutio-<version>-macos-x86_64.dmg` and `.app.zip`
+   - Generates `SHA256SUMS.txt` covering all release files.
+   - Attaches GitHub build provenance attestations (`actions/attest-build-provenance`).
+   - Creates the GitHub Release with all artifacts and checksums attached.
+
+## Unsigned releases
+
+Current release binaries are unsigned. The `README.md` documents honestly what Windows SmartScreen and macOS Gatekeeper will show and the exact steps players can take to open Evolutio. When code-signing certificates are added later, update the packaging jobs and `README.md` together.
