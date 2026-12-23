@@ -30,10 +30,11 @@ const suites = [
 
 const t0 = Date.now();
 
-function runSuite(suite) {
+function runSuiteOnce(suite, attemptSuffix = "") {
   return new Promise((resolve) => {
     const start = Date.now();
-    const subDir = path.join(WORK, `L5-run-${suite.name}`);
+    const subDir = path.join(WORK, `L5-run-${suite.name}${attemptSuffix}`);
+    fs.rmSync(subDir, { recursive: true, force: true });
     fs.mkdirSync(subDir, { recursive: true });
     const extraArgs =
       suite.name === "l5_core_rebuild" && process.env.CARGO_TARGET_DIR
@@ -58,6 +59,25 @@ function runSuite(suite) {
   });
 }
 
+const REPORT_RETRY =
+  process.env.BROWSER_SUITE_REPORT_RETRY === "1" ||
+  process.env.BROWSER_SUITE_REPORT_RETRY === "true";
+
+async function runSuite(suite) {
+  const first = await runSuiteOnce(suite);
+  if (first.code === 0 || !REPORT_RETRY) {
+    return { ...first, unstable: false };
+  }
+  const second = await runSuiteOnce(suite, "-retry");
+  return {
+    ...first,
+    unstable: second.code === 0,
+    retryMs: second.ms,
+    retryOut: second.out,
+    retryErr: second.err,
+  };
+}
+
 const CONCURRENCY = Math.max(1, Number(process.env.BROWSER_SUITE_CONCURRENCY || 2));
 const results = new Array(suites.length);
 let nextIdx = 0;
@@ -72,14 +92,30 @@ const totalMs = Date.now() - t0;
 
 let passed = 0;
 let failed = 0;
+let unstable = 0;
 for (const r of results) {
-  const status = r.code === 0 ? "PASS" : "FAIL";
-  if (r.code === 0) passed++;
-  else failed++;
-  console.log(`\n=== ${status} ${r.name} (${(r.ms / 1000).toFixed(1)}s) ===`);
+  if (r.code === 0) {
+    passed++;
+    console.log(`\n=== PASS ${r.name} (${(r.ms / 1000).toFixed(1)}s) ===`);
+  } else if (r.unstable) {
+    unstable++;
+    failed++;
+    console.log(
+      `\n=== UNSTABLE ${r.name} (failed first run in ${(r.ms / 1000).toFixed(1)}s, passed on retry in ${(r.retryMs / 1000).toFixed(1)}s) ===`,
+    );
+    if (process.env.GITHUB_ACTIONS === "true") {
+      console.log(`::warning::UNSTABLE browser suite ${r.name} (failed first run, passed on retry)`);
+    }
+  } else {
+    failed++;
+    console.log(`\n=== FAIL ${r.name} (${(r.ms / 1000).toFixed(1)}s) ===`);
+  }
   if (r.out.trim()) console.log(r.out.trim());
   if (r.err.trim()) console.error(r.err.trim());
 }
 
-console.log(`\nSUMMARY: ${passed} passed, ${failed} failed in ${(totalMs / 1000).toFixed(1)}s`);
+const unstableNote = unstable > 0 ? `, ${unstable} unstable` : "";
+console.log(
+  `\nSUMMARY: ${passed} passed, ${failed} failed${unstableNote} in ${(totalMs / 1000).toFixed(1)}s`,
+);
 process.exit(failed === 0 ? 0 : 1);

@@ -32,7 +32,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
           components: rustfmt, clippy
 
@@ -90,7 +90,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
 
       - name: Rust cache
@@ -103,13 +103,23 @@ jobs:
         run: cargo test --workspace
 
       - name: Build release binary
-        run: cargo build -p evolutio --release
+        run: cargo xtask build --release
 
-      - name: Check version and native self-test
+      - name: Check version and native self-test (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           "./${{ matrix.bin }}" --version
           "./${{ matrix.bin }}" --self-test
+
+      - name: Check version and native self-test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $v = Start-Process -FilePath ".\target\release\evolutio.exe" -ArgumentList "--version" -Wait -PassThru -NoNewWindow
+          if ($v.ExitCode -ne 0) { throw "evolutio.exe --version failed with exit code $($v.ExitCode)" }
+          $st = Start-Process -FilePath ".\target\release\evolutio.exe" -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
+          if ($st.ExitCode -ne 0) { throw "evolutio.exe --self-test failed with exit code $($st.ExitCode)" }
 
   browser:
     name: Browser & Native Suites (Linux)
@@ -135,7 +145,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
 
       - name: Rust cache
@@ -149,7 +159,8 @@ jobs:
       - name: Run browser suites
         env:
           CHROME_BIN: /usr/bin/google-chrome
-          BROWSER_SUITE_CONCURRENCY: "2"
+          BROWSER_SUITE_CONCURRENCY: "1"
+          BROWSER_SUITE_REPORT_RETRY: "1"
         run: |
           if [[ ! -x /usr/bin/chromium ]]; then
             CHROME_PATH="$(command -v google-chrome || command -v google-chrome-stable || true)"
@@ -163,4 +174,11 @@ jobs:
       - name: Run native window suite (Broadway)
         run: |
           mkdir -p "${RUNNER_TEMP}/evolutio-native"
-          node tests/browser/l1_native.mjs "$PWD/target/debug/evolutio" "${RUNNER_TEMP}/evolutio-native"
+          if ! node tests/browser/l1_native.mjs "$PWD/target/debug/evolutio" "${RUNNER_TEMP}/evolutio-native-1"; then
+            if node tests/browser/l1_native.mjs "$PWD/target/debug/evolutio" "${RUNNER_TEMP}/evolutio-native-2"; then
+              echo "::warning::UNSTABLE l1_native (failed first run, passed on retry)"
+            else
+              echo "::error::FAIL l1_native (failed both runs)"
+            fi
+            exit 1
+          fi

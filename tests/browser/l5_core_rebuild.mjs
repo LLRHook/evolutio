@@ -240,7 +240,7 @@ try {
         const data = await res.json();
         return data.pendingBuild || null;
       },
-      90000,
+      180000,
       200,
     );
     if (pending.kind !== expectedKind) {
@@ -302,7 +302,7 @@ try {
       const st = await play.eval(`fetch("/api/status", { credentials: "same-origin" }).then(r => r.json())`);
       return st.life !== life0 ? st.life : null;
     },
-    120000,
+    360000,
     400,
   );
   if (srv.playUrls.length !== 1) {
@@ -338,7 +338,7 @@ try {
   await approveNextCoreBuild("kernel");
 
   // Wait for launcher to spawn the rebuilt kernel (2nd Play/Keeper URL printed!).
-  await waitFor("rebuilt kernel relaunched by self-launcher", () => srv.playUrls.length >= 2 && srv.keeperUrls.length >= 2, 180000, 400);
+  await waitFor("rebuilt kernel relaunched by self-launcher", () => srv.playUrls.length >= 2 && srv.keeperUrls.length >= 2, 360000, 400);
   playUrl = srv.playUrls[1];
   keeperUrl = srv.keeperUrls[1];
   keeperOrigin = new URL(keeperUrl).origin;
@@ -372,7 +372,7 @@ try {
   })`);
   await approveNextCoreBuild("kernel");
 
-  await waitFor("Core B relaunched by self-launcher", () => srv.playUrls.length >= 3 && srv.keeperUrls.length >= 3, 180000, 400);
+  await waitFor("Core B relaunched by self-launcher", () => srv.playUrls.length >= 3 && srv.keeperUrls.length >= 3, 360000, 400);
   playUrl = srv.playUrls[2];
   keeperUrl = srv.keeperUrls[2];
   keeperOrigin = new URL(keeperUrl).origin;

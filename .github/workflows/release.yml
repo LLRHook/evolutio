@@ -57,7 +57,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
 
       - name: Rust cache
@@ -120,7 +120,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
 
       - name: Rust cache
@@ -132,8 +132,10 @@ jobs:
       - name: Verify built binary
         shell: pwsh
         run: |
-          .\target\release\evolutio.exe --version
-          .\target\release\evolutio.exe --self-test
+          $v = Start-Process -FilePath ".\target\release\evolutio.exe" -ArgumentList "--version" -Wait -PassThru -NoNewWindow
+          if ($v.ExitCode -ne 0) { throw "evolutio.exe --version failed with exit code $($v.ExitCode)" }
+          $st = Start-Process -FilePath ".\target\release\evolutio.exe" -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
+          if ($st.ExitCode -ne 0) { throw "evolutio.exe --self-test failed with exit code $($st.ExitCode)" }
 
       - name: Build Windows installer and portable zip
         shell: pwsh
@@ -170,7 +172,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
 
       - name: Rust cache
@@ -188,6 +190,16 @@ jobs:
         run: |
           mkdir -p dist
           bash packaging/macos/build-macos.sh "$PWD/target/release/evolutio" "$PWD/dist" "${{ matrix.arch }}"
+
+      - name: Verify ad-hoc signature inside unpacked .app.zip
+        run: |
+          ZIP_ABS="$(realpath dist/Evolutio-*-macos-${{ matrix.arch }}.app.zip)"
+          WORK="${RUNNER_TEMP}/macos-sign-check"
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+          ditto -x -k "$ZIP_ABS" "$WORK"
+          codesign --verify --deep --strict --verbose=2 "$WORK/Evolutio.app"
+          test -f "$WORK/Evolutio.app/Contents/Resources/THIRD-PARTY-LICENSES"
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

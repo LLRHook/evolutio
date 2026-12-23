@@ -225,7 +225,119 @@ if (!evo.trial) {
     },
   });
 
-  console.log("L1_NATIVE_ADAPTED PASSED (3/3).");
+  // Finding 22: Native startup error dialog renders on the private Broadway display (never on real desktop)
+  // when opening a data folder written by a newer version of Evolutio, and exits non-zero cleanly.
+  {
+    const disp = 87;
+    const bwPort = 18400 + disp;
+    const work = path.join(EVIDENCE_DIR, "L5-native-startup-dialog");
+    const dataDir = path.join(work, "data");
+    const homeDir = path.join(work, "home");
+    const prof = path.join(work, "chrome");
+    fs.rmSync(work, { recursive: true, force: true });
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(homeDir, { recursive: true });
+    fs.mkdirSync(prof, { recursive: true });
+    fs.writeFileSync(
+      path.join(dataDir, "store.json"),
+      JSON.stringify({ formatVersion: 99, appVersion: "9.9.9" }),
+    );
+    const bw = spawn("broadwayd", ["-a", "127.0.0.1", "-p", String(bwPort), `:${disp}`], { stdio: "ignore" });
+    await sleep(400);
+    const env = {
+      ...process.env,
+      HOME: homeDir,
+      XDG_DATA_HOME: path.join(homeDir, "xdg-data"),
+      XDG_CACHE_HOME: path.join(homeDir, "xdg-cache"),
+      GDK_BACKEND: "broadway",
+      BROADWAY_DISPLAY: `:${disp}`,
+      EVOLUTIO_NO_KEYCHAIN: "1",
+      NO_COLOR: "1",
+    };
+    delete env.WAYLAND_DISPLAY;
+    delete env.DISPLAY;
+
+    const app = spawn(BIN, ["--data", dataDir], { env, stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    let exitCode = null;
+    app.stderr.on("data", (d) => (stderr += d.toString()));
+    app.on("exit", (code) => {
+      exitCode = code;
+    });
+
+    const ch = spawn(
+      "/usr/bin/chromium",
+      [
+        "--headless=new",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--remote-debugging-port=0",
+        `--user-data-dir=${prof}`,
+        `http://127.0.0.1:${bwPort}/`,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let cdpPort = 0;
+    ch.stderr.on("data", (d) => {
+      const m = d.toString().match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
+      if (m) cdpPort = Number(m[1]);
+    });
+    try {
+      await waitFor("startup dialog stderr emitted", () => stderr.includes("9.9.9"), 10000, 100);
+      // Native GTK MessageDialog must stay open waiting for OK (not exit invisibly before click!).
+      await sleep(500);
+      if (exitCode !== null) {
+        throw new Error(`Startup error dialog exited immediately (${exitCode}) instead of showing GTK dialog`);
+      }
+      await waitFor("broadway dialog cdp", () => cdpPort > 0, 10000, 100);
+      await sleep(400);
+      const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json`)).json();
+      const pageTarget = targets.find((t) => t.type === "page");
+      const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+      await new Promise((r) => ws.addEventListener("open", r));
+      let id = 1;
+      const send = (method, params = {}) =>
+        new Promise((resolve) => {
+          const myId = id++;
+          const onMsg = (ev) => {
+            const m = JSON.parse(String(ev.data));
+            if (m.id === myId) {
+              ws.removeEventListener("message", onMsg);
+              resolve(m.result);
+            }
+          };
+          ws.addEventListener("message", onMsg);
+          ws.send(JSON.stringify({ id: myId, method, params }));
+        });
+      // Dismiss GTK MessageDialog via Return key on Broadway.
+      await send("Input.dispatchKeyEvent", {
+        type: "rawKeyDown",
+        key: "Enter",
+        code: "Enter",
+        windowsVirtualKeyCode: 13,
+        nativeVirtualKeyCode: 13,
+      });
+      await send("Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key: "Enter",
+        code: "Enter",
+        windowsVirtualKeyCode: 13,
+        nativeVirtualKeyCode: 13,
+      });
+      await waitFor("startup dialog exited after Enter", () => exitCode !== null, 10000, 100);
+      ws.close();
+      if (exitCode === 0) throw new Error("Expected non-zero exit code after startup error dialog");
+      console.log("PASS native startup error dialog (Finding 22): shown on Broadway and dismissed cleanly");
+    } finally {
+      app.kill("SIGKILL");
+      ch.kill("SIGKILL");
+      bw.kill("SIGKILL");
+      await sleep(200);
+      fs.rmSync(work, { recursive: true, force: true });
+    }
+  }
+
+  console.log("L1_NATIVE_ADAPTED PASSED (4/4).");
 } finally {
   sink.srv.close();
 }

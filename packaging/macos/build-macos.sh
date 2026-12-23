@@ -61,6 +61,13 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
+# Sign the finished .app bundle ad hoc so Apple Silicon macOS accepts the bundle structure
+# rather than rejecting it as damaged, then verify before zipping or creating the DMG.
+if [[ "$(uname -s)" == "Darwin" ]] || command -v codesign >/dev/null 2>&1; then
+  codesign --force --deep --sign - "$APP"
+  codesign --verify --deep --strict --verbose=2 "$APP"
+fi
+
 ZIP_OUT="$OUT_DIR/Evolutio-${VERSION}-macos-${ARCH}.app.zip"
 rm -f "$ZIP_OUT"
 if command -v ditto >/dev/null 2>&1; then
@@ -73,7 +80,11 @@ echo "Built $ZIP_OUT"
 if command -v hdiutil >/dev/null 2>&1; then
   DMG_STAGE="$WORK/dmg"
   mkdir -p "$DMG_STAGE"
-  cp -R "$APP" "$DMG_STAGE/"
+  if command -v ditto >/dev/null 2>&1; then
+    ditto "$APP" "$DMG_STAGE/Evolutio.app"
+  else
+    cp -R "$APP" "$DMG_STAGE/"
+  fi
   ln -s /Applications "$DMG_STAGE/Applications"
   DMG_OUT="$OUT_DIR/Evolutio-${VERSION}-macos-${ARCH}.dmg"
   rm -f "$DMG_OUT"
