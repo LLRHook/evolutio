@@ -13,21 +13,23 @@ Download the latest build for your system from the Releases page:
     The AppImage does not bundle WebKitGTK; it uses your system's WebKitGTK 4.1 and GTK 3 libraries (Debian / Ubuntu: `libwebkit2gtk-4.1-0 libgtk-3-0`; Fedora: `webkit2gtk4.1 gtk3`; Arch Linux: `webkit2gtk-4.1 gtk3`). If either library is missing, Evolutio prints the exact install command at start.
   - Debian / Ubuntu: `sudo apt install ./evolutio_*_amd64.deb` then launch **Evolutio**.
 - **Windows**: `Evolutio-<version>-windows-x86_64-setup.exe` (installer) or `Evolutio-<version>-windows-x86_64-portable.zip`.
+  - Uses the **Microsoft Edge WebView2 Runtime** (already included with Windows 11 and updated Windows 10; if missing on an older Windows 10 install, Evolutio shows a message directing you to install it from Microsoft).
 - **macOS**: `Evolutio-<version>-macos-arm64.dmg` (Apple Silicon) or `Evolutio-<version>-macos-x86_64.dmg` (Intel), or the matching `.app.zip`.
 
 When Evolutio opens, you see one living cell in clear water. Touch the water or write a wish to begin. Even without an AI connected, the cell divides, mutates, and forms new species on its own. Click the small coil at the bottom centre (or press **Ctrl+E** / **Cmd+E** on macOS) whenever you want to speak to the game, or ask for **Three versions** to compare three living variations side by side before choosing one.
 
 <p><img src="docs/evolutio-litter.png" alt="Three evolved versions waiting to be chosen" width="640"></p>
 
-### Opening unsigned builds on Windows and macOS
+### Opening unsigned / unnotarised builds on Windows and macOS
 
-Release builds are currently **unsigned**. Your operating system will show a warning the first time you open Evolutio:
+Windows release builds are currently **unsigned**, and macOS release bundles are **ad-hoc signed but not notarised with Apple**. Your operating system will block the first launch:
 
-- **Windows (SmartScreen)**: Windows will display *"Windows protected your PC"*. Click **More info**, then click **Run anyway**.
-- **macOS (Gatekeeper)**: macOS will say Evolutio *"cannot be opened because the developer cannot be verified"* (or *"Apple could not verify"*).
-  1. Drag `Evolutio.app` to **Applications** (or unzip it).
-  2. Right-click (or Control-click) `Evolutio.app` and choose **Open**, then click **Open** in the confirmation dialog.
-  3. On newer macOS versions, if **Open** is not offered directly, open **System Settings -> Privacy & Security**, scroll to the Security section, and click **Open Anyway**.
+- **Windows (SmartScreen)**: Windows displays *"Windows protected your PC"*. Click **More info**, then click **Run anyway**.
+- **macOS 15 Sequoia (Gatekeeper)**:
+  1. Drag `Evolutio.app` to **Applications** (or unzip it) and try to open it once.
+  2. macOS displays a warning that Apple could not verify `Evolutio.app` for malware. Click **Done** (or **OK**).
+  3. Open **System Settings -> Privacy & Security**, scroll down to the **Security** section, and click **Open Anyway** (this button stays available for about an hour after the blocked launch).
+  4. Confirm with your Mac login password or Touch ID, then click **Open**. Evolutio is then saved as an exception and opens normally.
 
 You can also verify any downloaded file against the release's `SHA256SUMS.txt` checksums and GitHub build provenance attestations before opening it.
 
@@ -62,8 +64,8 @@ Because an AI writes code that runs inside your game, Evolutio separates the gam
 - **Sandboxed game**: Game code runs in an isolated native webview with no internet access, no direct filesystem access, and no shell. It can only talk to Evolutio's small local API.
 - **Protected keys and controls**: Secret keys are stored in your operating system's keychain (or a private user-only `0600` file if no keychain is available) and are never visible to the game. The Keeper pages live on a separate origin the game cannot read, script, or frame.
 - **Tested before replacing**: Every change is tried out of sight first. If a change crashes or draws a blank screen, your living game stays untouched. If saving before switching to a new version fails, Evolutio holds the birth and asks you what to do instead of silently opening an older world.
-- **Rebuilding the Rust core**: If a wish asks to rebuild Evolutio's own Rust simulation or kernel (`Keeper -> Core`), that compiles and runs native code on your computer. Evolutio checks what this computer can build before starting, always asks your explicit permission in plain words first, tests rebuilt kernels with `--self-test`, checks that they start cleanly within 20 seconds, and never overwrites the built-in core.
-- **Seeds from other people**: Shared `.evolutio` seeds are treated as untrusted. Evolutio enforces size, entry, and path limits, refuses links, grows the seed in a separate tree without replacing your own game, and never keeps or builds foreign Rust core code without a separate explicit permission.
+- **Rebuilding the Rust core**: If a wish asks to rebuild Evolutio's own Rust simulation or kernel (`Keeper -> Core`), that compiles and runs native code on your computer. Evolutio checks what this computer can build before starting, lists every core difference (including build scripts, dependency changes, and code from shared seeds) in plain words, and always asks your explicit permission first. Rebuilt kernels must pass `--self-test` and report alive from the game window within 20 seconds; if a rebuilt core fails to become ready, or exits abnormally twice in a row within 60 seconds of starting, Evolutio switches back to the previous working core and tells you at the next start. The built-in core is never overwritten, and starting with `evolutio --recover` always runs the built-in core directly (which also recovers from a rebuilt core that freezes after starting).
+- **Seeds from other people**: Shared `.evolutio` seeds are treated as untrusted. Evolutio validates the entire archive before touching disk, enforces size, entry, and path limits, refuses links and conflicting names, grows the seed in a separate tree without replacing your own game, uses Evolutio's built-in `mind/` guides unless you explicitly tick the option to use the seed's, never uses a stranger's `memory/player.md`, and never keeps or builds foreign Rust core code without separate explicit permission.
 - **Development browser mode (`evolutio serve`)**: Running in a regular browser tab cannot block outside navigation the way the native window does; use the native app for normal play.
 
 ---

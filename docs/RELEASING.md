@@ -62,6 +62,6 @@ bash packaging/linux/build-appimage.sh "$PWD/target/release/evolutio" "$PWD/dist
    - Attaches GitHub build provenance attestations (`actions/attest-build-provenance`).
    - Creates the GitHub Release with all artifacts and checksums attached.
 
-## Unsigned releases
+## Unsigned / unnotarised releases
 
-Current release binaries are unsigned. The `README.md` documents honestly what Windows SmartScreen and macOS Gatekeeper will show and the exact steps players can take to open Evolutio. When code-signing certificates are added later, update the packaging jobs and `README.md` together.
+Windows release binaries are currently unsigned, and macOS `.app` bundles are ad-hoc signed (`codesign --force --deep --sign -` and verified with `codesign --verify --deep --strict`) without Apple notarisation. The `README.md` documents honestly what Windows SmartScreen and macOS 15 Sequoia Gatekeeper will show and the exact steps players take to open Evolutio. When Developer ID / Authenticode signing certificates are added later, update the packaging jobs and `README.md` together.
