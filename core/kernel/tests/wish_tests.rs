@@ -9,7 +9,8 @@ use evolutio::minds::StreamLimits;
 use evolutio::store::{Fate, Limits, MindConfig, MindKind, MindsFile};
 use evolutio::vendor::{fetch_vendor_file, validate_exact_package};
 use evolutio::wish::{
-    ProbeReport, answer_wish, choose_litter, deliver_probe_report, enqueue_wish, stop_wish,
+    ProbeReport, answer_wish, choose_litter, deliver_probe_report, enqueue_wish,
+    enqueue_wish_with_options, stop_wish,
 };
 use evolutio::{RunMode, ServeWindowController, ServerConfig, WindowController, start_servers};
 use tempfile::TempDir;
@@ -97,6 +98,9 @@ fn ok_probe(trial_id: String, cand: String, kind: String) -> ProbeReport {
         visible: Some(true),
         errors: vec![],
         frames: 180,
+        first_picture_ms: Some(120),
+        elapsed_ms: Some(3120),
+        no_picture_timeout: false,
         portrait: Some("data:image/png;base64,iVBORw0KGgo=".into()),
     }
 }
@@ -295,6 +299,9 @@ async fn b4_hidden_window_waits_without_failing_then_births_on_one_mind_call() {
                         visible: Some(false),
                         errors: vec![],
                         frames: 0,
+                        first_picture_ms: None,
+                        elapsed_ms: Some(0),
+                        no_picture_timeout: false,
                         portrait: None,
                     },
                 )
@@ -1136,5 +1143,283 @@ async fn l5_keeper_limit_above_120s_reaches_wish_and_emits_thinking_sign_of_life
     );
 
     clock_cancel.cancel();
+    running.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn driver_slow_known_good_does_not_burn_tries_and_keeps_resumable_work() {
+    let tmp = TempDir::new().unwrap();
+    let calls_file = tmp.path().join("calls.txt");
+    let script = write_script(
+        &tmp,
+        "slow_env.py",
+        &format!(
+            r#"
+import sys
+sys.stdin.read()
+open({calls:?}, "a").write("call\n")
+print('<write path="game/slow_work.js">\nexport const savedWork = 7;\n</write>\n<done title="Slow">Done.</done>')
+"#,
+            calls = calls_file.to_string_lossy()
+        ),
+    );
+    let running = start_servers(
+        make_cfg(&tmp, Duration::from_secs(5), Duration::from_secs(2)),
+        Arc::new(ServeWindowController),
+    )
+    .await
+    .unwrap();
+    configure_command_mind(&running.state, &script);
+    let init_life = running
+        .state
+        .store
+        .lock()
+        .unwrap()
+        .current_life_id()
+        .to_string();
+    running.state.record_frame_alive(Some(&init_life));
+
+    // Both candidate AND baseline known-good life fail with noPictureTimeout (simulating overloaded CPU).
+    let ps = running.state.clone();
+    let probe_count = Arc::new(AtomicUsize::new(0));
+    let probe_count_c = probe_count.clone();
+    tokio::spawn(async move {
+        let mut rx = ps.events_tx.subscribe();
+        while let Ok(ev) = rx.recv().await {
+            if ev.event == "trial" {
+                probe_count_c.fetch_add(1, Ordering::SeqCst);
+                deliver_probe_report(
+                    &ps,
+                    ProbeReport {
+                        trial_id: ev.data["trialId"].as_str().unwrap().into(),
+                        candidate: ev.data["candidate"].as_str().unwrap().into(),
+                        kind: ev.data["kind"].as_str().unwrap().into(),
+                        status: Some("done".into()),
+                        visibility_state: Some("visible".into()),
+                        ok: false,
+                        visible: Some(false),
+                        errors: vec![
+                            "Page never drew a visible picture after waiting 30.0 s (0 animation frames)."
+                                .into(),
+                        ],
+                        frames: 0,
+                        first_picture_ms: None,
+                        elapsed_ms: Some(30_000),
+                        no_picture_timeout: true,
+                        portrait: None,
+                    },
+                )
+                .await;
+            }
+        }
+    });
+
+    let mut events = running.state.events_tx.subscribe();
+    let w = enqueue_wish(&running.state, "change during overload".into(), 1).await;
+    let reason = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let ev = events.recv().await.unwrap();
+            if ev.event == "failed" && ev.data["wish"] == w {
+                break ev.data["reason"].as_str().unwrap().to_string();
+            }
+        }
+    })
+    .await
+    .expect("overloaded trial must fail cleanly");
+
+    assert!(
+        reason.contains("too busy"),
+        "must explain computer was too busy: {reason}"
+    );
+    assert!(
+        !reason.contains("Try a simpler wish"),
+        "must never blame the player: {reason}"
+    );
+    assert_eq!(
+        fs::read_to_string(&calls_file).unwrap().lines().count(),
+        1,
+        "equally slow known-good game must NOT burn the 4 candidate retries on the mind"
+    );
+    assert!(
+        probe_count.load(Ordering::SeqCst) >= 2,
+        "must probe known-good baseline when candidate reports no-picture timeout"
+    );
+    assert!(
+        running
+            .state
+            .wish_coord
+            .lock()
+            .await
+            .last_failed_attempt
+            .is_some(),
+        "failed attempt must be kept so Try again can resume"
+    );
+    running.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn driver_mind_say_persists_across_rounds_and_retry_resumes_prior_work() {
+    let tmp = TempDir::new().unwrap();
+    let round_file = tmp.path().join("rounds.txt");
+    let resume_seen_file = tmp.path().join("resume_seen.txt");
+    let script = write_script(
+        &tmp,
+        "say_and_resume.py",
+        &format!(
+            r#"
+import sys
+prompt = sys.stdin.read()
+n = 0
+try:
+    n = len(open({rf:?}).read().splitlines())
+except FileNotFoundError:
+    pass
+open({rf:?}, "a").write(f"{{n+1}}\n")
+
+if "<resume>" in prompt:
+    open({rsf:?}, "w").write(prompt)
+    # Read the file created in the previous attempt to confirm it is still on disk!
+    if "export const partialWork = 99;" in prompt:
+        print('<write path="game/fixed.js">\nexport const ok = true;\n</write>\n<done title="Resumed">Fixed from saved work.</done>')
+    else:
+        print('<read path="game/partial.js"/>')
+elif n == 0:
+    print('<say>Dimming the lamp and teaching them to fear your hand.</say>\n<write path="game/partial.js">\nexport const partialWork = 99;\n</write>\n<read path="game/main.js"/>')
+else:
+    print('<done title="Broken">Still broken on attempt 1.</done>')
+"#,
+            rf = round_file.to_string_lossy(),
+            rsf = resume_seen_file.to_string_lossy()
+        ),
+    );
+
+    let running = start_servers(
+        make_cfg(&tmp, Duration::from_secs(5), Duration::from_secs(2)),
+        Arc::new(ServeWindowController),
+    )
+    .await
+    .unwrap();
+    configure_command_mind(&running.state, &script);
+    let init_life = running
+        .state
+        .store
+        .lock()
+        .unwrap()
+        .current_life_id()
+        .to_string();
+    running.state.record_frame_alive(Some(&init_life));
+
+    let allow_pass = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let allow_pass_c = allow_pass.clone();
+    let ps = running.state.clone();
+    tokio::spawn(async move {
+        let mut rx = ps.events_tx.subscribe();
+        while let Ok(ev) = rx.recv().await {
+            if ev.event == "trial" {
+                let tid = ev.data["trialId"].as_str().unwrap().to_string();
+                let cand = ev.data["candidate"].as_str().unwrap().to_string();
+                let kind = ev.data["kind"].as_str().unwrap().to_string();
+                if allow_pass_c.load(Ordering::SeqCst) {
+                    deliver_probe_report(&ps, ok_probe(tid, cand, kind)).await;
+                } else {
+                    deliver_probe_report(
+                        &ps,
+                        ProbeReport {
+                            trial_id: tid,
+                            candidate: cand,
+                            kind,
+                            status: Some("done".into()),
+                            visibility_state: Some("visible".into()),
+                            ok: false,
+                            visible: Some(true),
+                            errors: vec!["ReferenceError: lamp is not defined".into()],
+                            frames: 10,
+                            first_picture_ms: Some(100),
+                            elapsed_ms: Some(400),
+                            no_picture_timeout: false,
+                            portrait: None,
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+    });
+
+    let mut events = running.state.events_tx.subscribe();
+    let w1 = enqueue_wish(&running.state, "dim the lamp".into(), 1).await;
+
+    let mut say_events_after_mind_spoke: Vec<(String, bool)> = Vec::new();
+    let mut mind_spoke = false;
+    let fail_reason = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let ev = events.recv().await.unwrap();
+            if ev.event == "say" && ev.data["wish"] == w1 {
+                let txt = ev.data["text"].as_str().unwrap_or("").to_string();
+                let is_auto = ev
+                    .data
+                    .get("auto")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if txt.contains("Dimming the lamp") {
+                    mind_spoke = true;
+                } else if mind_spoke {
+                    say_events_after_mind_spoke.push((txt, is_auto));
+                }
+            }
+            if ev.event == "failed" && ev.data["wish"] == w1 {
+                break ev.data["reason"].as_str().unwrap().to_string();
+            }
+        }
+    })
+    .await
+    .expect("attempt 1 must fail after 4 tries");
+
+    assert!(mind_spoke, "mind's own <say> must be emitted");
+    assert!(
+        !say_events_after_mind_spoke
+            .iter()
+            .any(|(t, _)| t.contains("Thinking through the changes")),
+        "must NOT replace mind's own <say> with 'Thinking through the changes': {say_events_after_mind_spoke:?}"
+    );
+    assert!(
+        !fail_reason.contains("Try a simpler wish"),
+        "final failure sentence must not blame player: {fail_reason}"
+    );
+    assert!(
+        fail_reason.contains("Try again"),
+        "final failure sentence should invite Try again: {fail_reason}"
+    );
+
+    // Now click "Try again" (`continue_last = true`) and let the trial pass once fixed!
+    allow_pass.store(true, Ordering::SeqCst);
+    let w2 = enqueue_wish_with_options(&running.state, "dim the lamp".into(), 1, true).await;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let ev = events.recv().await.unwrap();
+            if ev.event == "born" && ev.data["wish"] == w2 {
+                assert_eq!(ev.data["title"], serde_json::json!("Resumed"));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("Try again must continue from saved partial work and succeed");
+
+    let resume_prompt = fs::read_to_string(&resume_seen_file).unwrap();
+    assert!(resume_prompt.contains("<resume>"));
+    assert!(resume_prompt.contains("lamp is not defined"));
+    assert!(
+        running
+            .state
+            .store
+            .lock()
+            .unwrap()
+            .current_life()
+            .tree
+            .contains_key("game/partial.js"),
+        "partial work from attempt 1 must be preserved in born life"
+    );
+
     running.shutdown.cancel();
 }

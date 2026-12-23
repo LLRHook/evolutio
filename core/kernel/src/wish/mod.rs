@@ -46,6 +46,7 @@ pub struct QueuedWish {
     pub id: String,
     pub text: String,
     pub litter: u8,
+    pub continue_last: bool,
 }
 
 pub enum WishCommand {
@@ -93,6 +94,15 @@ async fn take_next_queued(state: &Arc<AppState>) -> Option<QueuedWish> {
 }
 
 pub async fn enqueue_wish(state: &Arc<AppState>, text: String, litter: u8) -> String {
+    enqueue_wish_with_options(state, text, litter, false).await
+}
+
+pub async fn enqueue_wish_with_options(
+    state: &Arc<AppState>,
+    text: String,
+    litter: u8,
+    continue_last: bool,
+) -> String {
     let id = format!("wish-{}", random_hex(6));
     let litter = if litter >= 3 { 3 } else { 1 };
     {
@@ -101,6 +111,7 @@ pub async fn enqueue_wish(state: &Arc<AppState>, text: String, litter: u8) -> St
             id: id.clone(),
             text,
             litter,
+            continue_last,
         });
     }
     let _ = state.wish_tx.send(WishCommand::StartNext);
@@ -254,23 +265,48 @@ async fn run_wish(state: Arc<AppState>, wish: QueuedWish) {
     let mut last_error = String::new();
 
     if count == 1 {
+        let resume_attempt = if wish.continue_last {
+            let mut coord = state.wish_coord.lock().await;
+            let matches = coord.last_failed_attempt.as_ref().is_some_and(|a| {
+                a.parent_life == parent_id && a.wish_text.trim() == wish.text.trim()
+            });
+            if matches {
+                coord.last_failed_attempt.take()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let candidate_id = format!("cand-{}-1", random_hex(5));
         match grow_candidate(
             state.clone(),
             wish.clone(),
             candidate_id.clone(),
+            parent_id.clone(),
             parent_tree.clone(),
             mind_cfg.clone(),
             api_key.clone(),
             limits.rounds_per_wish,
             None,
+            resume_attempt,
             cancel.clone(),
         )
         .await
         {
-            Ok(outcome) => survivors.push(outcome),
-            Err(err) => {
-                last_error = err.clone();
+            Ok(outcome) => {
+                let mut coord = state.wish_coord.lock().await;
+                coord.last_failed_attempt = None;
+                drop(coord);
+                survivors.push(outcome);
+            }
+            Err(fail) => {
+                last_error = fail.message.clone();
+                if let Some(attempt) = fail.resumable {
+                    let mut coord = state.wish_coord.lock().await;
+                    coord.last_failed_attempt = Some(*attempt);
+                }
                 if !cancel.is_cancelled() {
                     record_stillborn(
                         &state,
@@ -278,7 +314,7 @@ async fn run_wish(state: Arc<AppState>, wish: QueuedWish) {
                         &candidate_id,
                         &parent_id,
                         &mind_cfg.name,
-                        &err,
+                        &fail.message,
                     );
                 }
                 let store = state.store.lock().unwrap();
@@ -292,6 +328,7 @@ async fn run_wish(state: Arc<AppState>, wish: QueuedWish) {
             let state_c = state.clone();
             let wish_c = wish.clone();
             let cand_id = format!("cand-{}-{}", random_hex(5), idx + 1);
+            let parent_id_c = parent_id.clone();
             let parent_tree_c = parent_tree.clone();
             let mind_c = mind_cfg.clone();
             let key_c = api_key.clone();
@@ -305,11 +342,13 @@ async fn run_wish(state: Arc<AppState>, wish: QueuedWish) {
                     state_c,
                     wish_c,
                     cand_id.clone(),
+                    parent_id_c,
                     parent_tree_c,
                     mind_c,
                     key_c,
                     limits.rounds_per_wish,
                     Some(variant_note),
+                    None,
                     cancel_c,
                 )
                 .await;
@@ -322,8 +361,8 @@ async fn run_wish(state: Arc<AppState>, wish: QueuedWish) {
             if let Ok((idx, cand_id, res)) = joined {
                 match res {
                     Ok(outcome) => indexed_survivors.push((idx, outcome)),
-                    Err(err) => {
-                        last_error = err.clone();
+                    Err(fail) => {
+                        last_error = fail.message.clone();
                         if !cancel.is_cancelled() {
                             record_stillborn(
                                 &state,
@@ -331,7 +370,7 @@ async fn run_wish(state: Arc<AppState>, wish: QueuedWish) {
                                 &cand_id,
                                 &parent_id,
                                 &mind_cfg.name,
-                                &err,
+                                &fail.message,
                             );
                         }
                         let store = state.store.lock().unwrap();

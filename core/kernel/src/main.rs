@@ -8,6 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use evolutio::core_rebuild::{
+    RELAUNCH_EXIT_CODE, run_launcher_if_needed, run_launcher_loop, signal_core_ready,
+};
 use evolutio::embed::embedded_initial_tree;
 use evolutio::paths::normalize_genome_path;
 use evolutio::protocol::{ProtocolEvent, ProtocolParser};
@@ -129,42 +132,71 @@ fn main() {
     }
 
     let data_dir = args.data_dir.unwrap_or_else(Store::default_data_dir);
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let is_child = std::env::var_os("EVOLUTIO_CORE_CHILD").is_some();
 
-    if args.serve {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("build tokio runtime");
-        let res = rt.block_on(async move {
-            let cfg = ServerConfig::for_cli(data_dir, RunMode::Serve);
-            let running = start_servers(cfg, Arc::new(ServeWindowController)).await?;
-            let keeper_url = if args.recover {
-                running.state.keeper_page_url("recovery")
-            } else {
-                running.keeper_url.clone()
-            };
-            println!("Evolutio {} (serve mode)", env!("CARGO_PKG_VERSION"));
-            println!("Play:   {}", running.play_url);
-            println!("Keeper: {}", keeper_url);
-            println!(
-                "Note: serve mode is for development; a browser tab cannot be stopped from leaving the page."
-            );
-
-            let _ = tokio::signal::ctrl_c().await;
-            running.shutdown.cancel();
-            Ok::<(), String>(())
-        });
-        if let Err(e) = res {
-            eprintln!("Error: {e}");
-            std::process::exit(1);
-        }
-        return;
+    if let Some(exit_code) = run_launcher_if_needed(&data_dir, &raw_args) {
+        std::process::exit(exit_code);
     }
 
+    if args.serve {
+        loop {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("build tokio runtime");
+            let data_for_rt = data_dir.clone();
+            let res = rt.block_on(async move {
+                let cfg = ServerConfig::for_cli(data_for_rt, RunMode::Serve);
+                let running = start_servers(cfg, Arc::new(ServeWindowController)).await?;
+                signal_core_ready();
+                let keeper_url = if args.recover {
+                    running.state.keeper_page_url("recovery")
+                } else {
+                    running.keeper_url.clone()
+                };
+                println!("Evolutio {} (serve mode)", env!("CARGO_PKG_VERSION"));
+                println!("Play:   {}", running.play_url);
+                println!("Keeper: {}", keeper_url);
+                println!(
+                    "Note: serve mode is for development; a browser tab cannot be stopped from leaving the page."
+                );
+
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        running.shutdown.cancel();
+                    }
+                    _ = running.shutdown.cancelled() => {}
+                }
+                let relaunch = running.state.relaunch_requested.load(Ordering::SeqCst);
+                Ok::<bool, String>(relaunch)
+            });
+            drop(rt);
+
+            match res {
+                Ok(true) if is_child => std::process::exit(RELAUNCH_EXIT_CODE),
+                Ok(true) => {
+                    if let Some(code) = run_launcher_loop(&data_dir, &raw_args) {
+                        std::process::exit(code);
+                    }
+                }
+                Ok(false) => return,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+
+    let relaunch_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let relaunch_for_bg = relaunch_flag.clone();
+
+    let data_dir_win = data_dir.clone();
     // Native window mode: servers run on a background Tokio thread; tao/wry owns the main thread.
     let res = run_native_window(args.recover, move |window_control| {
         let (tx, rx) = oneshot::channel();
-        let data_dir_bg = data_dir.clone();
+        let data_dir_bg = data_dir_win.clone();
         std::thread::Builder::new()
             .name("evolutio-runtime".to_string())
             .spawn(move || {
@@ -177,10 +209,12 @@ fn main() {
                     let cfg = ServerConfig::for_cli(data_dir_bg.clone(), RunMode::Window);
                     match start_servers(cfg, window_control).await {
                         Ok(running) => {
+                            signal_core_ready();
                             let play_url = running.play_url.clone();
                             let recovery_url = running.state.keeper_page_url("recovery");
                             let shutdown = running.shutdown.clone();
                             let state_close = running.state.clone();
+                            let state_relaunch = running.state.clone();
                             let handle_close = rt_handle.clone();
 
                             // Monitor for post-trial hangs in native window mode (B3).
@@ -212,6 +246,10 @@ fn main() {
                                 on_close_save,
                             }));
                             shutdown.cancelled().await;
+                            if state_relaunch.relaunch_requested.load(Ordering::SeqCst) {
+                                relaunch_for_bg.store(true, Ordering::SeqCst);
+                                state_relaunch.window_control.exit_for_relaunch();
+                            }
                         }
                         Err(e) => {
                             let _ = tx.send(Err(e));
@@ -228,6 +266,14 @@ fn main() {
     if let Err(e) = res {
         eprintln!("Error: {e}");
         std::process::exit(1);
+    }
+    if relaunch_flag.load(Ordering::SeqCst) {
+        if is_child {
+            std::process::exit(RELAUNCH_EXIT_CODE);
+        }
+        if let Some(code) = run_launcher_loop(&data_dir, &raw_args) {
+            std::process::exit(code);
+        }
     }
 }
 

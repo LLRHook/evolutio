@@ -5,6 +5,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=EVOLUTIO_BUILD_CONTENT_HASH");
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let repo_root = manifest_dir
         .parent()
@@ -35,6 +36,12 @@ fn main() {
     if workspace_cargo.exists() {
         println!("cargo:rerun-if-changed={}", workspace_cargo.display());
         add_file(&mut builder, &workspace_cargo, Path::new("core/Cargo.toml"));
+    }
+
+    let workspace_lock = repo_root.join("Cargo.lock");
+    if workspace_lock.exists() {
+        println!("cargo:rerun-if-changed={}", workspace_lock.display());
+        add_file(&mut builder, &workspace_lock, Path::new("core/Cargo.lock"));
     }
 
     let encoder = builder.into_inner().expect("finish tar");

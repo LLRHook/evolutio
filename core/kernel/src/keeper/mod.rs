@@ -32,6 +32,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/recovery", get(api::api_recovery_list))
         .route("/recovery/portrait/{life}", get(api::api_recovery_portrait))
         .route("/recovery/return", post(api::api_recovery_return))
+        .route("/core", get(api::api_core_status))
+        .route("/core/decide", post(api::api_core_decide))
+        .route(
+            "/core/install-toolchain",
+            post(api::api_core_install_toolchain),
+        )
+        .route("/core/revert", post(api::api_core_revert))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             keeper_api_auth_middleware,

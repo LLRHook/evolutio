@@ -46,12 +46,17 @@ export class WishFlow {
     this.lastWishLitter = 1;
     this.mindConnected = false;
     this.mindName = null;
+    this.lastRealSayAt = 0;
   }
 
   wireEvents() {
     evo.on("say", (ev) => {
       if (!ev || !ev.text) return;
       if (this.coil.state === "waiting-hidden" && ev.text.toLowerCase().includes("visible")) return;
+      if (ev.auto && this.lastRealSayAt > 0 && Date.now() - this.lastRealSayAt < 20000) {
+        return;
+      }
+      if (!ev.auto) this.lastRealSayAt = Date.now();
       if (this.coil.state !== "asking") this.coil.setState("working", { sayText: ev.text });
     });
 
@@ -76,6 +81,7 @@ export class WishFlow {
       this.trials.clear();
       this.litter.close();
       this.activeWishId = "";
+      this.lastRealSayAt = 0;
       if (ev && ev.life) this.currentLife = ev.life;
       if (ev && ev.note) this.coil.announce(ev.note);
       if (ev && ev.reloadFrame) { location.reload(); return; }
@@ -112,6 +118,7 @@ export class WishFlow {
       this.trials.clear();
       this.litter.close();
       this.activeWishId = "";
+      this.lastRealSayAt = 0;
       const reason = (ev && ev.reason) || "Could not complete that wish.";
       if (reason === "Stopped.") this.coil.setState("resting");
       else if (isLimitError(reason)) this.coil.setState("limit", { errorText: reason });
@@ -148,11 +155,12 @@ export class WishFlow {
     evo.on("filter", (pair) => this.stage.applyFilter(pair));
   }
 
-  async submitWish(text, litterCount = 1) {
+  async submitWish(text, litterCount = 1, { continueLast = false } = {}) {
     const clean = String(text || "").trim();
     if (!clean) return;
     this.lastWishText = clean;
     this.lastWishLitter = litterCount === 3 ? 3 : 1;
+    this.lastRealSayAt = 0;
 
     if (this.coil.stage === "blank") {
       this.stage.sendToGame({ type: "evo:first-light" });
@@ -172,10 +180,14 @@ export class WishFlow {
     }
 
     this.coil.setState("working", {
-      sayText: this.lastWishLitter === 3 ? "Growing three versions of your wish" : "Listening to your wish",
+      sayText: continueLast
+        ? "Continuing from your last attempt"
+        : this.lastWishLitter === 3
+          ? "Growing three versions of your wish"
+          : "Listening to your wish",
     });
     try {
-      const res = await evo.wish(clean, { litter: this.lastWishLitter });
+      const res = await evo.wish(clean, { litter: this.lastWishLitter, continueLast });
       this.activeWishId = res.wish || "";
       clearPendingWish();
     } catch (err) {
@@ -189,6 +201,11 @@ export class WishFlow {
         this.coil.setState("failed", { errorText: msg });
       }
     }
+  }
+
+  async retryLastWish() {
+    if (!this.lastWishText) return;
+    await this.submitWish(this.lastWishText, this.lastWishLitter, { continueLast: true });
   }
 
   async openKeeper(page) {

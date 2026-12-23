@@ -97,7 +97,7 @@ async function boot() {
       onDismiss: () => coil.setState(coil.stage === "blank" ? "blank" : "resting"),
       onClearPendingWish: () => flow.clearPending(),
       onRetry: () => {
-        if (flow.lastWishText) void flow.submitWish(flow.lastWishText, flow.lastWishLitter);
+        if (flow.lastWishText) void flow.retryLastWish();
         else coil.setState("open");
       },
       onOpenLineage: async () => {

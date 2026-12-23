@@ -28,6 +28,12 @@ pub struct ProbeReport {
     pub errors: Vec<String>,
     #[serde(default)]
     pub frames: u32,
+    #[serde(default, rename = "firstPictureMs")]
+    pub first_picture_ms: Option<u64>,
+    #[serde(default, rename = "elapsedMs")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default, rename = "noPictureTimeout")]
+    pub no_picture_timeout: bool,
     #[serde(default)]
     pub portrait: Option<String>,
 }
@@ -36,6 +42,9 @@ pub struct ProbeReport {
 pub enum TrialFailure {
     /// Normal candidate failure that can go back to the mind for repair (up to 4 times).
     Retryable(String),
+    /// The machine/browser was too slow for even the current known-good game to draw in time.
+    /// Must NOT count as one of the candidate's 4 tries.
+    EnvironmentSlow(String),
     /// Fatal condition (window closed, no frame connected, stuck page, stopped): do NOT retry mind.
     Fatal(String),
 }
@@ -43,13 +52,15 @@ pub enum TrialFailure {
 impl TrialFailure {
     pub fn message(&self) -> &str {
         match self {
-            TrialFailure::Retryable(s) | TrialFailure::Fatal(s) => s,
+            TrialFailure::Retryable(s)
+            | TrialFailure::EnvironmentSlow(s)
+            | TrialFailure::Fatal(s) => s,
         }
     }
 }
 
 pub async fn deliver_probe_report(state: &Arc<AppState>, report: ProbeReport) {
-    let is_interim = report.status.as_deref() == Some("hidden");
+    let is_interim = matches!(report.status.as_deref(), Some("hidden") | Some("progress"));
     let mut coord = state.wish_coord.lock().await;
     if is_interim {
         if let Some(tx) = coord.probe_waiters.get(&report.trial_id) {
@@ -79,14 +90,56 @@ pub async fn run_trial(
         ));
     }
 
-    let game_rep = run_single_probe(state, wish_id, candidate_id, "game", cancel.clone()).await?;
+    let current_life_id = {
+        let store = state.store.lock().unwrap();
+        store.current_life_id().to_string()
+    };
+
+    let game_rep =
+        match run_single_probe(state, wish_id, candidate_id, "game", cancel.clone(), false).await {
+            Ok(rep) => rep,
+            Err(TrialFailure::Retryable(timeout_msg)) if candidate_id != current_life_id => {
+                return verify_against_baseline(
+                    state,
+                    wish_id,
+                    &current_life_id,
+                    "game",
+                    timeout_msg,
+                    cancel,
+                )
+                .await;
+            }
+            Err(other) => return Err(other),
+        };
+
     if !game_rep.ok {
         let msg = format_probe_failure("Game", &game_rep);
+        if is_pure_no_picture_failure(&game_rep) && candidate_id != current_life_id {
+            return verify_against_baseline(state, wish_id, &current_life_id, "game", msg, cancel)
+                .await;
+        }
         return Err(TrialFailure::Retryable(msg));
     }
 
     if check_frame {
-        let frame_rep = run_single_probe(state, wish_id, candidate_id, "frame", cancel).await?;
+        let frame_rep =
+            match run_single_probe(state, wish_id, candidate_id, "frame", cancel.clone(), false)
+                .await
+            {
+                Ok(rep) => rep,
+                Err(TrialFailure::Retryable(timeout_msg)) if candidate_id != current_life_id => {
+                    return verify_against_baseline(
+                        state,
+                        wish_id,
+                        &current_life_id,
+                        "frame",
+                        timeout_msg,
+                        cancel,
+                    )
+                    .await;
+                }
+                Err(other) => return Err(other),
+            };
         if !frame_rep.ok {
             let msg = format_probe_failure("Frame", &frame_rep);
             return Err(TrialFailure::Retryable(msg));
@@ -96,11 +149,72 @@ pub async fn run_trial(
     Ok(game_rep)
 }
 
+fn is_pure_no_picture_failure(rep: &ProbeReport) -> bool {
+    if rep.no_picture_timeout {
+        return true;
+    }
+    if rep.visible == Some(false) && rep.errors.is_empty() {
+        return true;
+    }
+    !rep.errors.is_empty()
+        && rep.errors.iter().all(|e| {
+            let low = e.to_ascii_lowercase();
+            low.contains("never drew") || low.contains("drew nothing visible")
+        })
+}
+
+async fn verify_against_baseline(
+    state: &Arc<AppState>,
+    wish_id: &str,
+    current_life_id: &str,
+    kind: &str,
+    candidate_msg: String,
+    cancel: CancellationToken,
+) -> Result<ProbeReport, TrialFailure> {
+    match run_single_probe(state, wish_id, current_life_id, kind, cancel, true).await {
+        Ok(base_rep) if base_rep.ok => {
+            let timing = match base_rep.first_picture_ms {
+                Some(ms) => format!(
+                    " (for comparison, the current game drew its first picture in {:.1} s)",
+                    ms as f64 / 1000.0
+                ),
+                None => " (for comparison, the current game drew cleanly)".to_string(),
+            };
+            Err(TrialFailure::Retryable(format!("{candidate_msg}{timing}")))
+        }
+        Ok(base_rep) if is_pure_no_picture_failure(&base_rep) => {
+            let waited = base_rep
+                .elapsed_ms
+                .map(|ms| format!("{:.1} s", ms as f64 / 1000.0))
+                .unwrap_or_else(|| format!("{} s", state.trial_timeout.as_secs()));
+            Err(TrialFailure::EnvironmentSlow(format!(
+                "Your computer was too busy to finish testing the new version (even the current game could not draw within {waited})."
+            )))
+        }
+        Err(TrialFailure::Retryable(_)) | Err(TrialFailure::EnvironmentSlow(_)) => {
+            Err(TrialFailure::EnvironmentSlow(format!(
+                "Your computer was too busy to finish testing the new version (even the current game did not respond within {} s).",
+                state.trial_timeout.as_secs()
+            )))
+        }
+        Err(TrialFailure::Fatal(msg)) => Err(TrialFailure::Fatal(msg)),
+        Ok(_) => Err(TrialFailure::Retryable(candidate_msg)),
+    }
+}
+
 fn format_probe_failure(label: &str, rep: &ProbeReport) -> String {
     if !rep.errors.is_empty() {
         format!("{label} errors: {}", rep.errors.join("; "))
     } else if rep.visible == Some(false) {
-        format!("{label} rendered nothing visible on screen.")
+        if let Some(ms) = rep.elapsed_ms {
+            format!(
+                "{label} rendered nothing visible on screen after {:.1} s ({} frames).",
+                ms as f64 / 1000.0,
+                rep.frames
+            )
+        } else {
+            format!("{label} rendered nothing visible on screen.")
+        }
     } else {
         format!("{label} drew {} frames without passing trial.", rep.frames)
     }
@@ -112,6 +226,7 @@ async fn run_single_probe(
     candidate_id: &str,
     kind: &str,
     cancel: CancellationToken,
+    quiet: bool,
 ) -> Result<ProbeReport, TrialFailure> {
     let trial_id = format!("trial-{}", random_hex(6));
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -124,7 +239,7 @@ async fn run_single_probe(
     let sse_started = state.sse_clients.load(Ordering::Relaxed) > 0;
     let url = format!("/at/{candidate_id}/{kind}/?trialId={trial_id}");
 
-    if wish_id != "hand" {
+    if wish_id != "hand" && !quiet {
         state.emit(
             "status",
             serde_json::json!({
@@ -160,6 +275,8 @@ async fn run_single_probe(
 
     let mut is_hidden = false;
     let mut visible_deadline = Instant::now() + state.trial_timeout;
+    let mut last_probe_activity = Instant::now();
+    let started_at = Instant::now();
 
     let res = loop {
         // Check every 300ms so we catch window closes promptly without polling aggressively.
@@ -173,24 +290,34 @@ async fn run_single_probe(
                 match msg {
                     None => break Err(TrialFailure::Fatal("The game window disconnected before the new version could be tested.".to_string())),
                     Some(rep) if rep.status.as_deref() == Some("hidden") => {
+                        last_probe_activity = Instant::now();
                         if !is_hidden {
                             is_hidden = true;
                             state.set_trial_waiting_hidden(true);
-                            state.emit(
-                                "say",
-                                serde_json::json!({
-                                    "wish": wish_id,
-                                    "candidate": candidate_id,
-                                    "text": "Waiting for the window to become visible before trying this change."
-                                }),
-                            );
-                            state.emit(
-                                "status",
-                                serde_json::json!({
-                                    "wish": wish_id,
-                                    "phase": "waiting-visible"
-                                }),
-                            );
+                            if !quiet {
+                                state.emit(
+                                    "say",
+                                    serde_json::json!({
+                                        "wish": wish_id,
+                                        "candidate": candidate_id,
+                                        "text": "Waiting for the window to become visible before trying this change."
+                                    }),
+                                );
+                                state.emit(
+                                    "status",
+                                    serde_json::json!({
+                                        "wish": wish_id,
+                                        "phase": "waiting-visible"
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    Some(rep) if rep.status.as_deref() == Some("progress") => {
+                        last_probe_activity = Instant::now();
+                        if is_hidden {
+                            is_hidden = false;
+                            state.set_trial_waiting_hidden(false);
                         }
                     }
                     Some(rep) => {
@@ -217,29 +344,37 @@ async fn run_single_probe(
                     continue;
                 }
 
-                if Instant::now() >= visible_deadline {
-                    // Did heartbeats stop while this trial was running? If so, the candidate froze the page (B3).
-                    let page_stuck = heartbeat_before > 0
-                        && last_alive == heartbeat_before
-                        && now.saturating_sub(heartbeat_before) >= 2_500;
-                    if page_stuck {
-                        tracing::warn!("Trial {trial_id} froze the game page; recovering window.");
-                        let recreated = state
-                            .window_control
-                            .recreate_play_url(state.play_auth_url());
-                        if !recreated && state.mode == RunMode::Serve {
-                            eprintln!(
-                                "Evolutio: the trial froze the browser tab. Close or reload the tab to return to the previous version."
-                            );
-                        }
-                        break Err(TrialFailure::Fatal(
-                            "The candidate froze the game window, so Evolutio stopped trying it and reloaded the previous version."
-                                .to_string(),
-                        ));
+                // Detect a genuinely frozen page promptly (either heartbeats stopped for >= 6 s
+                // with no probe progress, or heartbeats stayed frozen through a short test timeout).
+                let hit_deadline = Instant::now() >= visible_deadline;
+                let silent_too_long = last_probe_activity.elapsed() >= Duration::from_secs(6)
+                    && started_at.elapsed() >= Duration::from_secs(6);
+                let page_stuck = heartbeat_before > 0
+                    && last_alive == heartbeat_before
+                    && now.saturating_sub(heartbeat_before) >= 2_500
+                    && (hit_deadline || (silent_too_long && now.saturating_sub(heartbeat_before) >= 6_000));
+
+                if page_stuck {
+                    tracing::warn!("Trial {trial_id} froze the game page; recovering window.");
+                    let recreated = state
+                        .window_control
+                        .recreate_play_url(state.play_auth_url());
+                    if !recreated && state.mode == RunMode::Serve {
+                        eprintln!(
+                            "Evolutio: the trial froze the browser tab. Close or reload the tab to return to the previous version."
+                        );
                     }
-                    break Err(TrialFailure::Retryable(
-                        "The new version took too long to appear during testing.".to_string(),
+                    break Err(TrialFailure::Fatal(
+                        "The candidate froze the game window, so Evolutio stopped trying it and reloaded the previous version."
+                            .to_string(),
                     ));
+                }
+
+                if hit_deadline {
+                    break Err(TrialFailure::Retryable(format!(
+                        "The new version did not report back after waiting {:.1} s during testing.",
+                        started_at.elapsed().as_secs_f64()
+                    )));
                 }
             }
         }

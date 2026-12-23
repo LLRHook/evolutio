@@ -76,6 +76,8 @@
     initLimits();
   } else if (page === "recovery") {
     initRecovery();
+  } else if (page === "core") {
+    initCore();
   }
 
   function formatArgsLines(arr) {
@@ -1131,5 +1133,132 @@
 
     showAllEl.addEventListener("change", loadLives);
     loadLives().catch((err) => setStatus(err.message, true));
+  }
+
+  function initCore() {
+    const pendingSection = document.getElementById("core-pending-section");
+    const pendingBox = document.getElementById("core-pending-box");
+    const allowBtn = document.getElementById("core-allow-btn");
+    const declineBtn = document.getElementById("core-decline-btn");
+    const activeNote = document.getElementById("core-active-note");
+    const revertBtn = document.getElementById("core-revert-btn");
+    const tcNote = document.getElementById("core-toolchain-note");
+    const installTcBtn = document.getElementById("core-install-tc-btn");
+
+    let currentPendingId = "";
+
+    async function refresh() {
+      const data = await api("/api/core");
+
+      if (data.activeCore) {
+        activeNote.textContent = `Running a rebuilt core (${data.activeCore}). The original built-in core is untouched and ready if you ever want to switch back.`;
+        revertBtn.classList.remove("hidden");
+      } else {
+        activeNote.textContent = "Running the original built-in core.";
+        revertBtn.classList.add("hidden");
+      }
+
+      const tc = data.toolchain || {};
+      if (tc.available && tc.has_wasm_target) {
+        tcNote.textContent =
+          tc.source === "private"
+            ? "Using Evolutio's private Rust toolchain (with WebAssembly support ready)."
+            : "Found a Rust compiler on this computer with WebAssembly support ready.";
+        installTcBtn.classList.add("hidden");
+      } else if (tc.available) {
+        tcNote.textContent =
+          "Found a Rust compiler, but it is missing the WebAssembly target needed to rebuild the simulation engine. You can download a private toolchain into Evolutio's folder without changing your system.";
+        installTcBtn.classList.remove("hidden");
+      } else {
+        tcNote.textContent =
+          "No Rust compiler was found on this computer. You can download a private toolchain into Evolutio's folder without changing your system.";
+        installTcBtn.classList.remove("hidden");
+      }
+
+      if (data.pendingBuild) {
+        currentPendingId = data.pendingBuild.id;
+        pendingSection.classList.remove("hidden");
+        pendingBox.innerHTML = "";
+        const p = document.createElement("p");
+        p.textContent = data.pendingBuild.summary;
+        pendingBox.appendChild(p);
+        if (Array.isArray(data.pendingBuild.files) && data.pendingBuild.files.length > 0) {
+          const det = document.createElement("details");
+          const sum = document.createElement("summary");
+          sum.textContent = `Changed files (${data.pendingBuild.files.length})`;
+          det.appendChild(sum);
+          const ul = document.createElement("ul");
+          for (const f of data.pendingBuild.files) {
+            const li = document.createElement("li");
+            li.textContent = f;
+            ul.appendChild(li);
+          }
+          det.appendChild(ul);
+          pendingBox.appendChild(det);
+        }
+      } else {
+        currentPendingId = "";
+        pendingSection.classList.add("hidden");
+      }
+    }
+
+    async function decide(allow) {
+      if (!currentPendingId) return;
+      allowBtn.disabled = true;
+      declineBtn.disabled = true;
+      try {
+        await api("/api/core/decide", {
+          method: "POST",
+          body: JSON.stringify({ id: currentPendingId, allow }),
+        });
+        setStatus(
+          allow
+            ? "Permission granted. Rebuilding now..."
+            : "Declined. Your core was left unchanged."
+        );
+        await refresh();
+      } catch (err) {
+        setStatus(err.message, true);
+      } finally {
+        allowBtn.disabled = false;
+        declineBtn.disabled = false;
+      }
+    }
+
+    allowBtn.addEventListener("click", () => decide(true));
+    declineBtn.addEventListener("click", () => decide(false));
+
+    installTcBtn.addEventListener("click", async () => {
+      installTcBtn.disabled = true;
+      setStatus("Downloading a private Rust toolchain into Evolutio's folder. This can take a minute...");
+      try {
+        await api("/api/core/install-toolchain", { method: "POST", body: "{}" });
+        setStatus("Private Rust toolchain installed.");
+        await refresh();
+      } catch (err) {
+        setStatus(err.message, true);
+      } finally {
+        installTcBtn.disabled = false;
+      }
+    });
+
+    revertBtn.addEventListener("click", async () => {
+      revertBtn.disabled = true;
+      try {
+        const res = await api("/api/core/revert", { method: "POST", body: "{}" });
+        setStatus(
+          res.relaunching
+            ? "Switching back to the built-in core now..."
+            : "Switched back to the built-in core."
+        );
+        await refresh();
+      } catch (err) {
+        setStatus(err.message, true);
+      } finally {
+        revertBtn.disabled = false;
+      }
+    });
+
+    refresh().catch((err) => setStatus(err.message, true));
   }
 })();

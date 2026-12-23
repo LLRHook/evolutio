@@ -6,14 +6,19 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::AppState;
+use crate::core_rebuild::{
+    CoreBuildArtifact, CoreBuildKind, PendingCoreBuild, PendingCoreBuildInfo,
+    classify_core_changes, plain_core_change_summary, run_core_build,
+};
 use crate::minds::{
     ChatMessage, MessageRole, MindError, MindEvent, MindRequest, StreamLimits, StreamOutcome,
     stream_mind_events,
 };
 use crate::protocol::{ProtocolEvent, ProtocolParser};
+use crate::security::random_hex;
 use crate::store::{MindConfig, touches_frame_or_bridge};
 use crate::vendor::fetch_vendor_file;
+use crate::{AppState, FailedAttempt};
 
 use super::actions::{
     build_prompts, decode_data_url_portrait, exec_change, exec_find, exec_list, exec_read,
@@ -29,6 +34,93 @@ pub(super) struct CandidateOutcome {
     pub tree: BTreeMap<String, String>,
     pub portrait: Option<(Vec<u8>, &'static str)>,
     pub touches_frame: bool,
+    pub built_core_id: Option<String>,
+}
+
+pub(super) struct GrowFailure {
+    pub message: String,
+    pub resumable: Option<Box<FailedAttempt>>,
+}
+
+impl GrowFailure {
+    fn non_resumable(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            resumable: None,
+        }
+    }
+}
+
+struct ProgressTracker {
+    last_say_text: String,
+    last_mind_say_at: Option<Instant>,
+    last_visible_activity: Instant,
+    auto_quiet: Duration,
+}
+
+impl ProgressTracker {
+    fn new(auto_quiet: Duration) -> Self {
+        Self {
+            last_say_text: String::new(),
+            last_mind_say_at: None,
+            last_visible_activity: Instant::now(),
+            auto_quiet: auto_quiet.max(Duration::from_millis(50)),
+        }
+    }
+
+    fn can_replace_with_auto(&self) -> bool {
+        self.last_mind_say_at
+            .is_none_or(|t| t.elapsed() >= self.auto_quiet)
+    }
+}
+
+fn build_resumable(
+    state: &Arc<AppState>,
+    candidate_dir: &std::path::Path,
+    wish_text: &str,
+    parent_life: &str,
+    messages: &[ChatMessage],
+    failure_reason: &str,
+) -> Option<Box<FailedAttempt>> {
+    if messages.len() <= 1 {
+        return None;
+    }
+    let tree = {
+        let store = state.store.lock().unwrap();
+        store.snapshot_dir_to_tree(candidate_dir).ok()?
+    };
+    // Keep the initial prompt plus up to the last 12 turns so resume context stays concise.
+    let kept_messages = if messages.len() <= 13 {
+        messages.to_vec()
+    } else {
+        let mut out = Vec::with_capacity(13);
+        out.push(messages[0].clone());
+        out.extend_from_slice(&messages[messages.len() - 12..]);
+        out
+    };
+    Some(Box::new(FailedAttempt {
+        wish_text: wish_text.to_string(),
+        parent_life: parent_life.to_string(),
+        tree,
+        messages: kept_messages,
+        failure_reason: failure_reason.to_string(),
+    }))
+}
+
+fn plain_trial_exhausted_message(technical_err: &str) -> String {
+    let low = technical_err.to_ascii_lowercase();
+    if low.contains("never drew")
+        || low.contains("nothing visible")
+        || low.contains("blank or uniform")
+    {
+        format!(
+            "The new version could not run cleanly after {MAX_TRIAL_RETRIES} tries because nothing visible appeared on screen, so your world was left untouched. Click Try again to continue from where it left off."
+        )
+    } else {
+        format!(
+            "The new version could not run cleanly after {MAX_TRIAL_RETRIES} tries, so your world was left untouched. Click Try again to continue from where it left off."
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -36,31 +128,68 @@ pub(super) async fn grow_candidate(
     state: Arc<AppState>,
     wish: QueuedWish,
     candidate_id: String,
+    parent_id: String,
     parent_tree: BTreeMap<String, String>,
     mind_cfg: MindConfig,
     api_key: Option<String>,
     max_rounds: u32,
     variant_note: Option<String>,
+    resume_attempt: Option<FailedAttempt>,
     cancel: CancellationToken,
-) -> Result<CandidateOutcome, String> {
+) -> Result<CandidateOutcome, GrowFailure> {
     let candidate_dir = {
         let store = state.store.lock().unwrap();
-        store.create_candidate_from_current(&candidate_id)?
+        if let Some(ref attempt) = resume_attempt {
+            let dir = store
+                .candidate_dir(&candidate_id)
+                .map_err(GrowFailure::non_resumable)?;
+            let _ = std::fs::remove_dir_all(&dir);
+            store
+                .materialize_tree_to_dir(&attempt.tree, &dir)
+                .map_err(GrowFailure::non_resumable)?;
+            dir
+        } else {
+            store
+                .create_candidate_from_current(&candidate_id)
+                .map_err(GrowFailure::non_resumable)?
+        }
     };
 
     let (system_prompt, initial_user_prompt) =
         build_prompts(&state, &candidate_dir, &wish.text, variant_note.as_deref());
 
-    let mut messages = vec![ChatMessage {
-        role: MessageRole::User,
-        content: initial_user_prompt,
-    }];
+    let mut messages = if let Some(attempt) = resume_attempt {
+        let mut msgs = if attempt.messages.is_empty() {
+            vec![ChatMessage {
+                role: MessageRole::User,
+                content: initial_user_prompt,
+            }]
+        } else {
+            attempt.messages
+        };
+        msgs.push(ChatMessage {
+            role: MessageRole::User,
+            content: format!(
+                "<resume> The player clicked Try again to continue this wish from your last attempt. All files you already edited are in place in the working folder. What stopped the last attempt: {}\nInspect what is already written if needed, keep what worked, fix the issue, and finish with <done title=\"...\">...</done>.",
+                attempt.failure_reason
+            ),
+        });
+        msgs
+    } else {
+        vec![ChatMessage {
+            role: MessageRole::User,
+            content: initial_user_prompt,
+        }]
+    };
 
     let mut trial_failures = 0usize;
+    let mut env_slow_retries = 0usize;
+    let mut built_core_id: Option<String> = None;
+    let mut progress = ProgressTracker::new(state.thinking_pulse_interval);
 
     for round in 1..=max_rounds.max(1) {
         if cancel.is_cancelled() {
-            return Err("Stopped.".to_string());
+            return Err(GrowFailure::non_resumable("Stopped."));
         }
 
         // Enforce unified hourly mind-call limit across everyone (B13) and use the ONE time limit.
@@ -76,10 +205,22 @@ pub(super) async fn grow_candidate(
                 rl.try_consume_mind_call(lim.mind_calls_per_hour)
             };
             if !allowed {
-                return Err(format!(
+                let msg = format!(
                     "Reached the hourly limit of {} mind calls. You can change this limit in Keeper -> Limits.",
                     lim.mind_calls_per_hour
-                ));
+                );
+                let res = build_resumable(
+                    &state,
+                    &candidate_dir,
+                    &wish.text,
+                    &parent_id,
+                    &messages,
+                    &msg,
+                );
+                return Err(GrowFailure {
+                    message: msg,
+                    resumable: res,
+                });
             }
             let reply_timeout = Duration::from_secs(lim.command_timeout_secs.max(5));
             StreamLimits {
@@ -89,21 +230,12 @@ pub(super) async fn grow_candidate(
             }
         };
 
-        if round > 1 {
-            emit_progress_say(
-                &state,
-                &wish.id,
-                &candidate_id,
-                "Thinking through the changes",
-            );
-        }
-
         let req = MindRequest {
             system: system_prompt.clone(),
             messages: messages.clone(),
         };
 
-        let (stream_outcome, raw_assistant, collected_events) = run_round_with_network_retry(
+        let (stream_outcome, raw_assistant, collected_events) = match run_round_with_network_retry(
             &state,
             &wish.id,
             &candidate_id,
@@ -112,9 +244,31 @@ pub(super) async fn grow_candidate(
             api_key.as_deref(),
             &req,
             stream_limits,
+            &mut progress,
             cancel.clone(),
         )
-        .await?;
+        .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                let res = if err == "Stopped." {
+                    None
+                } else {
+                    build_resumable(
+                        &state,
+                        &candidate_dir,
+                        &wish.text,
+                        &parent_id,
+                        &messages,
+                        &err,
+                    )
+                };
+                return Err(GrowFailure {
+                    message: err,
+                    resumable: res,
+                });
+            }
+        };
 
         messages.push(ChatMessage {
             role: MessageRole::Assistant,
@@ -148,7 +302,7 @@ pub(super) async fn grow_candidate(
 
         for ev in collected_events {
             if cancel.is_cancelled() {
-                return Err("Stopped.".to_string());
+                return Err(GrowFailure::non_resumable("Stopped."));
             }
             match ev {
                 ProtocolEvent::Say(_) => {}
@@ -216,7 +370,7 @@ pub(super) async fn grow_candidate(
                         )),
                         Err(e) => {
                             if cancel.is_cancelled() {
-                                return Err("Stopped.".to_string());
+                                return Err(GrowFailure::non_resumable("Stopped."));
                             }
                             any_action_failed = true;
                             results.push(format!("<vendor error> {e}"));
@@ -224,8 +378,123 @@ pub(super) async fn grow_candidate(
                     }
                 }
                 ProtocolEvent::Build => {
-                    any_action_failed = true;
-                    results.push("<build> Rebuilding the core is not available yet.".to_string());
+                    let (cand_tree, data_dir) = {
+                        let store = state.store.lock().unwrap();
+                        (
+                            store
+                                .snapshot_dir_to_tree(&candidate_dir)
+                                .map_err(GrowFailure::non_resumable)?,
+                            store.root().to_path_buf(),
+                        )
+                    };
+                    match classify_core_changes(&parent_tree, &cand_tree) {
+                        None => {
+                            any_action_failed = true;
+                            results.push(
+                                "<build> No files under core/ have changed yet. Edit files under core/vita or core/kernel first."
+                                    .to_string(),
+                            );
+                        }
+                        Some((kind, files)) => {
+                            let info = PendingCoreBuildInfo {
+                                id: format!("build-{}", random_hex(5)),
+                                wish: wish.id.clone(),
+                                kind,
+                                summary: plain_core_change_summary(kind, &files),
+                                files: files.clone(),
+                            };
+                            let (dec_tx, dec_rx) = oneshot::channel::<bool>();
+                            {
+                                let mut slot = state.pending_core_build.lock().await;
+                                *slot = Some(PendingCoreBuild {
+                                    info: info.clone(),
+                                    decision_tx: dec_tx,
+                                });
+                            }
+                            {
+                                let mut coord = state.wish_coord.lock().await;
+                                if let Some(a) = coord.active.as_mut() {
+                                    a.phase = "awaiting-core-permission".to_string();
+                                }
+                            }
+                            state.emit(
+                                "status",
+                                serde_json::json!({
+                                    "wish": wish.id,
+                                    "phase": "awaiting-core-permission",
+                                    "coreBuild": info
+                                }),
+                            );
+                            emit_urgent_say(
+                                &state,
+                                &wish.id,
+                                &candidate_id,
+                                "Waiting for your permission in Keeper -> Core to rebuild",
+                            );
+
+                            let allowed = tokio::select! {
+                                _ = cancel.cancelled() => {
+                                    let mut slot = state.pending_core_build.lock().await;
+                                    *slot = None;
+                                    return Err(GrowFailure::non_resumable("Stopped."));
+                                }
+                                res = dec_rx => res.unwrap_or(false),
+                            };
+                            {
+                                let mut slot = state.pending_core_build.lock().await;
+                                *slot = None;
+                            }
+                            if !allowed {
+                                any_action_failed = true;
+                                results.push(
+                                    "<build declined> The player declined permission to rebuild the core."
+                                        .to_string(),
+                                );
+                            } else {
+                                let also_engine = files.iter().any(|p| p.starts_with("core/vita/"));
+                                emit_progress_say(
+                                    &state,
+                                    &wish.id,
+                                    &candidate_id,
+                                    if kind == CoreBuildKind::Engine {
+                                        "Rebuilding the simulation engine"
+                                    } else {
+                                        "Rebuilding the core"
+                                    },
+                                );
+                                match run_core_build(
+                                    &data_dir,
+                                    &candidate_dir,
+                                    kind,
+                                    also_engine,
+                                    cancel.clone(),
+                                )
+                                .await
+                                {
+                                    Ok(CoreBuildArtifact::EngineOnly) => {
+                                        results.push(
+                                            "<build ok> Built the simulation engine (engine/vita.wasm). No restart needed — run <try/> or <done> to test it live."
+                                                .to_string(),
+                                        );
+                                    }
+                                    Ok(CoreBuildArtifact::Kernel { core_id }) => {
+                                        built_core_id = Some(core_id);
+                                        results.push(
+                                            "<build ok> Rebuilt the core and passed --self-test. Finish with <done> to switch to it."
+                                                .to_string(),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        if cancel.is_cancelled() {
+                                            return Err(GrowFailure::non_resumable("Stopped."));
+                                        }
+                                        any_action_failed = true;
+                                        results.push(format!("<build error>\n{err}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 ProtocolEvent::Ask(question) => {
                     let (ans_tx, ans_rx) = oneshot::channel();
@@ -245,8 +514,8 @@ pub(super) async fn grow_candidate(
                         }),
                     );
                     let answer = tokio::select! {
-                        _ = cancel.cancelled() => return Err("Stopped.".to_string()),
-                        res = ans_rx => res.map_err(|_| "Stopped.".to_string())?,
+                        _ = cancel.cancelled() => return Err(GrowFailure::non_resumable("Stopped.")),
+                        res = ans_rx => res.map_err(|_| GrowFailure::non_resumable("Stopped."))?,
                     };
                     results.push(format!("<answer>{answer}</answer>"));
                 }
@@ -275,25 +544,70 @@ pub(super) async fn grow_candidate(
             if saw_try && done_claim.is_none() {
                 let tree = {
                     let store = state.store.lock().unwrap();
-                    store.snapshot_dir_to_tree(&candidate_dir)?
+                    store
+                        .snapshot_dir_to_tree(&candidate_dir)
+                        .map_err(GrowFailure::non_resumable)?
                 };
                 let check_frame = touches_frame_or_bridge(&parent_tree, &tree);
-                match run_trial(&state, &wish.id, &candidate_id, check_frame, cancel.clone()).await
-                {
-                    Ok(rep) => {
-                        results.push(format!(
-                            "<try ok> Candidate ran cleanly ({} frames drawn).",
-                            rep.frames
-                        ));
-                    }
-                    Err(TrialFailure::Fatal(msg)) => return Err(msg),
-                    Err(TrialFailure::Retryable(err)) => {
-                        trial_failures += 1;
-                        results.push(format!("<try failed> {err}"));
-                        if trial_failures >= MAX_TRIAL_RETRIES {
-                            return Err(format!(
-                                "The new version could not run cleanly after {MAX_TRIAL_RETRIES} tries ({err}). Your world was left untouched."
+                loop {
+                    match run_trial(&state, &wish.id, &candidate_id, check_frame, cancel.clone())
+                        .await
+                    {
+                        Ok(rep) => {
+                            results.push(format!(
+                                "<try ok> Candidate ran cleanly ({} frames drawn).",
+                                rep.frames
                             ));
+                            break;
+                        }
+                        Err(TrialFailure::Fatal(msg)) => {
+                            return Err(GrowFailure::non_resumable(msg));
+                        }
+                        Err(TrialFailure::EnvironmentSlow(msg)) => {
+                            if env_slow_retries == 0 && !cancel.is_cancelled() {
+                                env_slow_retries += 1;
+                                tokio::select! {
+                                    _ = cancel.cancelled() => return Err(GrowFailure::non_resumable("Stopped.")),
+                                    _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+                                }
+                                continue;
+                            }
+                            let player_msg = format!(
+                                "{msg} Your world was left untouched. Click Try again to continue from where it left off."
+                            );
+                            let res = build_resumable(
+                                &state,
+                                &candidate_dir,
+                                &wish.text,
+                                &parent_id,
+                                &messages,
+                                &msg,
+                            );
+                            return Err(GrowFailure {
+                                message: player_msg,
+                                resumable: res,
+                            });
+                        }
+                        Err(TrialFailure::Retryable(err)) => {
+                            trial_failures += 1;
+                            results.push(format!("<try failed> {err}"));
+                            if trial_failures >= MAX_TRIAL_RETRIES {
+                                record_diagnostic_failure(&state, &wish.id, &err);
+                                let player_msg = plain_trial_exhausted_message(&err);
+                                let res = build_resumable(
+                                    &state,
+                                    &candidate_dir,
+                                    &wish.text,
+                                    &parent_id,
+                                    &messages,
+                                    &err,
+                                );
+                                return Err(GrowFailure {
+                                    message: player_msg,
+                                    resumable: res,
+                                });
+                            }
+                            break;
                         }
                     }
                 }
@@ -302,42 +616,100 @@ pub(super) async fn grow_candidate(
             if let Some((title, summary)) = done_claim {
                 let tree = {
                     let store = state.store.lock().unwrap();
-                    store.snapshot_dir_to_tree(&candidate_dir)?
+                    store
+                        .snapshot_dir_to_tree(&candidate_dir)
+                        .map_err(GrowFailure::non_resumable)?
                 };
                 let check_frame = touches_frame_or_bridge(&parent_tree, &tree);
-                match run_trial(&state, &wish.id, &candidate_id, check_frame, cancel.clone()).await
-                {
-                    Ok(rep) => {
-                        let portrait = rep.portrait.as_deref().and_then(decode_data_url_portrait);
-                        return Ok(CandidateOutcome {
-                            candidate_id,
-                            title,
-                            summary,
-                            tree,
-                            portrait,
-                            touches_frame: check_frame,
-                        });
-                    }
-                    Err(TrialFailure::Fatal(msg)) => return Err(msg),
-                    Err(TrialFailure::Retryable(err)) => {
-                        trial_failures += 1;
-                        if trial_failures >= MAX_TRIAL_RETRIES {
-                            return Err(format!(
-                                "The new version could not run cleanly after {MAX_TRIAL_RETRIES} tries ({err}). Your world was left untouched."
-                            ));
+                loop {
+                    match run_trial(&state, &wish.id, &candidate_id, check_frame, cancel.clone())
+                        .await
+                    {
+                        Ok(rep) => {
+                            let portrait =
+                                rep.portrait.as_deref().and_then(decode_data_url_portrait);
+                            return Ok(CandidateOutcome {
+                                candidate_id,
+                                title,
+                                summary,
+                                tree,
+                                portrait,
+                                touches_frame: check_frame,
+                                built_core_id,
+                            });
                         }
-                        results.push(format!(
-                            "<try failed> Your <done> candidate failed trial (attempt {trial_failures}/{MAX_TRIAL_RETRIES}): {err}\nFix the problem and finish with <done> again."
-                        ));
+                        Err(TrialFailure::Fatal(msg)) => {
+                            return Err(GrowFailure::non_resumable(msg));
+                        }
+                        Err(TrialFailure::EnvironmentSlow(msg)) => {
+                            if env_slow_retries == 0 && !cancel.is_cancelled() {
+                                env_slow_retries += 1;
+                                tokio::select! {
+                                    _ = cancel.cancelled() => return Err(GrowFailure::non_resumable("Stopped.")),
+                                    _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+                                }
+                                continue;
+                            }
+                            let player_msg = format!(
+                                "{msg} Your world was left untouched. Click Try again to continue from where it left off."
+                            );
+                            let res = build_resumable(
+                                &state,
+                                &candidate_dir,
+                                &wish.text,
+                                &parent_id,
+                                &messages,
+                                &msg,
+                            );
+                            return Err(GrowFailure {
+                                message: player_msg,
+                                resumable: res,
+                            });
+                        }
+                        Err(TrialFailure::Retryable(err)) => {
+                            trial_failures += 1;
+                            if trial_failures >= MAX_TRIAL_RETRIES {
+                                record_diagnostic_failure(&state, &wish.id, &err);
+                                let player_msg = plain_trial_exhausted_message(&err);
+                                let res = build_resumable(
+                                    &state,
+                                    &candidate_dir,
+                                    &wish.text,
+                                    &parent_id,
+                                    &messages,
+                                    &err,
+                                );
+                                return Err(GrowFailure {
+                                    message: player_msg,
+                                    resumable: res,
+                                });
+                            }
+                            results.push(format!(
+                                "<try failed> Your <done> candidate failed trial (attempt {trial_failures}/{MAX_TRIAL_RETRIES}): {err}\nFix the problem and finish with <done> again."
+                            ));
+                            break;
+                        }
                     }
                 }
             }
         }
 
         if round == max_rounds {
-            return Err(format!(
-                "Reached the limit of {max_rounds} steps for one wish. You can raise this in Keeper -> Limits."
-            ));
+            let msg = format!(
+                "Reached the limit of {max_rounds} steps for one wish, so your world was left untouched. Click Try again to continue from where it left off, or raise the limit in Keeper -> Limits."
+            );
+            let res = build_resumable(
+                &state,
+                &candidate_dir,
+                &wish.text,
+                &parent_id,
+                &messages,
+                &msg,
+            );
+            return Err(GrowFailure {
+                message: msg,
+                resumable: res,
+            });
         }
 
         let feedback = if results.is_empty() {
@@ -351,10 +723,50 @@ pub(super) async fn grow_candidate(
         });
     }
 
-    Err(
-        "The mind finished without making a change. Try asking again with a little more detail."
-            .to_string(),
-    )
+    let msg =
+        "The mind finished without applying a change, so your world was left untouched. Click Try again to continue."
+            .to_string();
+    let res = build_resumable(
+        &state,
+        &candidate_dir,
+        &wish.text,
+        &parent_id,
+        &messages,
+        &msg,
+    );
+    Err(GrowFailure {
+        message: msg,
+        resumable: res,
+    })
+}
+
+fn record_diagnostic_failure(state: &Arc<AppState>, wish_id: &str, technical_reason: &str) {
+    tracing::warn!(
+        wish = wish_id,
+        reason = technical_reason,
+        "Candidate failed trial after max retries"
+    );
+    let log_path = {
+        let store = state.store.lock().unwrap();
+        store.root().join("log").join("stillborn.log")
+    };
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            f,
+            "{} wish={} reason={}",
+            crate::store::now_iso8601(),
+            wish_id,
+            technical_reason.replace('\n', " ")
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -367,6 +779,7 @@ async fn run_round_with_network_retry(
     api_key: Option<&str>,
     req: &MindRequest,
     stream_limits: StreamLimits,
+    progress: &mut ProgressTracker,
     cancel: CancellationToken,
 ) -> Result<(StreamOutcome, String, Vec<ProtocolEvent>), String> {
     for attempt in 0..=1 {
@@ -379,6 +792,7 @@ async fn run_round_with_network_retry(
             api_key,
             req,
             stream_limits,
+            progress,
             cancel.clone(),
         )
         .await
@@ -391,7 +805,7 @@ async fn run_round_with_network_retry(
                     "Mind stream hit a network fault; retrying once: {}",
                     err.message
                 );
-                emit_progress_say(
+                emit_urgent_say(
                     state,
                     wish_id,
                     candidate_id,
@@ -418,6 +832,7 @@ async fn stream_single_round(
     api_key: Option<&str>,
     req: &MindRequest,
     stream_limits: StreamLimits,
+    progress: &mut ProgressTracker,
     cancel: CancellationToken,
 ) -> Result<(StreamOutcome, String, Vec<ProtocolEvent>), MindError> {
     let (ev_tx, mut ev_rx) = mpsc::channel::<MindEvent>(64);
@@ -444,11 +859,8 @@ async fn stream_single_round(
     let mut raw_assistant = String::new();
     let mut collected_events = Vec::new();
     let mut active_open_block: Option<(&'static str, String)> = None;
-    let mut last_say_text = String::new();
-    let mut last_mind_say_at: Option<Instant> = None;
     let round_start = Instant::now();
-    let mut last_visible_activity = round_start;
-    let pulse_interval = state.thinking_pulse_interval.max(Duration::from_millis(50));
+    let pulse_interval = progress.auto_quiet;
     let mut pulse_tick = tokio::time::interval_at(round_start + pulse_interval, pulse_interval);
     pulse_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -460,15 +872,17 @@ async fn stream_single_round(
                 };
                 match ev {
                     MindEvent::Thinking => {
-                        // Honest sign of life when thinking signals arrive and nothing has been shown recently.
-                        if last_visible_activity.elapsed() >= pulse_interval {
-                            let label = thinking_status_label(round, round_start.elapsed());
-                            if label != last_say_text {
-                                emit_progress_say(state, wish_id, candidate_id, &label);
-                                last_say_text = label;
+                        // Honest sign of life only when the mind has been silent for a good while (~20 s).
+                        if progress.last_visible_activity.elapsed() >= pulse_interval {
+                            if progress.can_replace_with_auto() {
+                                let label = thinking_status_label(round, round_start.elapsed());
+                                if label != progress.last_say_text {
+                                    emit_progress_say(state, wish_id, candidate_id, &label);
+                                    progress.last_say_text = label;
+                                }
                             }
                             emit_thinking_status(state, wish_id, round_start.elapsed());
-                            last_visible_activity = Instant::now();
+                            progress.last_visible_activity = Instant::now();
                         }
                     }
                     MindEvent::Text(chunk) => {
@@ -480,9 +894,7 @@ async fn stream_single_round(
                                 candidate_id,
                                 &pev,
                                 &mut active_open_block,
-                                &mut last_say_text,
-                                &mut last_mind_say_at,
-                                &mut last_visible_activity,
+                                progress,
                             );
                             collected_events.push(pev);
                         }
@@ -499,9 +911,7 @@ async fn stream_single_round(
                                     candidate_id,
                                     kind,
                                     path,
-                                    &mut last_say_text,
-                                    last_mind_say_at,
-                                    &mut last_visible_activity,
+                                    progress,
                                 );
                             }
                         } else {
@@ -511,14 +921,16 @@ async fn stream_single_round(
                 }
             }
             _ = pulse_tick.tick() => {
-                if last_visible_activity.elapsed() >= pulse_interval {
-                    let label = thinking_status_label(round, round_start.elapsed());
-                    if label != last_say_text {
-                        emit_progress_say(state, wish_id, candidate_id, &label);
-                        last_say_text = label;
+                if progress.last_visible_activity.elapsed() >= pulse_interval {
+                    if progress.can_replace_with_auto() {
+                        let label = thinking_status_label(round, round_start.elapsed());
+                        if label != progress.last_say_text {
+                            emit_progress_say(state, wish_id, candidate_id, &label);
+                            progress.last_say_text = label;
+                        }
                     }
                     emit_thinking_status(state, wish_id, round_start.elapsed());
-                    last_visible_activity = Instant::now();
+                    progress.last_visible_activity = Instant::now();
                 }
             }
         }
@@ -535,9 +947,7 @@ async fn stream_single_round(
             candidate_id,
             &pev,
             &mut active_open_block,
-            &mut last_say_text,
-            &mut last_mind_say_at,
-            &mut last_visible_activity,
+            progress,
         );
         collected_events.push(pev);
     }
@@ -545,16 +955,13 @@ async fn stream_single_round(
     Ok((stream_outcome, raw_assistant, collected_events))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_streamed_protocol_event(
     state: &Arc<AppState>,
     wish_id: &str,
     candidate_id: &str,
     pev: &ProtocolEvent,
     active_open_block: &mut Option<(&'static str, String)>,
-    last_say_text: &mut String,
-    last_mind_say_at: &mut Option<Instant>,
-    last_visible_activity: &mut Instant,
+    progress: &mut ProgressTracker,
 ) {
     match pev {
         ProtocolEvent::Say(text) => {
@@ -567,46 +974,19 @@ fn handle_streamed_protocol_event(
                         "text": text
                     }),
                 );
-                *last_say_text = text.clone();
-                *last_mind_say_at = Some(Instant::now());
-                *last_visible_activity = Instant::now();
+                progress.last_say_text = text.clone();
+                progress.last_mind_say_at = Some(Instant::now());
+                progress.last_visible_activity = Instant::now();
             }
         }
         ProtocolEvent::List { path } => {
-            announce_live_action(
-                state,
-                wish_id,
-                candidate_id,
-                "list",
-                path,
-                last_say_text,
-                *last_mind_say_at,
-                last_visible_activity,
-            );
+            announce_live_action(state, wish_id, candidate_id, "list", path, progress);
         }
         ProtocolEvent::Read { path, .. } => {
-            announce_live_action(
-                state,
-                wish_id,
-                candidate_id,
-                "read",
-                path,
-                last_say_text,
-                *last_mind_say_at,
-                last_visible_activity,
-            );
+            announce_live_action(state, wish_id, candidate_id, "read", path, progress);
         }
         ProtocolEvent::Find { path, .. } => {
-            announce_live_action(
-                state,
-                wish_id,
-                candidate_id,
-                "find",
-                path,
-                last_say_text,
-                *last_mind_say_at,
-                last_visible_activity,
-            );
+            announce_live_action(state, wish_id, candidate_id, "find", path, progress);
         }
         ProtocolEvent::Write { path, .. } => {
             // Only emit if we did not already announce it when `<write>` opened (e.g. single-line write).
@@ -614,16 +994,7 @@ fn handle_streamed_protocol_event(
                 .as_ref()
                 .is_some_and(|(k, p)| *k == "write" && p == path);
             if !already {
-                announce_live_action(
-                    state,
-                    wish_id,
-                    candidate_id,
-                    "write",
-                    path,
-                    last_say_text,
-                    *last_mind_say_at,
-                    last_visible_activity,
-                );
+                announce_live_action(state, wish_id, candidate_id, "write", path, progress);
             }
             *active_open_block = None;
         }
@@ -632,30 +1003,12 @@ fn handle_streamed_protocol_event(
                 .as_ref()
                 .is_some_and(|(k, p)| *k == "change" && p == path);
             if !already {
-                announce_live_action(
-                    state,
-                    wish_id,
-                    candidate_id,
-                    "change",
-                    path,
-                    last_say_text,
-                    *last_mind_say_at,
-                    last_visible_activity,
-                );
+                announce_live_action(state, wish_id, candidate_id, "change", path, progress);
             }
             *active_open_block = None;
         }
         ProtocolEvent::Remove { path } => {
-            announce_live_action(
-                state,
-                wish_id,
-                candidate_id,
-                "remove",
-                path,
-                last_say_text,
-                *last_mind_say_at,
-                last_visible_activity,
-            );
+            announce_live_action(state, wish_id, candidate_id, "remove", path, progress);
         }
         ProtocolEvent::Vendor { package, .. } => {
             let summary = "Fetching a helper library";
@@ -668,15 +1021,7 @@ fn handle_streamed_protocol_event(
                     "summary": summary
                 }),
             );
-            maybe_emit_action_say(
-                state,
-                wish_id,
-                candidate_id,
-                summary,
-                last_say_text,
-                *last_mind_say_at,
-                last_visible_activity,
-            );
+            maybe_emit_action_say(state, wish_id, candidate_id, summary, progress);
         }
         ProtocolEvent::Build => {
             let summary = "Rebuilding the core";
@@ -688,15 +1033,7 @@ fn handle_streamed_protocol_event(
                     "summary": summary
                 }),
             );
-            maybe_emit_action_say(
-                state,
-                wish_id,
-                candidate_id,
-                summary,
-                last_say_text,
-                *last_mind_say_at,
-                last_visible_activity,
-            );
+            maybe_emit_action_say(state, wish_id, candidate_id, summary, progress);
         }
         ProtocolEvent::Try
         | ProtocolEvent::Done { .. }
@@ -705,16 +1042,13 @@ fn handle_streamed_protocol_event(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn announce_live_action(
     state: &Arc<AppState>,
     wish_id: &str,
     candidate_id: &str,
     kind: &str,
     path: &str,
-    last_say_text: &mut String,
-    last_mind_say_at: Option<Instant>,
-    last_visible_activity: &mut Instant,
+    progress: &mut ProgressTracker,
 ) {
     let summary = plain_action_summary(kind, path);
     state.emit(
@@ -726,15 +1060,7 @@ fn announce_live_action(
             "summary": summary
         }),
     );
-    maybe_emit_action_say(
-        state,
-        wish_id,
-        candidate_id,
-        summary,
-        last_say_text,
-        last_mind_say_at,
-        last_visible_activity,
-    );
+    maybe_emit_action_say(state, wish_id, candidate_id, summary, progress);
 }
 
 fn maybe_emit_action_say(
@@ -742,17 +1068,25 @@ fn maybe_emit_action_say(
     wish_id: &str,
     candidate_id: &str,
     summary: &str,
-    last_say_text: &mut String,
-    last_mind_say_at: Option<Instant>,
-    last_visible_activity: &mut Instant,
+    progress: &mut ProgressTracker,
 ) {
-    // Let the mind's own freshly spoken `<say>` breathe for a moment before replacing it with a generic label.
-    let mind_just_spoke = last_mind_say_at.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
-    if !mind_just_spoke && last_say_text != summary {
+    // Keep the mind's own real sentence on screen until it has been silent for ~20 s.
+    if progress.can_replace_with_auto() && progress.last_say_text != summary {
         emit_progress_say(state, wish_id, candidate_id, summary);
-        *last_say_text = summary.to_string();
+        progress.last_say_text = summary.to_string();
     }
-    *last_visible_activity = Instant::now();
+    progress.last_visible_activity = Instant::now();
+}
+
+fn emit_urgent_say(state: &Arc<AppState>, wish_id: &str, candidate_id: &str, text: &str) {
+    state.emit(
+        "say",
+        serde_json::json!({
+            "wish": wish_id,
+            "candidate": candidate_id,
+            "text": text
+        }),
+    );
 }
 
 fn emit_progress_say(state: &Arc<AppState>, wish_id: &str, candidate_id: &str, text: &str) {

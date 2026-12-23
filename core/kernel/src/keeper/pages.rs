@@ -56,10 +56,11 @@ fn render_shell(active_page: &str, title: &str, body_html: &str) -> Html<String>
         }
     };
     let nav = format!(
-        "{}{}{}",
+        "{}{}{}{}",
         nav_item("minds", "Minds"),
         nav_item("limits", "Limits"),
         nav_item("recovery", "Recovery"),
+        nav_item("core", "Core"),
     );
     Html(format!(
         r#"<!doctype html>
@@ -302,8 +303,24 @@ pub async fn page_core() -> Html<String> {
     render_shell(
         "core",
         "Core",
-        r#"<h1>Rebuilding the core</h1>
-<p class="lead">Rebuilding the Rust simulation and kernel from inside Evolutio will arrive in a later update.</p>
-<p><a href="/minds">Return to Minds</a></p>"#,
+        r#"<h1>Core rebuilds</h1>
+<p class="lead">Rebuilding the Rust simulation engine or kernel runs native code on your computer, so Evolutio always asks for your permission here first. The built-in core is never overwritten.</p>
+
+<section id="core-pending-section" class="hidden">
+  <h2>Waiting for your permission</h2>
+  <div id="core-pending-box" class="guide-block"></div>
+  <div class="inline-actions">
+    <button type="button" id="core-allow-btn" class="primary">Allow this rebuild</button>
+    <button type="button" id="core-decline-btn" class="quiet">Decline</button>
+  </div>
+</section>
+
+<h2>Active core</h2>
+<p id="core-active-note" class="note"></p>
+<p><button type="button" id="core-revert-btn" class="hidden">Switch back to built-in core</button></p>
+
+<h2>Rust compiler</h2>
+<p id="core-toolchain-note" class="note"></p>
+<p><button type="button" id="core-install-tc-btn" class="hidden">Download a private Rust toolchain into Evolutio's folder</button></p>"#,
     )
 }

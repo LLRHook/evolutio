@@ -19,6 +19,9 @@ const suites = [
   { name: "suite_wishes", file: path.join(here, "suite_wishes.mjs") },
   { name: "suite_lineage_litter", file: path.join(here, "suite_lineage_litter.mjs") },
   { name: "l1_e2e", file: path.join(here, "l1_e2e.mjs") },
+  { name: "l5_keeper", file: path.join(here, "l5_keeper.mjs") },
+  { name: "l5_trial_and_say", file: path.join(here, "l5_trial_and_say.mjs") },
+  { name: "l5_core_rebuild", file: path.join(here, "l5_core_rebuild.mjs") },
 ];
 
 const t0 = Date.now();
@@ -26,9 +29,13 @@ const t0 = Date.now();
 function runSuite(suite) {
   return new Promise((resolve) => {
     const start = Date.now();
-    const subDir = path.join(WORK, `L4-run-${suite.name}`);
+    const subDir = path.join(WORK, `L5-run-${suite.name}`);
     fs.mkdirSync(subDir, { recursive: true });
-    const proc = spawn(process.execPath, [suite.file, BIN, subDir], {
+    const extraArgs =
+      suite.name === "l5_core_rebuild" && process.env.CARGO_TARGET_DIR
+        ? [`${process.env.CARGO_TARGET_DIR}-rebuild`]
+        : [];
+    const proc = spawn(process.execPath, [suite.file, BIN, subDir, ...extraArgs], {
       stdio: ["ignore", "pipe", "pipe"],
     });
     let out = "";
@@ -47,7 +54,16 @@ function runSuite(suite) {
   });
 }
 
-const results = await Promise.all(suites.map(runSuite));
+const CONCURRENCY = Math.max(1, Number(process.env.BROWSER_SUITE_CONCURRENCY || 2));
+const results = new Array(suites.length);
+let nextIdx = 0;
+async function worker() {
+  while (nextIdx < suites.length) {
+    const idx = nextIdx++;
+    results[idx] = await runSuite(suites[idx]);
+  }
+}
+await Promise.all(Array.from({ length: Math.min(CONCURRENCY, suites.length) }, worker));
 const totalMs = Date.now() - t0;
 
 let passed = 0;

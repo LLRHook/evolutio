@@ -38,12 +38,46 @@ fn print_usage() {
 }
 
 fn repo_root() -> Result<PathBuf, String> {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest
-        .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .ok_or_else(|| "could not locate workspace root from xtask".to_string())
+    if let Ok(explicit) = env::var("EVOLUTIO_WORKSPACE_ROOT")
+        && !explicit.trim().is_empty()
+    {
+        let p = PathBuf::from(explicit);
+        if is_workspace_root(&p) {
+            return Ok(p);
+        }
+    }
+
+    if let Ok(cwd) = env::current_dir() {
+        for dir in cwd.ancestors() {
+            if is_workspace_root(dir) {
+                return Ok(dir.to_path_buf());
+            }
+        }
+    }
+
+    if let Ok(manifest) = env::var("CARGO_MANIFEST_DIR") {
+        let p = PathBuf::from(manifest);
+        for dir in p.ancestors() {
+            if is_workspace_root(dir) {
+                return Ok(dir.to_path_buf());
+            }
+        }
+    }
+
+    Err(
+        "could not locate Evolutio workspace root from current working directory (set EVOLUTIO_WORKSPACE_ROOT or run from inside the workspace)"
+            .to_string(),
+    )
+}
+
+fn is_workspace_root(dir: &Path) -> bool {
+    let cargo_toml = dir.join("Cargo.toml");
+    if !cargo_toml.is_file() || !dir.join("core").join("vita").join("Cargo.toml").is_file() {
+        return false;
+    }
+    fs::read_to_string(&cargo_toml)
+        .map(|s| s.contains("[workspace]"))
+        .unwrap_or(false)
 }
 
 fn cargo_bin() -> String {

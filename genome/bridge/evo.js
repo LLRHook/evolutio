@@ -147,10 +147,11 @@ export const evo = {
     return st;
   },
 
-  async wish(text, { litter = 1 } = {}) {
+  async wish(text, { litter = 1, continueLast = false } = {}) {
     return postJson("/api/wish", {
       text: String(text || ""),
       litter: litter === 3 ? 3 : 1,
+      continueLast: Boolean(continueLast),
     });
   },
 

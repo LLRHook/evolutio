@@ -16,9 +16,11 @@ if (!BIN || !EVIDENCE_DIR) {
 const DATA_DIR = path.join(EVIDENCE_DIR, "L4-l1e2e-data");
 const CHROME_PROFILE = path.join(EVIDENCE_DIR, "L4-l1e2e-chrome");
 const MIND_SCRIPT = path.join(EVIDENCE_DIR, "L4-l1e2e-mind.py");
+const MIND_FEEDBACK_LOG = path.join(EVIDENCE_DIR, "L4-l1e2e-mind-feedback.log");
 
 fs.rmSync(DATA_DIR, { recursive: true, force: true });
 fs.rmSync(CHROME_PROFILE, { recursive: true, force: true });
+fs.rmSync(MIND_FEEDBACK_LOG, { force: true });
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(CHROME_PROFILE, { recursive: true });
 
@@ -27,6 +29,9 @@ fs.writeFileSync(
   `import sys, re
 
 prompt = sys.stdin.read()
+if "<try failed>" in prompt:
+    with open(${JSON.stringify(MIND_FEEDBACK_LOG)}, "a") as fh:
+        fh.write(prompt[prompt.rfind("<try failed>"):] + "\\n---\\n")
 
 def valid_game_js(tag, color):
     return f'''import {{ evo }} from "/bridge/evo.js";
@@ -145,6 +150,7 @@ async function cleanup() {
   fs.rmSync(CHROME_PROFILE, { recursive: true, force: true });
   fs.rmSync(DATA_DIR, { recursive: true, force: true });
   fs.rmSync(MIND_SCRIPT, { force: true });
+  fs.rmSync(MIND_FEEDBACK_LOG, { force: true });
 }
 
 try {
@@ -204,13 +210,14 @@ try {
     "keeper /minds loaded and script ready",
     async () =>
       (await keeper.eval(
-        `location.pathname === "/minds" && Boolean(sessionStorage.getItem("evo_keeper_token")) && Boolean(document.getElementById("add-mind-form"))`,
+        `location.pathname === "/minds" && Boolean(sessionStorage.getItem("evo_keeper_token")) && Boolean(document.getElementById("open-other-btn"))`,
       )) === true,
   );
   if ((await keeper.eval("document.cookie")) !== "") throw new Error("Keeper must not set cookies");
 
-  // B10 exact empty-string argument preservation
+  // B10 exact empty-string argument preservation via the Other (advanced) path
   await keeper.eval(`(() => {
+    document.getElementById("open-other-btn").click();
     document.querySelector('[data-kind-choice="command"]').click();
     document.getElementById("mind-name").value = "Preset Arg Check";
     document.getElementById("mind-command").value = "echo";
@@ -259,17 +266,38 @@ try {
     })()`);
 
   async function sendWish(text, litter = 1) {
-    // Open the coil if it is resting or dismiss a prior failure message first.
+    // Wait until frame UI has settled (either resting coil, open input, or dismissible status).
+    await waitFor(
+      "frame coil ready",
+      () =>
+        play.eval(`Boolean(
+          document.getElementById("action-dismiss") ||
+          document.getElementById("coil-open-btn") ||
+          document.getElementById("wish-input")
+        )`),
+      10000,
+      100,
+    );
     await play.eval(`(() => {
       const dismiss = document.getElementById("action-dismiss");
       if (dismiss) dismiss.click();
     })()`);
-    await sleep(60);
+    await sleep(80);
     await play.eval(`(() => {
       const openBtn = document.getElementById("coil-open-btn");
       if (openBtn) openBtn.click();
     })()`);
-    await waitFor("wish-input present", () => play.eval(`Boolean(document.getElementById("wish-input"))`), 6000, 100);
+    await waitFor(
+      litter === 3 ? "wish-input and action-litter present" : "wish-input present",
+      () =>
+        play.eval(
+          litter === 3
+            ? `Boolean(document.getElementById("wish-input") && document.getElementById("action-litter"))`
+            : `Boolean(document.getElementById("wish-input"))`,
+        ),
+      10000,
+      100,
+    );
     await play.eval(`(() => {
       const input = document.getElementById("wish-input");
       input.value = ${JSON.stringify(text)};
@@ -306,16 +334,27 @@ try {
   );
   console.log("PASS 2/6 bad wish repaired & old world save reached new version:", life2);
 
-  // B2: Missing ES module import fails trial
+  // B2: Missing ES module import fails trial; player sees plain sentence while mind & diagnostic log receive the exact file name
   const livesBeforeB2 = (await getLives()).length;
   await sendWish("blank-missing-import", 1);
-  await waitFor("B2 missing import stillborn", async () => {
+  const b2Stillborn = await waitFor("B2 missing import stillborn", async () => {
     const lives = await getLives();
-    const sb = lives.slice(livesBeforeB2).find((l) => l.fate === "stillborn");
-    return sb && sb.note.includes("does-not-exist-module.js") ? sb : null;
+    return lives.slice(livesBeforeB2).find((l) => l.fate === "stillborn") || null;
   }, 25000);
+  if (!b2Stillborn.note.includes("could not run cleanly") || b2Stillborn.note.includes("does-not-exist-module.js")) {
+    throw new Error(`Expected plain player sentence on stillborn note (no raw file name), got: ${b2Stillborn.note}`);
+  }
+  const mindFeedback = fs.existsSync(MIND_FEEDBACK_LOG) ? fs.readFileSync(MIND_FEEDBACK_LOG, "utf8") : "";
+  if (!mindFeedback.includes("does-not-exist-module.js")) {
+    throw new Error("Mind did not receive technical missing-module reason for repair");
+  }
+  const stillbornLogPath = path.join(DATA_DIR, "log", "stillborn.log");
+  const stillbornLog = fs.existsSync(stillbornLogPath) ? fs.readFileSync(stillbornLogPath, "utf8") : "";
+  if (!stillbornLog.includes("does-not-exist-module.js") && !serverLogs.join("").includes("does-not-exist-module.js")) {
+    throw new Error("Technical failure reason was not recorded in logs");
+  }
   await waitFor("B2 wish cleared", async () => (await getStatus()).wish === null, 10000);
-  console.log("PASS B2 missing ES module import failed trial");
+  console.log("PASS B2 missing ES module import failed trial (plain note for player, technical reason to mind & logs)");
 
   // B2b: Missing <script src> fails trial
   const livesBeforeMs = (await getLives()).length;

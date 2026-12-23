@@ -16,6 +16,7 @@ pub enum WindowCommand {
     Navigate(String),
     Recreate(String),
     OpenExternal(String),
+    ExitForRelaunch,
 }
 
 pub struct NativeWindowController {
@@ -38,6 +39,12 @@ impl WindowController for NativeWindowController {
     fn open_external_url(&self, url: String) -> bool {
         self.proxy
             .send_event(WindowCommand::OpenExternal(url))
+            .is_ok()
+    }
+
+    fn exit_for_relaunch(&self) -> bool {
+        self.proxy
+            .send_event(WindowCommand::ExitForRelaunch)
             .is_ok()
     }
 }
@@ -136,6 +143,9 @@ where
             }
             Event::UserEvent(WindowCommand::OpenExternal(url)) => {
                 let _ = open::that(url);
+            }
+            Event::UserEvent(WindowCommand::ExitForRelaunch) => {
+                *control_flow = ControlFlow::Exit;
             }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,

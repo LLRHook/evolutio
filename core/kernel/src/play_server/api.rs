@@ -16,9 +16,10 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
+use crate::core_rebuild::sync_core_for_life;
 use crate::minds::{ChatMessage, MessageRole, MindRequest, stream_mind_with_limits};
 use crate::wish::{
-    ProbeReport, answer_wish, choose_litter, deliver_probe_report, enqueue_wish,
+    ProbeReport, answer_wish, choose_litter, deliver_probe_report, enqueue_wish_with_options,
     notify_save_completed, request_save_before_transition, stop_wish,
 };
 
@@ -57,6 +58,8 @@ pub struct WishBody {
     text: String,
     #[serde(default = "default_litter")]
     litter: u8,
+    #[serde(default, rename = "continueLast")]
+    continue_last: bool,
 }
 
 fn default_litter() -> u8 {
@@ -92,7 +95,7 @@ pub async fn api_wish(State(state): State<Arc<AppState>>, Json(body): Json<WishB
             .into_response();
     }
 
-    let id = enqueue_wish(&state, text, body.litter).await;
+    let id = enqueue_wish_with_options(&state, text, body.litter, body.continue_last).await;
     Json(serde_json::json!({"wish": id})).into_response()
 }
 
@@ -197,19 +200,37 @@ pub async fn api_return(
     let res = {
         let mut store = state.store.lock().unwrap();
         store.clear_pending_watchdog();
-        store.set_current_life(&body.life, true)
+        store.set_current_life(&body.life, true).map(|()| {
+            let tree = store.current_life().tree.clone();
+            let root = store.root().to_path_buf();
+            sync_core_for_life(&root, &tree).unwrap_or(false)
+        })
     };
     match res {
-        Ok(()) => {
+        Ok(restart_core) => {
+            {
+                let mut coord = state.wish_coord.lock().await;
+                coord.last_failed_attempt = None;
+            }
             state.bump_frame_generation();
             state.emit(
                 "returned",
                 serde_json::json!({
                     "life": body.life,
-                    "reloadFrame": true
+                    "reloadFrame": true,
+                    "restartCore": restart_core
                 }),
             );
-            Json(serde_json::json!({"ok": true, "life": body.life})).into_response()
+            if restart_core {
+                state.relaunch_requested.store(true, Ordering::SeqCst);
+                let shutdown = state.shutdown.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    shutdown.cancel();
+                });
+            }
+            Json(serde_json::json!({"ok": true, "life": body.life, "restartCore": restart_core}))
+                .into_response()
         }
         Err(e) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": e}))).into_response(),
     }

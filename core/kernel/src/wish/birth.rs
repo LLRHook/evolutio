@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
+use crate::core_rebuild::{activate_rebuilt_core_for_tree, core_tree_hash};
 use crate::security::random_hex;
 use crate::store::{
     Fate, Life, PendingWatchdog, changed_prefixes, now_epoch_ms, now_iso8601,
@@ -153,10 +156,18 @@ pub(super) async fn birth_candidate(
             );
             return;
         }
+        if let Some(ref core_id) = winner.built_core_id {
+            let core_hash = core_tree_hash(&winner.tree);
+            if let Err(e) = activate_rebuilt_core_for_tree(store.root(), core_id, Some(&core_hash))
+            {
+                tracing::error!("Failed activating rebuilt core {core_id}: {e}");
+            }
+        }
         store.remove_candidate(&winner.candidate_id);
     }
 
-    if winner.touches_frame {
+    let restart_core = winner.built_core_id.is_some();
+    if winner.touches_frame && !restart_core {
         state.bump_frame_generation();
         arm_frame_watchdog(state.clone(), new_life_id.clone(), parent_id.to_string());
     }
@@ -169,9 +180,19 @@ pub(super) async fn birth_candidate(
             "title": winner.title,
             "note": winner.summary,
             "reloadFrame": winner.touches_frame,
+            "restartCore": restart_core,
             "siblings": sibling_ids
         }),
     );
+
+    if restart_core {
+        state.relaunch_requested.store(true, Ordering::SeqCst);
+        let shutdown = state.shutdown.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            shutdown.cancel();
+        });
+    }
 }
 
 pub(super) fn record_stillborn(

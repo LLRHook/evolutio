@@ -384,6 +384,9 @@ async fn hand_edit_watcher_ignores_dotfiles_and_detects_offline_edits() {
                         visible: Some(true),
                         errors: vec![],
                         frames: 120,
+                        first_picture_ms: Some(120),
+                        elapsed_ms: Some(3120),
+                        no_picture_timeout: false,
                         portrait: None,
                     },
                 )

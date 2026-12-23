@@ -1,3 +1,4 @@
+pub mod core_rebuild;
 pub mod csp_stream;
 pub mod embed;
 pub mod keeper;
@@ -26,6 +27,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use crate::core_rebuild::PendingCoreBuild;
 use crate::minds::{StreamLimits, build_mind_http_client};
 use crate::secrets::SecretStore;
 use crate::security::{OriginGuard, OriginKind};
@@ -51,6 +53,9 @@ pub trait WindowController: Send + Sync {
     fn open_play_url(&self, url: String) -> bool;
     fn recreate_play_url(&self, url: String) -> bool;
     fn open_external_url(&self, url: String) -> bool;
+    fn exit_for_relaunch(&self) -> bool {
+        false
+    }
 }
 
 pub struct ServeWindowController;
@@ -132,6 +137,15 @@ impl RateTracker {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct FailedAttempt {
+    pub wish_text: String,
+    pub parent_life: String,
+    pub tree: std::collections::BTreeMap<String, String>,
+    pub messages: Vec<crate::minds::ChatMessage>,
+    pub failure_reason: String,
+}
+
 #[derive(Default)]
 pub struct WishCoordinator {
     pub active: Option<ActiveWishInfo>,
@@ -141,6 +155,7 @@ pub struct WishCoordinator {
     pub choose_waiter: Option<(String, Vec<String>, oneshot::Sender<String>)>,
     pub probe_waiters: HashMap<String, mpsc::UnboundedSender<ProbeReport>>,
     pub save_waiter: Option<oneshot::Sender<()>>,
+    pub last_failed_attempt: Option<FailedAttempt>,
 }
 
 pub struct AppState {
@@ -161,11 +176,13 @@ pub struct AppState {
     pub frame_health: Mutex<FrameHealth>,
     pub rate_limits: Mutex<RateTracker>,
     pub wish_coord: tokio::sync::Mutex<WishCoordinator>,
+    pub pending_core_build: tokio::sync::Mutex<Option<PendingCoreBuild>>,
     pub trial_mutex: tokio::sync::Mutex<()>,
     pub wish_tx: mpsc::UnboundedSender<WishCommand>,
     pub trial_timeout: Duration,
     pub watchdog_timeout: Duration,
     pub thinking_pulse_interval: Duration,
+    pub relaunch_requested: AtomicBool,
     pub shutdown: CancellationToken,
 }
 
@@ -299,7 +316,7 @@ impl ServerConfig {
             vendor_mirror: None,
             vendor_timeout: DEFAULT_VENDOR_TIMEOUT,
             mind_limits: StreamLimits::default(),
-            trial_timeout: Duration::from_secs(12),
+            trial_timeout: Duration::from_secs(45),
             watchdog_timeout: Duration::from_secs(8),
             enable_watcher: true,
         }
@@ -393,11 +410,13 @@ pub async fn start_servers(
         frame_health: Mutex::new(FrameHealth::default()),
         rate_limits: Mutex::new(RateTracker::default()),
         wish_coord: tokio::sync::Mutex::new(WishCoordinator::default()),
+        pending_core_build: tokio::sync::Mutex::new(None),
         trial_mutex: tokio::sync::Mutex::new(()),
         wish_tx,
         trial_timeout: cfg.trial_timeout,
         watchdog_timeout: cfg.watchdog_timeout,
-        thinking_pulse_interval: Duration::from_secs(15),
+        thinking_pulse_interval: Duration::from_secs(20),
+        relaunch_requested: AtomicBool::new(false),
         shutdown: shutdown.clone(),
     });
 

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::Json;
@@ -11,6 +12,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
+use crate::core_rebuild::{
+    detect_toolchain, install_private_toolchain, load_core_state, revert_to_builtin_core,
+    sync_core_for_life,
+};
 use crate::minds::{
     ChatMessage, MessageRole, MindRequest, discover_minds, list_models, stream_mind_with_limits,
 };
@@ -557,22 +562,129 @@ pub async fn api_recovery_return(
     let res = {
         let mut store = state.store.lock().unwrap();
         store.clear_pending_watchdog();
-        store.set_current_life(&req.life, true)
+        store.set_current_life(&req.life, true).map(|()| {
+            let tree = store.current_life().tree.clone();
+            let root = store.root().to_path_buf();
+            sync_core_for_life(&root, &tree).unwrap_or(false)
+        })
     };
     match res {
-        Ok(()) => {
+        Ok(restart_core) => {
+            {
+                let mut coord = state.wish_coord.lock().await;
+                coord.last_failed_attempt = None;
+            }
             state.bump_frame_generation();
             state.emit(
                 "returned",
                 serde_json::json!({
                     "life": req.life,
-                    "reloadFrame": true
+                    "reloadFrame": true,
+                    "restartCore": restart_core
                 }),
             );
-            Json(serde_json::json!({"ok": true, "life": req.life})).into_response()
+            if restart_core {
+                state.relaunch_requested.store(true, Ordering::SeqCst);
+                let shutdown = state.shutdown.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    shutdown.cancel();
+                });
+            }
+            Json(serde_json::json!({"ok": true, "life": req.life, "restartCore": restart_core}))
+                .into_response()
         }
         Err(e) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": e}))).into_response(),
     }
+}
+
+pub async fn api_core_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let data_dir = {
+        let store = state.store.lock().unwrap();
+        store.root().to_path_buf()
+    };
+    let core_state = load_core_state(&data_dir);
+    let toolchain = detect_toolchain(&data_dir);
+    let pending = {
+        let slot = state.pending_core_build.lock().await;
+        slot.as_ref().map(|p| p.info.clone())
+    };
+    Json(serde_json::json!({
+        "activeCore": core_state.active,
+        "previousCore": core_state.previous,
+        "unproven": core_state.unproven,
+        "failures": core_state.failures,
+        "toolchain": toolchain,
+        "pendingBuild": pending
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct CoreDecideReq {
+    #[serde(default)]
+    id: String,
+    allow: bool,
+}
+
+pub async fn api_core_decide(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CoreDecideReq>,
+) -> Response {
+    let taken = {
+        let mut slot = state.pending_core_build.lock().await;
+        let matches = slot
+            .as_ref()
+            .is_some_and(|p| req.id.is_empty() || p.info.id == req.id);
+        if matches { slot.take() } else { None }
+    };
+    let Some(pending) = taken else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "No pending core rebuild waiting for a decision."})),
+        )
+            .into_response();
+    };
+    let _ = pending.decision_tx.send(req.allow);
+    Json(serde_json::json!({"ok": true, "allowed": req.allow})).into_response()
+}
+
+pub async fn api_core_install_toolchain(State(state): State<Arc<AppState>>) -> Response {
+    let data_dir = {
+        let store = state.store.lock().unwrap();
+        store.root().to_path_buf()
+    };
+    match install_private_toolchain(&state.http_client, &data_dir, state.shutdown.clone()).await {
+        Ok(tc) => Json(serde_json::json!({"ok": true, "toolchain": tc})).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({"error": e})),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn api_core_revert(State(state): State<Arc<AppState>>) -> Response {
+    let data_dir = {
+        let store = state.store.lock().unwrap();
+        store.root().to_path_buf()
+    };
+    let had_rebuilt = load_core_state(&data_dir).active.is_some();
+    if let Err(e) = revert_to_builtin_core(&data_dir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e})),
+        )
+            .into_response();
+    }
+    if had_rebuilt {
+        state.relaunch_requested.store(true, Ordering::SeqCst);
+        let shutdown = state.shutdown.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            shutdown.cancel();
+        });
+    }
+    Json(serde_json::json!({"ok": true, "relaunching": had_rebuilt})).into_response()
 }
 
 fn resolve_input_key(explicit: &str, import_env: &str) -> Option<String> {
