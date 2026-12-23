@@ -197,6 +197,25 @@ window.addEventListener("message", (ev) => {
   }
 });
 
+// When the game loses the keyboard (the coil opens, another window comes forward), the
+// key-up of a held key never reaches it. Send it here, so nothing keeps moving by itself.
+const heldKeys = new Map();
+
+function releaseHeldKeys() {
+  const held = Array.from(heldKeys.values());
+  heldKeys.clear();
+  for (const init of held) {
+    (document.activeElement || document.body || window).dispatchEvent(new KeyboardEvent("keyup", init));
+  }
+}
+
+window.addEventListener("keydown", (ev) => {
+  if (!ev.key) return;
+  heldKeys.set(ev.code || ev.key, { key: ev.key, code: ev.code, keyCode: ev.keyCode, which: ev.which, bubbles: true });
+}, true);
+window.addEventListener("keyup", (ev) => heldKeys.delete(ev.code || ev.key), true);
+window.addEventListener("blur", releaseHeldKeys);
+
 // Forward Ctrl/Cmd+E and Escape from any game iframe to the frame without requiring game code.
 if (window.parent && window.parent !== window && !isTrial) {
   window.addEventListener("keydown", (ev) => {

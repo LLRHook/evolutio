@@ -320,6 +320,26 @@ try {
   await sleep(600);
   console.log("PASS S11 plug-in rules receive non-empty per-step ctx.events without stealing from game");
 
+  // --- Held key: a key held while the coil takes the keyboard is released in the game ---
+  // The rule tracks keys the way a mind usually writes it, with keydown and keyup only.
+  fs.writeFileSync(
+    path.join(h.dataDir, "genome/game/rules/held_key.js"),
+    `const keys = new Set();\naddEventListener("keydown", (e) => keys.add(e.key));\naddEventListener("keyup", (e) => keys.delete(e.key));\nexport default { name: "held-key", every: 1, apply() { window.__heldKeys = [...keys]; } };\n`,
+  );
+  const heldKeys = () => tab.eval(`JSON.stringify(document.getElementById("game-frame")?.contentWindow?.__heldKeys || null)`);
+  await waitFor("held-key rule running", async () => (await heldKeys()) === "[]", 20000);
+  await tab.eval(`window.__evolutioFrame.setCoilStateForTest("resting", {}); document.getElementById("game-frame").focus()`);
+  await tab.send("Input.dispatchKeyEvent", { type: "keyDown", key: "d", code: "KeyD", text: "d", windowsVirtualKeyCode: 68 });
+  await waitFor("game saw the held key", async () => (await heldKeys()) === '["d"]', 5000);
+  await tab.eval(`document.getElementById("coil-open-btn").click()`);
+  await waitFor("held key released when the coil took the keyboard", async () => (await heldKeys()) === "[]", 5000);
+  await tab.send("Input.dispatchKeyEvent", { type: "keyUp", key: "d", code: "KeyD", windowsVirtualKeyCode: 68 });
+  await tab.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await tab.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  fs.rmSync(path.join(h.dataDir, "genome/game/rules/held_key.js"), { force: true });
+  await sleep(600);
+  console.log("PASS held key released in the game when the coil takes the keyboard");
+
   // --- M3: Rapid consecutive swaps 60 ms apart on the LIVE frame stage land on the newest URL ---
   await tab.eval(`(() => {
     window.__evolutioFrame.swapStageForTest("/game/?filter=abyss&swap=1");
@@ -404,7 +424,7 @@ try {
   }
   console.log(`PASS S3 (2/2) 1,000-creature world slowed gracefully without spiral: ${JSON.stringify(heavyStats)}`);
 
-  console.log("SUITE_R2_UX PASSED (12/12).");
+  console.log("SUITE_R2_UX PASSED (13/13).");
 } finally {
   await h.cleanup();
 }
