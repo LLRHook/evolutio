@@ -312,21 +312,18 @@ if (!evo.trial) {
           ws.send(JSON.stringify({ id: myId, method, params }));
         });
       // Dismiss GTK MessageDialog via Return key on Broadway.
-      await send("Input.dispatchKeyEvent", {
-        type: "rawKeyDown",
-        key: "Enter",
-        code: "Enter",
-        windowsVirtualKeyCode: 13,
-        nativeVirtualKeyCode: 13,
-      });
-      await send("Input.dispatchKeyEvent", {
-        type: "keyUp",
-        key: "Enter",
-        code: "Enter",
-        windowsVirtualKeyCode: 13,
-        nativeVirtualKeyCode: 13,
-      });
-      await waitFor("startup dialog exited after Enter", () => exitCode !== null, 10000, 100);
+      // The first key press is lost if the page is not connected yet, so press again like a person would.
+      await waitFor(
+        "startup dialog exited after Enter",
+        async () => {
+          for (const type of ["rawKeyDown", "keyUp"]) {
+            await send("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
+          }
+          return exitCode !== null;
+        },
+        20000,
+        500,
+      );
       ws.close();
       if (exitCode === 0) throw new Error("Expected non-zero exit code after startup error dialog");
       console.log("PASS native startup error dialog (Finding 22): shown on Broadway and dismissed cleanly");
@@ -510,21 +507,18 @@ ${targetId ? `if (!evo.trial) setTimeout(() => evo.goTo(${JSON.stringify(targetI
           ws.addEventListener("message", onMsg);
           ws.send(JSON.stringify({ id: myId, method, params }));
         });
-      await send("Input.dispatchKeyEvent", {
-        type: "rawKeyDown",
-        key: "Enter",
-        code: "Enter",
-        windowsVirtualKeyCode: 13,
-        nativeVirtualKeyCode: 13,
-      });
-      await send("Input.dispatchKeyEvent", {
-        type: "keyUp",
-        key: "Enter",
-        code: "Enter",
-        windowsVirtualKeyCode: 13,
-        nativeVirtualKeyCode: 13,
-      });
-      await waitFor("D1 second copy exited after Enter", () => exit2 !== null, 10000, 100);
+      // The first key press is lost if the page is not connected yet, so press again like a person would.
+      await waitFor(
+        "D1 second copy exited after Enter",
+        async () => {
+          for (const type of ["rawKeyDown", "keyUp"]) {
+            await send("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
+          }
+          return exit2 !== null;
+        },
+        20000,
+        500,
+      );
       ws.close();
       if (exit2 === 0) throw new Error("D1 FAILED: expected non-zero exit after already-open dialog");
       const stAfter = JSON.parse(fs.readFileSync(path.join(dataDir, "cores", "state.json"), "utf8"));
