@@ -301,7 +301,7 @@ async function boot() {
     else if (!firstLight.done) stepsToRun = Math.min(8, Math.max(1, Math.round((dtMs / 16.67) * 4)));
     else if (evo.probeTrial) stepsToRun = 1;
     else {
-      stepAccumulator += (dtMs * 0.001) * targetStepsPerSec * stepBudgetScale;
+      stepAccumulator += (dtMs * 0.001) * targetStepsPerSec;
       stepsToRun = Math.min(maxStepsPerFrame, Math.floor(stepAccumulator));
     }
 
@@ -310,7 +310,9 @@ async function boot() {
     let stepsRan = 0;
     let hitStepBudget = false;
     for (let s = 0; s < stepsToRun; s++) {
-      if (s > 0 && performance.now() - stepStartMs >= stepBudgetMs) {
+      // One step always runs; another only if it should still fit in this frame's budget.
+      const spentMs = performance.now() - stepStartMs;
+      if (s > 0 && spentMs + spentMs / s > stepBudgetMs) {
         hitStepBudget = true;
         break;
       }
@@ -336,13 +338,8 @@ async function boot() {
       } else {
         stepAccumulator = Math.min(4, Math.max(0, stepAccumulator - stepsRan));
       }
-      if (stepsRan > 0) {
-        if (hitStepBudget || lastStepMs > stepBudgetMs * 0.9) {
-          stepBudgetScale = Math.max(0.15, stepBudgetScale * 0.9);
-        } else if (lastStepMs < stepBudgetMs * 0.55) {
-          stepBudgetScale = Math.min(1.0, stepBudgetScale * 1.05);
-        }
-      }
+      // Share of the wanted speed that fits; shown by the inspect hook only.
+      if (stepsToRun > 0) stepBudgetScale = stepBudgetScale * 0.9 + (stepsRan / stepsToRun) * 0.1;
       const instStepsPerSec = (stepsRan / dtMs) * 1000;
       smoothStepsPerSec = smoothStepsPerSec * 0.9 + instStepsPerSec * 0.1;
     }

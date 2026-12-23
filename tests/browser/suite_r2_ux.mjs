@@ -99,6 +99,28 @@ try {
   }
   console.log(`PASS S3 (1/2) real game loop refresh-independent: 30Hz=${s3_30.stepsPerSec} steps/s (${s3_30.fps} fps), 60Hz=${s3_60.stepsPerSec} steps/s (${s3_60.fps} fps)`);
 
+  // --- S3 (heavy steps): even when one step costs 9 ms, every frame has room for one, so the world must not crawl ---
+  const slowRule = path.join(h.dataDir, "genome/game/rules/slow_step.js");
+  fs.writeFileSync(slowRule, `export default { name: "slow-step", every: 1, apply() { const t = performance.now(); while (performance.now() - t < 9) {} } };\n`);
+  const slowRunning = (want) => tab.eval(`document.getElementById("game-frame")?.contentWindow?.__evolutioGame?.activeRules.includes("slow-step") === ${want}`);
+  await waitFor("slow rule running", () => slowRunning(true), 20000);
+  await tab.setViewport(240, 160); // small, so that software drawing is not what limits the speed
+  await sleep(3000);
+  const heavy = await tab.eval(`new Promise((done) => {
+    const w = document.getElementById("game-frame").contentWindow, g = w.__evolutioGame, t = g.time, p = w.performance.now();
+    let frames = 0;
+    const count = () => { frames++; const ms = w.performance.now() - p; if (ms < 3000) w.requestAnimationFrame(count); else done({ perFrame: (g.time - t) / frames, perSecond: ((g.time - t) / ms) * 1000 }); };
+    w.requestAnimationFrame(count);
+  })`);
+  await tab.setViewport(960, 600);
+  fs.rmSync(slowRule, { force: true });
+  await waitFor("slow rule gone", () => slowRunning(false), 20000);
+  // The world has lived a while by now and may have a suggestion to show.
+  await tab.eval(`document.getElementById("action-dismiss")?.click()`);
+  await waitFor("coil resting after the slow rule", () => tab.eval(`window.__evolutioFrame.coilState === "resting"`), 5000);
+  if (heavy.perFrame < 0.9) throw new Error(`S3 heavy steps made the world crawl: ${JSON.stringify(heavy)}`);
+  console.log(`PASS S3 (heavy steps) 9 ms per step still gives ${heavy.perFrame.toFixed(2)} steps a frame, ${heavy.perSecond.toFixed(1)} a second`);
+
   // --- S2: Real turning-point queue holds milestones while coil is busy, survives reload, and delivers when resting ---
   await tab.eval(`document.getElementById("coil-open-btn").click()`);
   await waitFor("coil open for S2", () => tab.eval(`window.__evolutioFrame.coilState === "open"`), 5000);
@@ -440,7 +462,7 @@ try {
   }
   console.log(`PASS S3 (2/2) 1,000-creature world slowed gracefully without spiral: ${JSON.stringify(heavyStats)}`);
 
-  console.log("SUITE_R2_UX PASSED (14/14).");
+  console.log("SUITE_R2_UX PASSED (15/15).");
 } finally {
   await h.cleanup();
 }
