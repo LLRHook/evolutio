@@ -253,10 +253,10 @@ try {
   await waitFor("tab2 game active", () => tab2.eval(`(document.getElementById("game-frame")?.contentWindow?.__evolutioGame?.creatures || 0) >= 500`), 15000);
   console.log("PASS S4 & S8 kernel held wish survived new tab, Escape exited no-mind, and Web Lock guarded 2nd window + takeover");
 
-  // --- S1: Late-throwing rule pauses itself, notifies player, and world keeps stepping ---
+  // --- S1: Late-throwing rule (passes the 3s trial, throws later in live play) pauses itself without freezing ---
   fs.writeFileSync(
     path.join(h.dataDir, "genome/game/rules/late_crash.js"),
-    `let hits = 0;\nexport default { name: "late-crash", every: 1, apply() { if (++hits > 25) throw new Error("boom"); } };\n`,
+    `let hits = 0;\nexport default { name: "late-crash", every: 1, apply() { if (!location.pathname.startsWith("/at/") && ++hits > 20) throw new Error("boom"); } };\n`,
   );
   await waitFor(
     "S1 failing rule loaded and then paused without freezing world",
