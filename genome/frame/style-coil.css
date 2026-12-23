@@ -1,0 +1,268 @@
+/* Coil styles: fern-tip 2px line, feathered high-contrast optical darkening over busy water
+ * (>= 4.5:1 even over bright rims, zero boxes), wrapping wish input, and quiet actions.
+ * Safe to change: spacing, font sizes, or scrim depth. */
+
+.coil-root {
+  position: fixed;
+  left: 50%;
+  bottom: clamp(16px, 3.4vh, 34px);
+  transform: translateX(-50%);
+  width: min(680px, calc(100vw - 28px));
+  text-align: center;
+  color: var(--specimen);
+  z-index: 12;
+  pointer-events: none;
+  transition: opacity var(--transition-ms) ease-out, color 420ms ease-out;
+}
+
+.coil-scrim {
+  position: relative;
+  display: inline-block;
+  width: 100%;
+  padding: 18px 24px 10px;
+  isolation: isolate;
+}
+
+/* Deep feathered darkening + calm optical blur behind text so letters clear 4.5:1 over any creature. */
+.coil-root[data-stage="lit"] .coil-scrim[data-has-text="true"]::before {
+  content: "";
+  position: absolute;
+  inset: -56px -88px -36px -88px;
+  z-index: -1;
+  pointer-events: none;
+  background: radial-gradient(
+    ellipse 68% 66% at 50% 50%,
+    color-mix(in srgb, var(--field-edge) 76%, black) 0%,
+    color-mix(in srgb, var(--field-edge) 76%, black) 50%,
+    color-mix(in srgb, var(--field-edge) 56%, transparent) 72%,
+    transparent 92%
+  );
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  -webkit-mask-image: radial-gradient(ellipse 68% 64% at 50% 50%, #000 38%, transparent 78%);
+  mask-image: radial-gradient(ellipse 68% 64% at 50% 50%, #000 38%, transparent 78%);
+}
+
+.coil-root[data-stage="lit"] .coil-hit {
+  background: radial-gradient(
+    circle at 50% 54%,
+    color-mix(in srgb, var(--field-edge) 74%, black) 0%,
+    color-mix(in srgb, var(--field-edge) 32%, transparent) 48%,
+    transparent 72%
+  );
+}
+
+.coil-prompt {
+  font-size: clamp(1.18rem, 2.3vw, 1.85rem);
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+  margin-bottom: 14px;
+  text-wrap: balance;
+}
+
+.coil-status {
+  font-size: clamp(1.02rem, 1.55vw, 1.24rem);
+  font-weight: 500;
+  line-height: 1.4;
+  margin-bottom: 10px;
+  text-wrap: balance;
+}
+
+/* Compact bottom suggestion strip so suggestions stay tucked near the coil at 900x600 and 420x800. */
+.coil-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 4px 18px;
+  margin-bottom: 6px;
+  pointer-events: auto;
+}
+
+.coil-suggestion-btn {
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: clamp(0.86rem, 1.25vw, 0.98rem);
+  line-height: 1.3;
+  padding: 3px 8px;
+  cursor: pointer;
+  opacity: 0.94;
+  transition: opacity 220ms ease-out, transform 220ms ease-out;
+  text-wrap: balance;
+}
+
+.coil-stir-bar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  pointer-events: auto;
+}
+
+.coil-suggestion-btn:hover {
+  opacity: 1;
+  transform: scale(1.02);
+}
+
+.coil-form {
+  position: relative;
+  width: 100%;
+}
+
+/* Wrapping wish textarea sits cleanly above the horizontal coil line and grows upward on narrow screens. */
+.coil-input-row {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  width: 100%;
+  min-height: 58px;
+}
+
+.coil-input {
+  position: relative;
+  z-index: 2;
+  display: block;
+  width: calc(100% - 58px);
+  min-height: 36px;
+  max-height: 124px;
+  margin-bottom: 10px;
+  padding: 4px 8px 4px 2px;
+  background: none;
+  border: 0;
+  outline: 0;
+  resize: none;
+  overflow-y: auto;
+  font: inherit;
+  font-size: clamp(1.08rem, 2vw, 1.44rem);
+  font-weight: 500;
+  line-height: 1.32;
+  color: inherit;
+  caret-color: currentColor;
+  pointer-events: auto;
+}
+
+.coil-input::placeholder {
+  color: currentColor;
+  opacity: 0.56;
+}
+
+.coil-input:focus-visible {
+  outline-offset: 6px;
+  border-radius: 6px;
+}
+
+.coil-line-wrap {
+  position: relative;
+  width: 100%;
+  height: 58px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.coil-input-row .coil-svg {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  width: 100%;
+  height: 58px;
+}
+
+.coil-svg {
+  display: block;
+  width: 100%;
+  height: 58px;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.coil-path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.coil-hit {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 64px;
+  height: 58px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  pointer-events: auto;
+  border-radius: 50%;
+}
+
+.coil-hit .coil-svg {
+  width: 64px;
+  height: 58px;
+}
+
+.coil-hit.stirring .coil-svg {
+  animation: coil-breathe 2.8s ease-in-out infinite;
+}
+
+.coil-spiral-btn {
+  position: absolute;
+  right: 0;
+  bottom: 2px;
+  z-index: 3;
+  width: 52px;
+  height: 52px;
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  pointer-events: auto;
+  border-radius: 50%;
+}
+
+.coil-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px 18px;
+  margin-top: 8px;
+  pointer-events: auto;
+}
+
+@keyframes coil-breathe {
+  0%, 100% { transform: scale(1) rotate(0deg); }
+  50% { transform: scale(1.07) rotate(-8deg); }
+}
+
+@media (max-width: 680px) {
+  .coil-root {
+    bottom: 10px;
+    width: calc(100vw - 16px);
+  }
+
+  .coil-scrim {
+    padding: 14px 12px 8px;
+  }
+
+  .coil-root[data-stage="lit"] .coil-scrim[data-has-text="true"]::before {
+    inset: -32px -24px -20px -24px;
+  }
+
+  .coil-actions {
+    gap: 6px 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .coil-hit.stirring .coil-svg { animation: none; }
+  .coil-suggestion-btn:hover { transform: none; }
+}

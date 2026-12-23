@@ -14,6 +14,7 @@ Evolutio is seen through a microscope lit by coloured filters. Every world wears
 
 - Use **Familjen Grotesk** (or inherit the frame's font) in sentence case. No ALL-CAPS labels, no wide-tracked captions, no monospace accents, no emoji.
 - No cards, boxes, borders, or drop shadows. Place text directly on the field; if busy life moves behind text, darken the water softly behind it.
+- Keep game overlays and buttons clear of the frame's bottom space (`padding-bottom: var(--evo-frame-bottom, 96px)` or `evo.frameSpace.bottom`), especially when calling `evo.suggest(...)`.
 - Curves and lenses are round. Lines are clean 2px strokes with round caps.
 - Motion grows, unrolls, or divides (200 to 450 ms, ease-out). Nothing slides in from an edge or bounces. Honour `prefers-reduced-motion`.
 - Sound starts muted until the player's first gesture, then uses gentle procedural WebAudio (soft water, pitched drops) with one mute control.
@@ -24,3 +25,4 @@ Evolutio is seen through a microscope lit by coloured filters. Every world wears
 - On startup, load `await evo.load()` and restore the snapshot (`Vita.restore(bytes, laws)`) before falling back to a fresh world.
 - When adding new keys to `game/laws.json` or saved state, always provide sensible defaults so older saves load without errors.
 - Avoid throwing if optional assets are absent, and always draw continuously with `requestAnimationFrame` so the trial probe sees live frames.
+- Every wish must also work in a very young world with only 1 to 5 creatures, not only in a crowded dish.

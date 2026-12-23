@@ -1,20 +1,24 @@
 // The coil: the entire living interface drawn as a single 2px fern-tip line.
-// Handles every state: blank (first light), resting, stirring, open, working,
-// asking, waiting-hidden, failed, limit, and no-mind.
-// Safe to change: wording, coil proportions, or the quiet actions under the open line.
+// Manages state transitions, screen-reader announcements, auto-growing wrapping input,
+// and event wiring; templates live in `./coil-templates.js`.
+// Safe to change: state transitions or keyboard submit rules.
 
-export function buildCoilPath(cx, cy, radius, turns, tail = "") {
-  let d = "";
-  const steps = 90;
-  for (let i = 0; i <= steps; i++) {
-    const t = i / steps;
-    const angle = t * turns * Math.PI * 2 + Math.PI * 0.5;
-    const rr = radius * (0.1 + 0.9 * t);
-    const x = cx + Math.cos(angle) * rr;
-    const y = cy + Math.sin(angle) * rr;
-    d += (i ? "L" : "M") + x.toFixed(1) + " " + y.toFixed(1);
-  }
-  return d + (tail || "");
+import {
+  buildCoilPath,
+  escapeHtml,
+  inputRowHtml,
+  openCoilHtml,
+  partialCoilHtml,
+  restingCoilHtml,
+  stirringCoilHtml,
+} from "./coil-templates.js";
+
+export { buildCoilPath };
+
+function autoSizeTextarea(el) {
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = `${Math.min(124, Math.max(36, el.scrollHeight))}px`;
 }
 
 export class CoilView {
@@ -24,7 +28,7 @@ export class CoilView {
     this.handlers = handlers;
 
     this.state = "blank";
-    this.stage = "blank"; // "blank" | "lit"
+    this.stage = "blank";
     this.sayText = "";
     this.questionText = "";
     this.errorText = "";
@@ -89,7 +93,10 @@ export class CoilView {
     if (nextState === "open" || nextState === "asking") {
       requestAnimationFrame(() => {
         const input = this.root.querySelector("#wish-input");
-        if (input) input.focus();
+        if (input) {
+          autoSizeTextarea(input);
+          input.focus();
+        }
       });
     }
   }
@@ -104,103 +111,48 @@ export class CoilView {
   render() {
     this.root.dataset.state = this.state;
     this.root.dataset.stage = this.stage;
-    const width = Math.max(260, Math.min(648, this.root.clientWidth - 32 || 620));
+    const width = Math.max(240, Math.min(632, (this.root.clientWidth || 640) - 48));
 
     if (this.state === "blank") {
       this.root.innerHTML = `
         <div class="coil-scrim" data-has-text="true">
           <p class="coil-prompt">This is alive. What should it become?</p>
-          <form class="coil-form" id="coil-form">
-            <div class="coil-line-wrap">
-              <svg class="coil-svg" viewBox="0 0 ${width} 58" aria-hidden="true">
-                <path class="coil-path" d="${buildCoilPath(width - 20, 36, 18, 2, "L0 54")}"/>
-              </svg>
-              <input id="wish-input" class="coil-input" type="text" autocomplete="off" aria-label="Your wish" placeholder="">
-              <button type="submit" class="coil-spiral-btn" id="wish-submit" aria-label="Send wish"></button>
-            </div>
-          </form>
+          ${inputRowHtml(width, { ariaLabel: "Your wish", placeholder: "" })}
         </div>
       `;
       this._wireForm((text) => this.handlers.onWish(text, 1));
+      this.handlers.onLayoutChange?.();
       return;
     }
 
     if (this.state === "resting") {
-      this.root.innerHTML = `
-        <div class="coil-scrim" data-has-text="false">
-          <button type="button" class="coil-hit" id="coil-open-btn" aria-label="Open wish line" aria-expanded="false">
-            <svg class="coil-svg" viewBox="0 0 64 58" aria-hidden="true">
-              <path class="coil-path" d="${buildCoilPath(32, 34, 18, 2.6)}"/>
-            </svg>
-          </button>
-        </div>
-      `;
-      const btn = this.root.querySelector("#coil-open-btn");
-      if (btn) btn.addEventListener("click", () => this.handlers.onOpen());
+      this.root.innerHTML = restingCoilHtml();
+      this.root.querySelector("#coil-open-btn")?.addEventListener("click", () => this.handlers.onOpen());
+      this.handlers.onLayoutChange?.();
       return;
     }
 
     if (this.state === "stirring") {
-      const items = (this.suggestions || [])
-        .slice(0, 3)
-        .map(
-          (w, idx) =>
-            `<button type="button" class="coil-suggestion-btn" data-suggest-idx="${idx}">${escapeHtml(w)}</button>`,
-        )
-        .join("");
-      this.root.innerHTML = `
-        <div class="coil-scrim" data-has-text="true">
-          <div class="coil-suggestions" role="group" aria-label="Suggested wishes">${items}</div>
-          <button type="button" class="coil-hit stirring" id="coil-open-btn" aria-label="Open wish line" aria-expanded="false">
-            <svg class="coil-svg" viewBox="0 0 64 58" aria-hidden="true">
-              <path class="coil-path" d="${buildCoilPath(32, 34, 18, 2.4)}"/>
-            </svg>
-          </button>
-          <div class="coil-actions">
-            <button type="button" class="quiet-btn" id="action-dismiss">Not now</button>
-          </div>
-        </div>
-      `;
+      this.root.innerHTML = stirringCoilHtml(this.suggestions);
       this.root.querySelectorAll("[data-suggest-idx]").forEach((el) => {
         el.addEventListener("click", () => {
-          const idx = Number(el.dataset.suggestIdx);
-          const wish = this.suggestions[idx];
+          const wish = this.suggestions[Number(el.dataset.suggestIdx)];
           if (wish) this.handlers.onWish(wish, 1);
         });
       });
-      const openBtn = this.root.querySelector("#coil-open-btn");
-      if (openBtn) openBtn.addEventListener("click", () => this.handlers.onOpen());
-      const dismissBtn = this.root.querySelector("#action-dismiss");
-      if (dismissBtn) dismissBtn.addEventListener("click", () => this.handlers.onDismiss());
+      this.root.querySelector("#coil-open-btn")?.addEventListener("click", () => this.handlers.onOpen());
+      this.root.querySelector("#action-dismiss")?.addEventListener("click", () => this.handlers.onDismiss());
+      this.handlers.onLayoutChange?.();
       return;
     }
 
     if (this.state === "open") {
-      const soundText = this.muted ? "Sound off" : "Sound on";
-      const threePressed = this.litterMode === 3 ? "true" : "false";
-      this.root.innerHTML = `
-        <div class="coil-scrim" data-has-text="true">
-          <form class="coil-form" id="coil-form">
-            <div class="coil-line-wrap">
-              <svg class="coil-svg" viewBox="0 0 ${width} 58" aria-hidden="true">
-                <path class="coil-path" d="${buildCoilPath(width - 20, 36, 18, 2, "L0 54")}"/>
-              </svg>
-              <input id="wish-input" class="coil-input" type="text" autocomplete="off" aria-label="Your wish" placeholder="${this.litterMode === 3 ? "Ask for three versions" : "What should this become?"}">
-              <button type="submit" class="coil-spiral-btn" id="wish-submit" aria-label="Send wish"></button>
-            </div>
-          </form>
-          <div class="coil-actions" role="toolbar" aria-label="World actions">
-            <button type="button" class="quiet-btn" id="action-litter" aria-pressed="${threePressed}">Three versions</button>
-            <button type="button" class="quiet-btn" id="action-lineage">Lineage</button>
-            <button type="button" class="quiet-btn" id="action-sound" aria-pressed="${this.muted ? "true" : "false"}">${soundText}</button>
-            <button type="button" class="quiet-btn" id="action-slower">Slower</button>
-            <button type="button" class="quiet-btn" id="action-faster">Faster</button>
-            <button type="button" class="quiet-btn" id="action-minds">Minds</button>
-          </div>
-        </div>
-      `;
+      this.root.innerHTML = openCoilHtml(width, { muted: this.muted, litterMode: this.litterMode });
       const input = this.root.querySelector("#wish-input");
-      if (input && this.draft) input.value = this.draft;
+      if (input && this.draft) {
+        input.value = this.draft;
+        autoSizeTextarea(input);
+      }
       this._wireForm((text) => {
         const litter = this.litterMode;
         this.litterMode = 1;
@@ -223,27 +175,7 @@ export class CoilView {
       this.root.querySelector("#action-slower")?.addEventListener("click", () => this.handlers.onChangeSpeed(-1));
       this.root.querySelector("#action-faster")?.addEventListener("click", () => this.handlers.onChangeSpeed(1));
       this.root.querySelector("#action-minds")?.addEventListener("click", () => this.handlers.onOpenKeeper("minds"));
-      return;
-    }
-
-    if (this.state === "working") {
-      const half = Math.min(180, width * 0.34);
-      const cx = width * 0.5 + half * 0.45;
-      const tailX = width * 0.5 - half * 0.55;
-      this.root.innerHTML = `
-        <div class="coil-scrim" data-has-text="true">
-          <p class="coil-status" id="say-line">${escapeHtml(this.sayText || "Listening to your wish")}</p>
-          <div class="coil-line-wrap">
-            <svg class="coil-svg" viewBox="0 0 ${width} 58" aria-hidden="true">
-              <path class="coil-path" d="${buildCoilPath(cx, 34, 20, 2, `L${tailX.toFixed(1)} 54`)}"/>
-            </svg>
-          </div>
-          <div class="coil-actions">
-            <button type="button" class="quiet-btn" id="action-stop">Stop</button>
-          </div>
-        </div>
-      `;
-      this.root.querySelector("#action-stop")?.addEventListener("click", () => this.handlers.onStop());
+      this.handlers.onLayoutChange?.();
       return;
     }
 
@@ -251,15 +183,7 @@ export class CoilView {
       this.root.innerHTML = `
         <div class="coil-scrim" data-has-text="true">
           <p class="coil-status" id="say-line">${escapeHtml(this.questionText)}</p>
-          <form class="coil-form" id="coil-form">
-            <div class="coil-line-wrap">
-              <svg class="coil-svg" viewBox="0 0 ${width} 58" aria-hidden="true">
-                <path class="coil-path" d="${buildCoilPath(width - 20, 36, 18, 2, "L0 54")}"/>
-              </svg>
-              <input id="wish-input" class="coil-input" type="text" autocomplete="off" aria-label="Your answer" placeholder="Answer here">
-              <button type="submit" class="coil-spiral-btn" id="wish-submit" aria-label="Send answer"></button>
-            </div>
-          </form>
+          ${inputRowHtml(width, { ariaLabel: "Your answer", placeholder: "Answer here" })}
           <div class="coil-actions">
             <button type="button" class="quiet-btn" id="action-answer">Answer</button>
             <button type="button" class="quiet-btn" id="action-stop">Stop</button>
@@ -272,125 +196,91 @@ export class CoilView {
         if (val) this.handlers.onAnswer(val);
       });
       this.root.querySelector("#action-stop")?.addEventListener("click", () => this.handlers.onStop());
+      this.handlers.onLayoutChange?.();
       return;
     }
 
-    if (this.state === "waiting-hidden") {
-      const half = Math.min(180, width * 0.34);
-      const cx = width * 0.5 + half * 0.45;
-      const tailX = width * 0.5 - half * 0.55;
-      this.root.innerHTML = `
-        <div class="coil-scrim" data-has-text="true">
-          <p class="coil-status" id="say-line">Waiting for the window to come back into view before trying this change.</p>
-          <div class="coil-line-wrap">
-            <svg class="coil-svg" viewBox="0 0 ${width} 58" aria-hidden="true">
-              <path class="coil-path" d="${buildCoilPath(cx, 34, 20, 2, `L${tailX.toFixed(1)} 54`)}"/>
-            </svg>
-          </div>
-          <div class="coil-actions">
-            <button type="button" class="quiet-btn" id="action-stop">Stop</button>
-          </div>
-        </div>
-      `;
+    if (this.state === "working" || this.state === "waiting-hidden") {
+      const msg =
+        this.state === "waiting-hidden"
+          ? "Waiting for the window to come back into view before trying this change."
+          : this.sayText || "Listening to your wish";
+      this.root.innerHTML = partialCoilHtml(width, msg, `<button type="button" class="quiet-btn" id="action-stop">Stop</button>`);
       this.root.querySelector("#action-stop")?.addEventListener("click", () => this.handlers.onStop());
+      this.handlers.onLayoutChange?.();
       return;
     }
 
     if (this.state === "limit") {
-      const half = Math.min(180, width * 0.34);
-      const cx = width * 0.5 + half * 0.45;
-      const tailX = width * 0.5 - half * 0.55;
-      this.root.innerHTML = `
-        <div class="coil-scrim" data-has-text="true">
-          <p class="coil-status" id="say-line">${escapeHtml(this.errorText || "Reached the hourly limit for mind calls. Raise it in Limits to continue.")}</p>
-          <div class="coil-line-wrap">
-            <svg class="coil-svg" viewBox="0 0 ${width} 58" aria-hidden="true">
-              <path class="coil-path" d="${buildCoilPath(cx, 36, 18, 2, `L${tailX.toFixed(1)} 54`)}"/>
-            </svg>
-          </div>
-          <div class="coil-actions">
-            <button type="button" class="quiet-btn" id="action-limits">Open limits</button>
-            <button type="button" class="quiet-btn" id="action-dismiss">Dismiss</button>
-          </div>
-        </div>
-      `;
+      this.root.innerHTML = partialCoilHtml(
+        width,
+        this.errorText || "Reached the hourly limit for mind calls. Raise it in Limits to continue.",
+        `<button type="button" class="quiet-btn" id="action-limits">Open limits</button>
+         <button type="button" class="quiet-btn" id="action-dismiss">Dismiss</button>`,
+      );
       this.root.querySelector("#action-limits")?.addEventListener("click", () => this.handlers.onOpenKeeper("limits"));
       this.root.querySelector("#action-dismiss")?.addEventListener("click", () => this.handlers.onDismiss());
+      this.handlers.onLayoutChange?.();
       return;
     }
 
     if (this.state === "no-mind") {
-      const half = Math.min(180, width * 0.34);
-      const cx = width * 0.5 + half * 0.45;
-      const tailX = width * 0.5 - half * 0.55;
       const msg = this.keeperHint
         ? this.keeperHint
         : this.pendingWishText
           ? "No mind is connected yet. Your wish is kept and will start as soon as you connect one."
           : "No mind is connected yet. Connect one to shape this world with words.";
-      this.root.innerHTML = `
-        <div class="coil-scrim" data-has-text="true">
-          <p class="coil-status" id="say-line">${escapeHtml(msg)}</p>
-          <div class="coil-line-wrap">
-            <svg class="coil-svg" viewBox="0 0 ${width} 58" aria-hidden="true">
-              <path class="coil-path" d="${buildCoilPath(cx, 36, 18, 2, `L${tailX.toFixed(1)} 54`)}"/>
-            </svg>
-          </div>
-          <div class="coil-actions">
-            <button type="button" class="quiet-btn" id="action-connect-mind">Connect a mind</button>
-            <button type="button" class="quiet-btn" id="action-dismiss">${this.pendingWishText ? "Clear saved wish" : "Dismiss"}</button>
-          </div>
-        </div>
-      `;
+      this.root.innerHTML = partialCoilHtml(
+        width,
+        msg,
+        `<button type="button" class="quiet-btn" id="action-connect-mind">Connect a mind</button>
+         <button type="button" class="quiet-btn" id="action-dismiss">${this.pendingWishText ? "Clear saved wish" : "Dismiss"}</button>`,
+      );
       this.root.querySelector("#action-connect-mind")?.addEventListener("click", () => this.handlers.onOpenKeeper("minds"));
       this.root.querySelector("#action-dismiss")?.addEventListener("click", () => this.handlers.onClearPendingWish());
+      this.handlers.onLayoutChange?.();
       return;
     }
 
-    // Default: "failed" state
-    const half = Math.min(180, width * 0.34);
-    const cx = width * 0.5 + half * 0.45;
-    const tailX = width * 0.5 - half * 0.55;
-    this.root.innerHTML = `
-      <div class="coil-scrim" data-has-text="true">
-        <p class="coil-status" id="say-line">${escapeHtml(this.errorText || "That change could not take hold. Your world is untouched.")}</p>
-        <div class="coil-line-wrap">
-          <svg class="coil-svg" viewBox="0 0 ${width} 58" aria-hidden="true">
-            <path class="coil-path" d="${buildCoilPath(cx, 36, 18, 2, `L${tailX.toFixed(1)} 54`)}"/>
-          </svg>
-        </div>
-        <div class="coil-actions">
-          <button type="button" class="quiet-btn" id="action-retry">Try again</button>
-          <button type="button" class="quiet-btn" id="action-dismiss">Dismiss</button>
-        </div>
-      </div>
-    `;
+    this.root.innerHTML = partialCoilHtml(
+      width,
+      this.errorText || "That change could not take hold. Your world is untouched.",
+      `<button type="button" class="quiet-btn" id="action-retry">Try again</button>
+       <button type="button" class="quiet-btn" id="action-dismiss">Dismiss</button>`,
+    );
     this.root.querySelector("#action-retry")?.addEventListener("click", () => this.handlers.onRetry());
     this.root.querySelector("#action-dismiss")?.addEventListener("click", () => this.handlers.onDismiss());
+    this.handlers.onLayoutChange?.();
   }
 
   _wireForm(onSubmit) {
     const form = this.root.querySelector("#coil-form");
     const input = this.root.querySelector("#wish-input");
     if (!form || !input) return;
-    input.addEventListener("input", () => {
-      this.draft = input.value;
-    });
-    form.addEventListener("submit", (ev) => {
-      ev.preventDefault();
+
+    const doSubmit = () => {
       const text = input.value.trim();
       if (!text) return;
       this.draft = "";
       input.value = "";
+      autoSizeTextarea(input);
       onSubmit(text);
+    };
+
+    input.addEventListener("input", () => {
+      this.draft = input.value;
+      autoSizeTextarea(input);
+      this.handlers.onLayoutChange?.();
+    });
+    input.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.shiftKey) {
+        ev.preventDefault();
+        doSubmit();
+      }
+    });
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      doSubmit();
     });
   }
-}
-
-function escapeHtml(str) {
-  return String(str || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }

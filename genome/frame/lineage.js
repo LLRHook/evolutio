@@ -1,10 +1,9 @@
-// The lineage: a tree of life growing upward from the first cell.
-// Draws branches with the coil's 2px round-cap line, round portraits, and wish words.
-// Stays clear and navigable with 1, 10, and 200+ versions.
-// Safe to change: spacing, portrait size, or zoom behaviour.
+// The lineage: upward-growing tree of life drawn with the coil's 2px round-cap line.
+// Positions nodes in screen space so labels always stay >= 14px readable at every zoom,
+// hides crowded labels by importance, displays real round portraits, and fits 12 versions cleanly.
+// Safe to change: zoom framing or portrait fallback styling.
 
-const LEVEL_GAP = 148;
-const SIBLING_GAP = 220;
+import { layoutLineageTree, resolveVisibleLabels } from "./lineage-layout.js";
 
 function fallbackPortraitSvg() {
   return `<svg viewBox="0 0 80 80" aria-hidden="true">
@@ -21,121 +20,20 @@ function fallbackPortraitSvg() {
   </svg>`;
 }
 
-function layoutTree(lives, currentId) {
-  const byId = new Map();
-  const children = new Map();
-  for (const life of lives) {
-    byId.set(life.id, life);
-    children.set(life.id, []);
-  }
-  const roots = [];
-  for (const life of lives) {
-    if (life.parent && children.has(life.parent)) {
-      children.get(life.parent).push(life);
-    } else {
-      roots.push(life);
-    }
-  }
-  if (roots.length === 0 && lives.length > 0) {
-    roots.push(lives[0]);
-  }
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
 
-  // Compute living ancestor chain so the main living path is clearly highlighted.
-  const livingAncestors = new Set();
-  let cur = currentId;
-  let guard = 0;
-  while (cur && byId.has(cur) && guard++ < 5000) {
-    livingAncestors.add(cur);
-    cur = byId.get(cur).parent;
-  }
-
-  // Order children: put living-path children near the centre, siblings on outer sides.
-  for (const list of children.values()) {
-    list.sort((a, b) => {
-      const aSib = a.fate === "sibling" ? 1 : 0;
-      const bSib = b.fate === "sibling" ? 1 : 0;
-      if (aSib !== bSib) return aSib - bSib;
-      return String(a.at || "").localeCompare(String(b.at || ""));
-    });
-  }
-
-  const widths = new Map();
-  function measure(id, visited) {
-    if (visited.has(id)) return 1;
-    visited.add(id);
-    const kids = children.get(id) || [];
-    if (kids.length === 0) {
-      widths.set(id, 1);
-      return 1;
-    }
-    let sum = 0;
-    for (const k of kids) {
-      sum += measure(k.id, visited);
-    }
-    widths.set(id, Math.max(1, sum));
-    return widths.get(id);
-  }
-  const visitedMeasure = new Set();
-  for (const r of roots) measure(r.id, visitedMeasure);
-
-  const nodes = [];
-  const edges = [];
-
-  function place(life, depth, leftSlot, visited) {
-    if (visited.has(life.id)) return;
-    visited.add(life.id);
-    const w = widths.get(life.id) || 1;
-    const cx = (leftSlot + w * 0.5) * SIBLING_GAP;
-    // Grow upward from the first cell at y = 0; unchosen siblings end slightly earlier.
-    const yOffset = life.fate === "sibling" ? LEVEL_GAP * 0.34 : 0;
-    const cy = -depth * LEVEL_GAP + yOffset;
-    const node = {
-      life,
-      x: cx,
-      y: cy,
-      depth,
-      isLiving: life.id === currentId,
-      onLivingPath: livingAncestors.has(life.id),
-      isSibling: life.fate === "sibling",
-    };
-    nodes.push(node);
-
-    let cursor = leftSlot;
-    for (const k of children.get(life.id) || []) {
-      const kw = widths.get(k.id) || 1;
-      place(k, depth + 1, cursor, visited);
-      const childNode = nodes.find((n) => n.life.id === k.id);
-      if (childNode) {
-        edges.push({
-          from: node,
-          to: childNode,
-          isSibling: k.fate === "sibling",
-          onLivingPath: livingAncestors.has(k.id),
-        });
-      }
-      cursor += kw;
-    }
-  }
-
-  let slotCursor = 0;
-  const visitedPlace = new Set();
-  for (const r of roots) {
-    place(r, 0, slotCursor, visitedPlace);
-    slotCursor += widths.get(r.id) || 1;
-  }
-
-  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-  for (const n of nodes) {
-    minX = Math.min(minX, n.x - 90);
-    maxX = Math.max(maxX, n.x + 90);
-    minY = Math.min(minY, n.y - 95);
-    maxY = Math.max(maxY, n.y + 95);
-  }
-  if (!Number.isFinite(minX)) {
-    minX = -100; maxX = 100; minY = -100; maxY = 100;
-  }
-
-  return { nodes, edges, bounds: { minX, maxX, minY, maxY } };
+function formatNodeCaption(life, isLiving) {
+  const title = life.title || (life.by === "first" ? "First light" : "Version");
+  const prefix = isLiving ? `${title} — living now` : title;
+  if (life.wish) return `${prefix}. “${life.wish}”`;
+  if (life.note) return `${prefix}. ${life.note}`;
+  return prefix;
 }
 
 export class LineageView {
@@ -187,7 +85,7 @@ export class LineageView {
       ? this.allLives
       : this.allLives.filter((l) => l.fate !== "stillborn");
     const stillbornCount = this.allLives.filter((l) => l.fate === "stillborn").length;
-    this.layout = layoutTree(visibleLives, this.currentId);
+    this.layout = layoutLineageTree(visibleLives, this.currentId);
 
     const livingNode =
       this.layout.nodes.find((n) => n.isLiving) ||
@@ -211,51 +109,41 @@ export class LineageView {
         </div>
       </header>
       <div class="lineage-viewport" id="lineage-viewport">
-        <div class="lineage-stage" id="lineage-stage">
-          <svg class="lineage-svg" id="lineage-svg" aria-hidden="true"></svg>
-          <div id="lineage-nodes"></div>
-        </div>
+        <svg class="lineage-svg" id="lineage-svg" aria-hidden="true"></svg>
+        <div class="lineage-nodes" id="lineage-nodes"></div>
       </div>
     `;
 
     const viewport = this.el.querySelector("#lineage-viewport");
-    const stage = this.el.querySelector("#lineage-stage");
     const svg = this.el.querySelector("#lineage-svg");
     const nodesHost = this.el.querySelector("#lineage-nodes");
     const captionEl = this.el.querySelector("#lineage-caption");
 
-    // Draw organic curved branches using the coil's 2px round-cap stroke.
-    const paths = this.layout.edges.map((e) => {
-      const midY = (e.from.y + e.to.y) * 0.5;
-      const d = `M ${e.from.x.toFixed(1)} ${e.from.y.toFixed(1)} C ${e.from.x.toFixed(1)} ${midY.toFixed(1)}, ${e.to.x.toFixed(1)} ${midY.toFixed(1)}, ${e.to.x.toFixed(1)} ${e.to.y.toFixed(1)}`;
-      const cls = e.isSibling
-        ? "lineage-branch sibling"
-        : e.onLivingPath
-          ? "lineage-branch living-path"
-          : "lineage-branch";
-      return `<path class="${cls}" d="${d}"/>`;
+    // Pre-create branch SVG paths and HTML nodes; updated in screen space on every pan/zoom.
+    const edgeEls = this.layout.edges.map((e) => {
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute(
+        "class",
+        e.isSibling ? "lineage-branch sibling" : e.onLivingPath ? "lineage-branch living-path" : "lineage-branch",
+      );
+      svg.appendChild(path);
+      return { edge: e, el: path };
     });
-    svg.innerHTML = paths.join("");
 
-    // Render version nodes.
+    const nodeItems = [];
     const frag = document.createDocumentFragment();
     for (const node of this.layout.nodes) {
       const { life } = node;
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "lineage-node" + (node.isLiving ? " living" : "") + (node.isSibling ? " sibling" : "");
-      btn.style.left = `${node.x}px`;
-      btn.style.top = `${node.y}px`;
       btn.dataset.lifeId = life.id;
 
       const labelTitle = life.title || (life.by === "first" ? "First light" : "Version");
       const wishLine = node.isLiving
         ? life.wish || "Living now"
         : life.wish || (life.by === "first" ? "The first cell" : life.note || "");
-      btn.setAttribute(
-        "aria-label",
-        `${labelTitle}${node.isLiving ? ", current living version" : ""}. ${wishLine}`,
-      );
+      btn.setAttribute("aria-label", `${labelTitle}${node.isLiving ? ", current living version" : ""}. ${wishLine}`);
 
       const portraitWrap = document.createElement("span");
       portraitWrap.className = "lineage-portrait-wrap";
@@ -263,10 +151,8 @@ export class LineageView {
       img.alt = "";
       img.loading = "lazy";
       img.decoding = "async";
-      img.src = `/api/portrait/${encodeURIComponent(life.id)}`;
-      img.addEventListener("error", () => {
-        portraitWrap.innerHTML = fallbackPortraitSvg();
-      });
+      img.src = life.portraitUrl || `/api/portrait/${encodeURIComponent(life.id)}`;
+      img.addEventListener("error", () => { portraitWrap.innerHTML = fallbackPortraitSvg(); });
       portraitWrap.appendChild(img);
 
       const label = document.createElement("span");
@@ -274,75 +160,91 @@ export class LineageView {
       label.innerHTML = `<span class="lineage-node-title">${escapeHtml(labelTitle)}</span><span class="lineage-node-wish">${escapeHtml(wishLine)}</span>`;
 
       btn.append(portraitWrap, label);
-      btn.addEventListener("mouseenter", () => {
-        if (captionEl) captionEl.textContent = formatNodeCaption(life, node.isLiving);
-      });
-      btn.addEventListener("focus", () => {
-        if (captionEl) captionEl.textContent = formatNodeCaption(life, node.isLiving);
-      });
+      btn.addEventListener("mouseenter", () => { if (captionEl) captionEl.textContent = formatNodeCaption(life, node.isLiving); });
+      btn.addEventListener("focus", () => { if (captionEl) captionEl.textContent = formatNodeCaption(life, node.isLiving); });
       btn.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        if (node.isLiving) {
-          this.close();
-          return;
-        }
+        if (node.isLiving) { this.close(); return; }
         this.onSelectLife(life.id);
       });
       frag.appendChild(btn);
+      nodeItems.push({ node, btn, label });
     }
     nodesHost.appendChild(frag);
 
-    const applyTransform = () => {
-      stage.style.transform = `translate(${this.tx.toFixed(1)}px, ${this.ty.toFixed(1)}px) scale(${this.scale.toFixed(4)})`;
-      viewport.classList.toggle("dense", this.scale < 0.62 && this.layout.nodes.length > 24);
+    const updatePositions = () => {
+      const vw = viewport.clientWidth || window.innerWidth;
+      const vh = viewport.clientHeight || window.innerHeight - 90;
+
+      for (const { edge, el } of edgeEls) {
+        const x1 = this.tx + edge.from.x * this.scale;
+        const y1 = this.ty + edge.from.y * this.scale;
+        const x2 = this.tx + edge.to.x * this.scale;
+        const y2 = this.ty + edge.to.y * this.scale;
+        const midY = (y1 + y2) * 0.5;
+        el.setAttribute("d", `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${x1.toFixed(1)} ${midY.toFixed(1)}, ${x2.toFixed(1)} ${midY.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`);
+      }
+
+      const screenNodes = [];
+      for (const item of nodeItems) {
+        const sx = this.tx + item.node.x * this.scale;
+        const sy = this.ty + item.node.y * this.scale;
+        const base = item.node.isLiving ? 78 : item.node.isSibling ? 48 : 64;
+        const portraitSize = Math.round(Math.max(28, Math.min(86, base * Math.max(0.55, Math.min(1.15, this.scale)))));
+        item.btn.style.left = `${sx.toFixed(1)}px`;
+        item.btn.style.top = `${sy.toFixed(1)}px`;
+        item.btn.style.setProperty("--portrait-size", `${portraitSize}px`);
+        screenNodes.push({ node: item.node, sx, sy, portraitSize });
+      }
+
+      const labelMap = resolveVisibleLabels(screenNodes, vw, vh);
+      for (const item of nodeItems) {
+        const info = labelMap.get(item.node.life.id) || { visible: false, side: "right" };
+        item.label.classList.toggle("label-hidden", !info.visible);
+        item.label.classList.toggle("label-left", info.side === "left");
+      }
     };
 
     const fitAll = () => {
       const vw = viewport.clientWidth || window.innerWidth;
       const vh = viewport.clientHeight || window.innerHeight - 90;
       const { minX, maxX, minY, maxY } = this.layout.bounds;
-      // Account for node labels extending to the right of portraits.
-      const padRight = 140;
-      const bw = Math.max(220, maxX - minX + padRight);
-      const bh = Math.max(220, maxY - minY);
-      const pad = 48;
-      this.scale = Math.max(0.14, Math.min(1.1, Math.min((vw - pad * 2) / bw, (vh - pad * 2) / bh)));
-      const cx = (minX + maxX + padRight * 0.5) * 0.5;
+      const bw = Math.max(240, maxX - minX);
+      const bh = Math.max(200, maxY - minY);
+      const padX = vw <= 680 ? 52 : 120;
+      const padY = 56;
+      const fitScale = Math.min((vw - padX * 2) / bw, (vh - padY * 2) / bh);
+      this.scale = Math.max(0.16, Math.min(1.18, fitScale));
+      const cx = (minX + maxX) * 0.5;
       const cy = (minY + maxY) * 0.5;
-      this.tx = vw * 0.5 - cx * this.scale;
+      this.tx = vw * 0.48 - cx * this.scale;
       this.ty = vh * 0.5 - cy * this.scale;
-      applyTransform();
+      updatePositions();
     };
 
     const focusLiving = () => {
-      if (!livingNode) {
-        fitAll();
-        return;
-      }
+      if (!livingNode) return fitAll();
       const vw = viewport.clientWidth || window.innerWidth;
       const vh = viewport.clientHeight || window.innerHeight - 90;
-      this.scale = this.layout.nodes.length > 40 ? 0.62 : Math.min(1.0, Math.max(this.scale, 0.8));
-      this.tx = vw * 0.46 - livingNode.x * this.scale;
-      this.ty = vh * 0.28 - livingNode.y * this.scale;
-      applyTransform();
+      this.scale = this.layout.nodes.length > 40 ? 0.72 : Math.min(1.0, Math.max(this.scale, 0.85));
+      this.tx = vw * 0.44 - livingNode.x * this.scale;
+      this.ty = vh * 0.24 - livingNode.y * this.scale;
+      updatePositions();
     };
 
     const defaultFrame = () => {
-      if (this.layout.nodes.length > 40) {
-        focusLiving();
-      } else {
-        fitAll();
-      }
+      if (this.layout.nodes.length > 40) focusLiving();
+      else fitAll();
     };
     this._refit = defaultFrame;
 
     const zoomBy = (factor, cx, cy) => {
-      const next = Math.max(0.12, Math.min(2.2, this.scale * factor));
+      const next = Math.max(0.14, Math.min(2.2, this.scale * factor));
       const ratio = next / this.scale;
       this.tx = cx - (cx - this.tx) * ratio;
       this.ty = cy - (cy - this.ty) * ratio;
       this.scale = next;
-      applyTransform();
+      updatePositions();
     };
 
     viewport.addEventListener("pointerdown", (ev) => {
@@ -358,37 +260,25 @@ export class LineageView {
       this.ty += ev.clientY - this.dragY;
       this.dragX = ev.clientX;
       this.dragY = ev.clientY;
-      applyTransform();
+      updatePositions();
     });
-    viewport.addEventListener("pointerup", () => {
-      this.dragging = false;
-    });
-    viewport.addEventListener("pointercancel", () => {
-      this.dragging = false;
-    });
+    viewport.addEventListener("pointerup", () => { this.dragging = false; });
+    viewport.addEventListener("pointercancel", () => { this.dragging = false; });
     viewport.addEventListener(
       "wheel",
       (ev) => {
         ev.preventDefault();
         const rect = viewport.getBoundingClientRect();
-        const factor = Math.exp(-Math.max(-140, Math.min(140, ev.deltaY)) * 0.0014);
-        zoomBy(factor, ev.clientX - rect.left, ev.clientY - rect.top);
+        zoomBy(Math.exp(-Math.max(-140, Math.min(140, ev.deltaY)) * 0.0014), ev.clientX - rect.left, ev.clientY - rect.top);
       },
       { passive: false },
     );
 
     this.el.querySelector("#lin-fit")?.addEventListener("click", fitAll);
     this.el.querySelector("#lin-living")?.addEventListener("click", focusLiving);
-    this.el.querySelector("#lin-zoom-in")?.addEventListener("click", () => {
-      zoomBy(1.3, (viewport.clientWidth || 800) * 0.5, (viewport.clientHeight || 600) * 0.5);
-    });
-    this.el.querySelector("#lin-zoom-out")?.addEventListener("click", () => {
-      zoomBy(0.76, (viewport.clientWidth || 800) * 0.5, (viewport.clientHeight || 600) * 0.5);
-    });
-    this.el.querySelector("#lin-stillborn")?.addEventListener("click", () => {
-      this.showStillborn = !this.showStillborn;
-      this.render();
-    });
+    this.el.querySelector("#lin-zoom-in")?.addEventListener("click", () => zoomBy(1.3, (viewport.clientWidth || 800) * 0.5, (viewport.clientHeight || 600) * 0.5));
+    this.el.querySelector("#lin-zoom-out")?.addEventListener("click", () => zoomBy(0.76, (viewport.clientWidth || 800) * 0.5, (viewport.clientHeight || 600) * 0.5));
+    this.el.querySelector("#lin-stillborn")?.addEventListener("click", () => { this.showStillborn = !this.showStillborn; this.render(); });
     this.el.querySelector("#lin-close")?.addEventListener("click", () => this.close());
 
     requestAnimationFrame(() => {
@@ -396,20 +286,4 @@ export class LineageView {
       this.el.querySelector("#lin-close")?.focus();
     });
   }
-}
-
-function formatNodeCaption(life, isLiving) {
-  const title = life.title || (life.by === "first" ? "First light" : "Version");
-  const prefix = isLiving ? `${title} — living now` : title;
-  if (life.wish) return `${prefix}. “${life.wish}”`;
-  if (life.note) return `${prefix}. ${life.note}`;
-  return prefix;
-}
-
-function escapeHtml(str) {
-  return String(str || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }
