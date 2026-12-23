@@ -24,8 +24,8 @@ const CHROME_PROFILE = path.join(WORK, "chrome");
 const MIND_PY = path.join(WORK, "mind.py");
 const CARGO_TARGET = SHARED_TARGET || path.join(WORK, "target");
 
-fs.rmSync(DATA_DIR, { recursive: true, force: true });
-fs.rmSync(CHROME_PROFILE, { recursive: true, force: true });
+fs.rmSync(DATA_DIR, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
+fs.rmSync(CHROME_PROFILE, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(CHROME_PROFILE, { recursive: true });
 
@@ -144,8 +144,8 @@ async function cleanup() {
   if (chromeProc && !chromeProc.killed) chromeProc.kill("SIGTERM");
   if (srv && srv.proc && !srv.proc.killed) srv.proc.kill("SIGTERM");
   await sleep(200);
-  fs.rmSync(CHROME_PROFILE, { recursive: true, force: true });
-  fs.rmSync(DATA_DIR, { recursive: true, force: true });
+  fs.rmSync(CHROME_PROFILE, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
+  fs.rmSync(DATA_DIR, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
   fs.rmSync(MIND_PY, { force: true });
 }
 

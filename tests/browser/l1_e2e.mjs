@@ -18,8 +18,8 @@ const CHROME_PROFILE = path.join(EVIDENCE_DIR, "L4-l1e2e-chrome");
 const MIND_SCRIPT = path.join(EVIDENCE_DIR, "L4-l1e2e-mind.py");
 const MIND_FEEDBACK_LOG = path.join(EVIDENCE_DIR, "L4-l1e2e-mind-feedback.log");
 
-fs.rmSync(DATA_DIR, { recursive: true, force: true });
-fs.rmSync(CHROME_PROFILE, { recursive: true, force: true });
+fs.rmSync(DATA_DIR, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
+fs.rmSync(CHROME_PROFILE, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
 fs.rmSync(MIND_FEEDBACK_LOG, { force: true });
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(CHROME_PROFILE, { recursive: true });
@@ -147,8 +147,8 @@ async function cleanup() {
   if (chromeProc && !chromeProc.killed) chromeProc.kill("SIGTERM");
   if (serverProc && !serverProc.killed) serverProc.kill("SIGTERM");
   await sleep(150);
-  fs.rmSync(CHROME_PROFILE, { recursive: true, force: true });
-  fs.rmSync(DATA_DIR, { recursive: true, force: true });
+  fs.rmSync(CHROME_PROFILE, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
+  fs.rmSync(DATA_DIR, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
   fs.rmSync(MIND_SCRIPT, { force: true });
   fs.rmSync(MIND_FEEDBACK_LOG, { force: true });
 }

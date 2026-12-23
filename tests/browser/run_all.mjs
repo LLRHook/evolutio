@@ -34,7 +34,7 @@ function runSuiteOnce(suite, attemptSuffix = "") {
   return new Promise((resolve) => {
     const start = Date.now();
     const subDir = path.join(WORK, `L5-run-${suite.name}${attemptSuffix}`);
-    fs.rmSync(subDir, { recursive: true, force: true });
+    fs.rmSync(subDir, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
     fs.mkdirSync(subDir, { recursive: true });
     const extraArgs =
       suite.name === "l5_core_rebuild" && process.env.CARGO_TARGET_DIR

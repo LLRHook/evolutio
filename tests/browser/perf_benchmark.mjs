@@ -121,7 +121,7 @@ async function benchChromium(snapBytes, { label, chromeArgs }) {
 async function benchNativeWebKit(snapBytes) {
   const work = path.join(OUT_DIR, "L4-perf-native");
   const homeDir = path.join(work, "home");
-  fs.rmSync(work, { recursive: true, force: true });
+  fs.rmSync(work, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
   fs.mkdirSync(homeDir, { recursive: true });
 
   // Step 1: birth the bench_1000.js reporter rule in a real Chromium viewport (since GTK Broadway
@@ -251,7 +251,7 @@ export default {
     app.kill("SIGKILL");
     bw.kill("SIGKILL");
     await sleep(200);
-    fs.rmSync(work, { recursive: true, force: true });
+    fs.rmSync(work, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
   }
 }
 

@@ -21,8 +21,8 @@ const DATA_DIR = path.join(EVIDENCE_DIR, "L5-keeper-data");
 const CHROME_PROFILE = path.join(EVIDENCE_DIR, "L5-keeper-chrome");
 const FAKE_MIND_PY = path.join(EVIDENCE_DIR, "L5-keeper-mind.py");
 
-fs.rmSync(DATA_DIR, { recursive: true, force: true });
-fs.rmSync(CHROME_PROFILE, { recursive: true, force: true });
+fs.rmSync(DATA_DIR, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
+fs.rmSync(CHROME_PROFILE, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
 fs.mkdirSync(SHOTS_DIR, { recursive: true });
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(CHROME_PROFILE, { recursive: true });
@@ -80,8 +80,8 @@ async function cleanup() {
   if (chromeProc && !chromeProc.killed) chromeProc.kill("SIGTERM");
   if (serverProc && !serverProc.killed) serverProc.kill("SIGTERM");
   await sleep(150);
-  fs.rmSync(CHROME_PROFILE, { recursive: true, force: true });
-  fs.rmSync(DATA_DIR, { recursive: true, force: true });
+  fs.rmSync(CHROME_PROFILE, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
+  fs.rmSync(DATA_DIR, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
   fs.rmSync(FAKE_MIND_PY, { force: true });
 }
 

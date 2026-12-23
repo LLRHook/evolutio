@@ -94,8 +94,8 @@ export class CdpClient {
 export async function startHarness({ bin, workDir, name, extraChromeArgs = [] }) {
   const dataDir = path.join(workDir, `L4-${name}-data`);
   const profileDir = path.join(workDir, `L4-${name}-chrome`);
-  fs.rmSync(dataDir, { recursive: true, force: true });
-  fs.rmSync(profileDir, { recursive: true, force: true });
+  fs.rmSync(dataDir, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
+  fs.rmSync(profileDir, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(profileDir, { recursive: true });
 
@@ -197,8 +197,8 @@ export async function startHarness({ bin, workDir, name, extraChromeArgs = [] })
     if (chromeProc && !chromeProc.killed) chromeProc.kill("SIGTERM");
     if (serverProc && !serverProc.killed) serverProc.kill("SIGTERM");
     await sleep(150);
-    fs.rmSync(profileDir, { recursive: true, force: true });
-    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(profileDir, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
+    fs.rmSync(dataDir, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
   }
 
   return {

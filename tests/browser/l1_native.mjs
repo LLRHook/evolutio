@@ -33,7 +33,7 @@ async function runNativeCase({ name, disp, setupGenome, afterBoot }) {
   const homeDir = path.join(work, "home");
   const fakeBin = path.join(homeDir, "bin");
   const openedFile = path.join(homeDir, "opened.txt");
-  fs.rmSync(work, { recursive: true, force: true });
+  fs.rmSync(work, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(fakeBin, { recursive: true });
 
@@ -77,13 +77,13 @@ async function runNativeCase({ name, disp, setupGenome, afterBoot }) {
     app.kill("SIGKILL");
     bw.kill("SIGKILL");
     await sleep(200);
-    fs.rmSync(work, { recursive: true, force: true });
+    fs.rmSync(work, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
   }
 }
 
 async function sendBroadwayShortcut(bwPort, evidenceDir) {
   const prof = path.join(evidenceDir, "L4-bw-chrome");
-  fs.rmSync(prof, { recursive: true, force: true });
+  fs.rmSync(prof, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
   fs.mkdirSync(prof, { recursive: true });
   const ch = spawn(
     "/usr/bin/chromium",
@@ -146,7 +146,7 @@ async function sendBroadwayShortcut(bwPort, evidenceDir) {
     ws.close();
   } finally {
     ch.kill("SIGKILL");
-    fs.rmSync(prof, { recursive: true, force: true });
+    fs.rmSync(prof, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
   }
 }
 
@@ -234,7 +234,7 @@ if (!evo.trial) {
     const dataDir = path.join(work, "data");
     const homeDir = path.join(work, "home");
     const prof = path.join(work, "chrome");
-    fs.rmSync(work, { recursive: true, force: true });
+    fs.rmSync(work, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
     fs.mkdirSync(dataDir, { recursive: true });
     fs.mkdirSync(homeDir, { recursive: true });
     fs.mkdirSync(prof, { recursive: true });
@@ -333,7 +333,7 @@ if (!evo.trial) {
       ch.kill("SIGKILL");
       bw.kill("SIGKILL");
       await sleep(200);
-      fs.rmSync(work, { recursive: true, force: true });
+      fs.rmSync(work, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
     }
   }
 
