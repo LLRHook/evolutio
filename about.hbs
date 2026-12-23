@@ -1,0 +1,31 @@
+THIRD-PARTY SOFTWARE LICENCES AND NOTICES
+=========================================
+
+Compiled Evolutio binaries bundle or link the third-party software and assets
+listed below. This file is generated from Cargo.lock across all shipped target
+platforms (Linux, Windows, macOS Apple Silicon, macOS Intel, and WebAssembly)
+together with the bundled Familjen Grotesk typeface.
+
+To regenerate:
+  bash packaging/generate-licenses.sh
+
+================================================================================
+SUMMARY OF THIRD-PARTY RUST CRATES
+================================================================================
+{{#each overview}}
+- {{{name}}} ({{{id}}}): {{count}} component(s)
+{{/each}}
+
+{{#each licenses}}
+================================================================================
+{{{name}}} ({{{id}}})
+================================================================================
+
+Used by:
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

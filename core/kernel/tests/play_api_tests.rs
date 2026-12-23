@@ -241,5 +241,30 @@ async fn portrait_put_stores_png_for_known_life_and_rejects_trial_and_bad_bytes(
     );
     assert_eq!(got.bytes().await.unwrap().as_ref(), png_bytes.as_slice());
 
+    // Keeper serves full generated THIRD-PARTY-LICENSES behind the footer link.
+    let keeper_origin = format!("http://localhost:{}", srv.keeper_addr.port());
+    let lic_resp = client
+        .get(format!("{keeper_origin}/third-party-licenses"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lic_resp.status(), 200);
+    let lic_text = lic_resp.text().await.unwrap();
+    assert!(
+        lic_text.contains("Apache License")
+            && lic_text.contains("MIT License")
+            && lic_text.contains("SIL OPEN FONT LICENSE"),
+        "Keeper /third-party-licenses must serve full bundled third-party licence texts"
+    );
+    let minds_html = client
+        .get(format!("{keeper_origin}/minds"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(minds_html.contains("/third-party-licenses"));
+
     srv.shutdown.cancel();
 }
