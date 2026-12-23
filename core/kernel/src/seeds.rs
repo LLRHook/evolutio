@@ -393,8 +393,16 @@ fn slugify_filename(title: &str) -> String {
         }
     }
     let trimmed = out.trim_matches('-');
+    let device = match trimmed.len() {
+        3 => ["con", "prn", "aux", "nul"].contains(&trimmed),
+        4 => ["com", "lpt"].contains(&&trimmed[..3]) && trimmed.as_bytes()[3].is_ascii_digit(),
+        _ => false,
+    };
     if trimmed.is_empty() {
         "evolutio-seed".to_string()
+    } else if device {
+        // Windows keeps these names for itself.
+        format!("{trimmed}-seed")
     } else {
         trimmed.to_string()
     }
@@ -861,4 +869,22 @@ pub fn grow_seed_into_store_with_options(
         mind_guides_stripped: has_foreign_mind && !allow_mind_guides,
         restart_core,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slugify_filename;
+
+    #[test]
+    fn a_seed_gets_a_file_name_every_system_takes() {
+        for (title, name) in [
+            ("Amber Reef!", "amber-reef"),
+            ("Nul", "nul-seed"),
+            ("COM1", "com1-seed"),
+            ("Comb", "comb"),
+            ("Конь", "evolutio-seed"),
+        ] {
+            assert_eq!(slugify_filename(title), name);
+        }
+    }
 }

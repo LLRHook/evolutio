@@ -652,6 +652,8 @@
     };
 
     function selectOtherKind(kind) {
+      // A key typed for one service must not be sent to another.
+      if (otherKind.value !== kind) otherKey.value = "";
       otherKind.value = kind;
       for (const btn of otherKindBtns) {
         btn.setAttribute("aria-pressed", String(btn.dataset.kindChoice === kind));

@@ -345,6 +345,13 @@ try {
     keeper.eval(`document.getElementById("other-feedback").classList.contains("error") && !document.getElementById("other-retest-btn").disabled`), 5000);
   console.log("PASS Test again and Load models use what the form says now");
 
+  const keyAfterSwitch = await keeper.eval(`(() => {
+    document.querySelector('[data-kind-choice="anthropic"]').click();
+    return document.getElementById("mind-key").value;
+  })()`);
+  if (keyAfterSwitch) throw new Error("a key typed for one service stayed in the form for another");
+  console.log("PASS another kind of service starts with an empty key");
+
   // The same on the guided path most players take.
   await keeper.eval(`document.getElementById("other-back-btn").click()`);
   await keeper.eval(`document.querySelector('[data-choice-id="local"]').click()`);
