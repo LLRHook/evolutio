@@ -274,8 +274,10 @@ export class VitaWorld {
   }
 
   /**
-   * Flat Float32Array view: 8 floats per segment
-   * [x, y, radius, angle, kind, hue, energy, creatureIndex].
+   * Flat Float32Array view: 10 floats per segment
+   * [x, y, radius, angle, kind, hue, energy, creatureIndex, parent, flex].
+   * `parent` is the parent segment index in this same view (-1 for a root).
+   * `flex` is the live muscle activation in [-1, 1].
    * Always survives WebAssembly memory growth.
    */
   get segments() {
@@ -408,6 +410,8 @@ export class VitaWorld {
 }
 
 export const Vita = {
+  SEGMENT_STRIDE: 10,
+
   /** Create a new world seeded with the founding cell. */
   async create({ seed = 1, laws = null, wasm = null } = {}) {
     const instance = await getInstance(wasm);

@@ -30,6 +30,7 @@ pub struct Segment {
     pub stiffness: f32,
     pub muscle_channel: u8,
     pub muscle_gain: f32,
+    pub flex: f32,
     pub hue_offset: f32,
     pub mass: f32,
     pub inertia: f32,
@@ -140,6 +141,7 @@ impl Creature {
                 stiffness: p.stiffness,
                 muscle_channel: p.muscle_channel,
                 muscle_gain: p.muscle_gain,
+                flex: 0.0,
                 hue_offset: p.hue_offset,
                 mass: 1.0,
                 inertia: 2.0,
@@ -217,12 +219,12 @@ impl Creature {
             };
             mass += s.mass;
         }
-        self.max_energy = max_e.max(14.0);
+        self.max_energy = max_e.max(8.0);
         let seg_n = self.segs.len().max(1) as f32;
-        let repro_allom = (1.0 + 0.045 * (seg_n - 1.0)).min(1.42);
-        self.repro_threshold = (base_e * 0.72 * laws.repro_cost_factor / repro_allom)
-            .clamp(12.0, self.max_energy * 0.88);
-        self.total_mass = mass.max(0.2);
+        let repro_allom = (1.0 + 0.055 * (seg_n - 1.0)).min(1.85);
+        self.repro_threshold = (base_e * 0.68 * laws.repro_cost_factor / repro_allom)
+            .clamp(5.0, self.max_energy * 0.88);
+        self.total_mass = mass.max(0.12);
     }
 
     /// Evaluate the recurrent brain on `self.senses`, updating `self.hidden` and `self.motor`.
@@ -263,7 +265,7 @@ impl Creature {
 /// Packed flat views matching `docs/ARCHITECTURE.md` ("vita in the page").
 #[derive(Clone, Debug, Default)]
 pub struct ExportBuffers {
-    /// 8 floats per segment: x, y, radius, angle, kind, hue, energy, creature_index.
+    /// 10 floats per segment: x, y, radius, angle, kind, hue, energy, creature_index, parent, flex.
     pub segments: Vec<f32>,
     pub c_id: Vec<u32>,
     pub c_species: Vec<u32>,
@@ -333,6 +335,9 @@ pub struct WorldStats {
     pub mean_speed: f32,
     pub mean_energy: f32,
     pub mean_generation: f32,
+    pub frac_ge3_segs: f32,
+    pub size_span_ratio: f32,
+    pub max_bond_ratio: f32,
     pub leaf_frac: f32,
     pub mouth_frac: f32,
     pub tail_frac: f32,
@@ -552,6 +557,12 @@ impl World {
             step,
             self.neutral_control,
         );
+        // Re-enforce bond constraints after collision impulses so fights never stretch bodies.
+        for c in &mut self.creatures {
+            if c.alive && c.segs.len() > 1 {
+                crate::physics::enforce_bond_constraints(c, &self.laws);
+            }
+        }
 
         // 6. Metabolism, growth, reproduction, death
         let mut newborns: Vec<Creature> = Vec::new();
@@ -639,11 +650,17 @@ impl World {
                 upkeep += area * self.laws.base_upkeep * s.kind.upkeep_factor();
             }
 
-            // Gentle biological allometric scaling + fixed per-organism homeostatic overhead
-            // (prevents runaway miniaturization while rewarding functional multicellular bodies).
-            let seg_n = c.segs.len().max(1) as f32;
-            let allometry = 1.0 / (1.0 + 0.055 * (seg_n - 1.0)).min(1.55);
-            upkeep = upkeep * allometry + 0.0035;
+            // Gentle Kleiber allometry normalized at founding cell area (1.57),
+            // computed via exact IEEE-754 sqrt(sqrt(.)) for cross-platform bit determinism:
+            // tiny bodies burn slightly hotter (fast r-strategists) while large bodies are
+            // metabolically frugal (slow K-strategists), letting both coexist at 5:1+ size spans.
+            let mut total_area = 0.0_f32;
+            for s in &c.segs {
+                total_area += s.radius * s.radius * 0.032;
+            }
+            let q = (1.57 / total_area.max(0.38)).sqrt().sqrt();
+            let allometry = (0.70 * q + 0.30).clamp(0.62, 1.28);
+            upkeep = upkeep * allometry + 0.0012;
 
             upkeep += (c.genome.brain.hidden as f32) * self.laws.brain_cost;
             upkeep += self.scratch.muscle_works[ci] * self.laws.muscle_cost;
@@ -652,9 +669,12 @@ impl World {
             let local_waste = self.fields.waste[root_cell];
             upkeep *= 1.0 + local_waste * self.laws.waste_toxicity;
 
-            if c.age > self.laws.max_age {
-                let over = (c.age - self.laws.max_age) as f32;
-                let mult = 1.0 + over / (self.laws.max_age as f32 * 0.35).max(100.0);
+            // Allometric lifespan: larger organisms live longer to balance slower growth/reproduction.
+            let life_scale = (0.75 + 0.22 * total_area.sqrt()).clamp(0.75, 1.75);
+            let eff_max_age = ((self.laws.max_age as f32) * life_scale) as u32;
+            if c.age > eff_max_age {
+                let over = (c.age - eff_max_age) as f32;
+                let mult = 1.0 + over / (eff_max_age as f32 * 0.35).max(100.0);
                 upkeep *= mult;
             }
             upkeep *= temp;
@@ -1014,8 +1034,14 @@ impl World {
             ex.c_segment_count.push(c.segs.len() as u32);
 
             let e_frac = (c.energy / c.max_energy.max(1.0)).clamp(0.0, 1.0);
+            let first_seg = seg_cursor;
             for s in &c.segs {
                 let hue = (c.genome.hue + s.hue_offset).rem_euclid(1.0);
+                let parent_global = if s.parent < 0 {
+                    -1.0_f32
+                } else {
+                    (first_seg + s.parent as u32) as f32
+                };
                 ex.segments.push(s.x);
                 ex.segments.push(s.y);
                 ex.segments.push(s.radius);
@@ -1024,6 +1050,8 @@ impl World {
                 ex.segments.push(hue);
                 ex.segments.push(e_frac);
                 ex.segments.push(ci as f32);
+                ex.segments.push(parent_global);
+                ex.segments.push(s.flex.clamp(-1.0, 1.0));
                 seg_cursor += 1;
             }
         }
@@ -1199,20 +1227,50 @@ impl World {
             return st;
         }
         let mut total_seg = 0_usize;
+        let mut ge3_count = 0_usize;
         let mut counts = [0_usize; SegmentKind::COUNT];
         let mut sum_r = 0.0_f32;
         let mut sum_spd = 0.0_f32;
         let mut sum_e = 0.0_f32;
         let mut sum_gen = 0.0_f32;
+        let mut min_span = f32::MAX;
+        let mut max_span = 0.0_f32;
+        let mut max_bond = 0.0_f32;
 
         for c in &self.creatures {
             total_seg += c.segs.len();
+            if c.segs.len() >= 3 {
+                ge3_count += 1;
+            }
             sum_spd += (c.vx * c.vx + c.vy * c.vy).sqrt();
             sum_e += c.energy;
             sum_gen += c.generation as f32;
-            for s in &c.segs {
+
+            let mut x0 = f32::MAX;
+            let mut x1 = f32::MIN;
+            let mut y0 = f32::MAX;
+            let mut y1 = f32::MIN;
+            for (si, s) in c.segs.iter().enumerate() {
                 counts[s.kind as usize] += 1;
                 sum_r += s.base_radius;
+                x0 = x0.min(s.x - s.radius);
+                x1 = x1.max(s.x + s.radius);
+                y0 = y0.min(s.y - s.radius);
+                y1 = y1.max(s.y + s.radius);
+                if si > 0 && s.parent >= 0 {
+                    let p = &c.segs[s.parent as usize];
+                    let dx = s.x - p.x;
+                    let dy = s.y - p.y;
+                    let ratio = (dx * dx + dy * dy).sqrt() / (p.radius + s.radius).max(0.1);
+                    if ratio > max_bond {
+                        max_bond = ratio;
+                    }
+                }
+            }
+            let span = (x1 - x0).max(y1 - y0).max(1.0);
+            if c.growth >= 0.85 {
+                min_span = min_span.min(span);
+                max_span = max_span.max(span);
             }
         }
         let fpop = pop as f32;
@@ -1223,6 +1281,13 @@ impl World {
         st.mean_speed = sum_spd / fpop;
         st.mean_energy = sum_e / fpop;
         st.mean_generation = sum_gen / fpop;
+        st.frac_ge3_segs = ge3_count as f32 / fpop;
+        st.size_span_ratio = if min_span < f32::MAX && min_span > 0.0 {
+            max_span / min_span
+        } else {
+            1.0
+        };
+        st.max_bond_ratio = max_bond;
         st.leaf_frac = counts[SegmentKind::Leaf as usize] as f32 / fseg;
         st.mouth_frac = counts[SegmentKind::Mouth as usize] as f32 / fseg;
         st.tail_frac = counts[SegmentKind::Tail as usize] as f32 / fseg;

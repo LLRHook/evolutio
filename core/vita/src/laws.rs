@@ -76,14 +76,14 @@ impl Default for Laws {
             // World & physics
             world_width: 1400.0,
             world_height: 900.0,
-            dt: 0.25,
-            water_drag: 0.055,
-            anisotropy: 11.0,
+            dt: 0.28,
+            water_drag: 0.052,
+            anisotropy: 12.0,
             body_anisotropy: 1.0,
-            joint_stiffness: 0.55,
+            joint_stiffness: 0.60,
             joint_damping: 0.22,
-            muscle_strength: 3.1,
-            fin_flex: 1.05,
+            muscle_strength: 3.8,
+            fin_flex: 1.15,
             collision_push: 0.36,
             wall_margin: 28.0,
             flow_decay: 0.965,
@@ -91,44 +91,44 @@ impl Default for Laws {
 
             // Fields
             light_intensity: 1.0,
-            light_contrast: 0.84,
-            light_drift: 0.00050,
-            light_shade: 0.030,
+            light_contrast: 0.86,
+            light_drift: 0.00072,
+            light_shade: 0.033,
             nutrient_initial: 0.14,
             nutrient_inflow: 0.000015,
             nutrient_diffusion: 0.045,
             nutrient_decay: 0.0008,
             waste_diffusion: 0.05,
             waste_to_nutrient: 0.006,
-            waste_toxicity: 0.45,
+            waste_toxicity: 0.48,
             corpse_return: 0.82,
 
             // Energy economy & segment abilities
-            leaf_rate: 0.080,
-            body_leaf_factor: 0.52,
+            leaf_rate: 0.100,
+            body_leaf_factor: 0.50,
             leaf_nutrient_uptake: 0.10,
-            mouth_detritus_rate: 0.30,
-            mouth_bite_rate: 0.78,
-            predation_efficiency: 0.62,
-            spike_damage: 1.25,
+            mouth_detritus_rate: 0.45,
+            mouth_bite_rate: 0.72,
+            predation_efficiency: 0.60,
+            spike_damage: 1.50,
             spike_spill: 0.65,
             shell_armor: 0.75,
-            eye_range: 175.0,
-            store_capacity: 3.2,
-            base_upkeep: 0.0115,
-            muscle_cost: 0.00035,
-            brain_cost: 0.00018,
-            growth_rate: 0.0048,
-            max_age: 10500,
+            eye_range: 210.0,
+            store_capacity: 3.4,
+            base_upkeep: 0.0180,
+            muscle_cost: 0.00024,
+            brain_cost: 0.00016,
+            growth_rate: 0.013,
+            max_age: 7200,
 
             // Reproduction, mutation & species
-            repro_cost_factor: 1.15,
-            repro_cooldown: 160,
-            mutation_rate: 0.16,
-            structural_mutation_rate: 0.14,
-            max_segments: 16,
+            repro_cost_factor: 0.80,
+            repro_cooldown: 75,
+            mutation_rate: 0.21,
+            structural_mutation_rate: 0.27,
+            max_segments: 24,
             max_creatures: 1800,
-            species_threshold: 1.30,
+            species_threshold: 1.45,
         }
     }
 }
@@ -197,7 +197,7 @@ impl Laws {
             0.0,
             1.0,
         );
-        self.max_segments = self.max_segments.clamp(1, 32);
+        self.max_segments = self.max_segments.clamp(1, 48);
         self.max_creatures = self.max_creatures.clamp(10, 4000);
         self.species_threshold =
             sanitize_f32(self.species_threshold, d.species_threshold, 0.2, 6.0);

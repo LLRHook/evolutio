@@ -183,8 +183,21 @@ fn main() {
     }
 
     if summary_only {
+        let mut active_organs = 0_u32;
+        if s.mouth_frac > 0.0 {
+            active_organs += 1;
+        }
+        if s.tail_frac > 0.0 {
+            active_organs += 1;
+        }
+        if s.eye_frac > 0.0 {
+            active_organs += 1;
+        }
+        if s.spike_frac > 0.0 {
+            active_organs += 1;
+        }
         println!(
-            "seed={seed:>2} alive={} pop={:>3} range={:>3}..{:<3} avg={:>5.1} sp={:>2} (max {:>2}, ever {:>3}) gen={:>5.1} segs={:.2} spd={:.2} leaf={:>4.1}% mth={:>4.1}% tail={:>4.1}% eye={:>4.1}% spk={:>4.1}% shl={:>4.1}% str={:>4.1}% kills={:>5} first[mth={} tail={} used={} pred={} eye={}] ms/step={:.3}",
+            "seed={seed:>3} alive={} pop={:>4} range={:>3}..{:<4} avg={:>5.1} sp={:>2} (max {:>2}, ever {:>3}) gen={:>5.1} segs={:.2} ge3={:>4.1}% sz={:>4.1}x bond={:.2} spd={:.2} leaf={:>4.1}% mth={:>4.1}% tail={:>4.1}% eye={:>4.1}% spk={:>4.1}% shl={:>4.1}% str={:>4.1}% org={}/4 kills={:>5} first[mth={} tail={} used={} pred={} eye={}] ms/step={:.3}",
             if s.population > 0 { "yes" } else { "NO " },
             s.population,
             min_pop,
@@ -195,6 +208,9 @@ fn main() {
             s.total_species_ever,
             s.mean_generation,
             s.mean_segments,
+            s.frac_ge3_segs * 100.0,
+            s.size_span_ratio,
+            s.max_bond_ratio,
             s.mean_speed,
             s.leaf_frac * 100.0,
             s.mouth_frac * 100.0,
@@ -203,6 +219,7 @@ fn main() {
             s.spike_frac * 100.0,
             s.shell_frac * 100.0,
             s.store_frac * 100.0,
+            active_organs,
             s.total_kills,
             fmt_opt(m.first_mouth),
             fmt_opt(m.first_tail),
@@ -254,13 +271,16 @@ fn main() {
     }
 
     println!(
-        "\nSummary: pop={} (range {}..{}, avg {:.1}), species={} (ever {}), hash={:#018x}, {:.2}s ({:.3} ms/step)",
+        "\nSummary: pop={} (range {}..{}, avg {:.1}), species={} (ever {}), ge3={:.1}%, size_ratio={:.1}x, max_bond={:.2}, hash={:#018x}, {:.2}s ({:.3} ms/step)",
         s.population,
         min_pop,
         max_pop,
         avg_pop,
         s.living_species,
         s.total_species_ever,
+        s.frac_ge3_segs * 100.0,
+        s.size_span_ratio,
+        s.max_bond_ratio,
         world.state_hash(),
         elapsed,
         ms_per_step

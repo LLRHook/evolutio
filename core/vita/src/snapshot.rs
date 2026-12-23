@@ -15,7 +15,7 @@ use crate::species::{Ecology, MAX_STORED_SPECIES, Milestones, SpeciesRecord, Spe
 use crate::world::{Creature, ExportBuffers, Segment, World};
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"VITA";
-pub const SNAPSHOT_VERSION: u32 = 1;
+pub const SNAPSHOT_VERSION: u32 = 2;
 const MAX_SNAPSHOT_CREATURES: usize = 8192;
 const MAX_SNAPSHOT_SEGMENTS: usize = 64;
 
@@ -153,6 +153,11 @@ fn write_genome(w: &mut Writer, g: &Genome) {
         w.f32(s.muscle_gain);
         w.u8(u8::from(s.mirror));
         w.i8(s.mirror_phase);
+        w.u8(s.repeat);
+        w.f32(s.scale);
+        w.f32(s.bend);
+        w.u8(s.radial);
+        w.u8(u8::from(s.repeat_on));
     }
     w.u8(g.brain.hidden);
     w.f32_slice(&g.brain.leak);
@@ -163,7 +168,7 @@ fn write_genome(w: &mut Writer, g: &Genome) {
     w.f32_slice(&g.brain.out_bias);
 }
 
-fn read_genome(r: &mut Reader<'_>, max_segments: usize) -> Option<Genome> {
+fn read_genome(r: &mut Reader<'_>, max_segments: usize, version: u32) -> Option<Genome> {
     let hue = r.f32()?;
     let hue_shift = r.f32()?;
     let child_share = r.f32()?;
@@ -183,6 +188,11 @@ fn read_genome(r: &mut Reader<'_>, max_segments: usize) -> Option<Genome> {
         let muscle_gain = r.f32()?;
         let mirror = r.u8()? != 0;
         let mirror_phase = r.i8()?;
+        let (repeat, scale, bend, radial, repeat_on) = if version >= 2 {
+            (r.u8()?, r.f32()?, r.f32()?, r.u8()?, r.u8()? != 0)
+        } else {
+            (1, 0.85, 0.0, 1, false)
+        };
         segments.push(SegmentGene {
             parent,
             kind,
@@ -194,6 +204,11 @@ fn read_genome(r: &mut Reader<'_>, max_segments: usize) -> Option<Genome> {
             muscle_gain,
             mirror,
             mirror_phase,
+            repeat,
+            scale,
+            bend,
+            radial,
+            repeat_on,
         });
     }
     let hidden = r.u8()? as usize;
@@ -335,6 +350,7 @@ pub fn encode_snapshot(world: &World) -> Vec<u8> {
             w.f32(s.stiffness);
             w.u8(s.muscle_channel);
             w.f32(s.muscle_gain);
+            w.f32(s.flex);
             w.f32(s.hue_offset);
         }
     }
@@ -367,7 +383,7 @@ pub fn decode_snapshot(bytes: &[u8], laws_patch: Option<&str>) -> Option<World> 
         return None;
     }
     let version = r.u32()?;
-    if version != SNAPSHOT_VERSION {
+    if version != 1 && version != SNAPSHOT_VERSION {
         return None;
     }
 
@@ -440,7 +456,7 @@ pub fn decode_snapshot(bytes: &[u8], laws_patch: Option<&str>) -> Option<World> 
         let peak_population = r.u32()?;
         let name_bytes = r.bytes_bounded(64)?;
         let name = core::str::from_utf8(name_bytes).ok()?.to_string();
-        let founder = read_genome(&mut r, laws.max_segments as usize)?;
+        let founder = read_genome(&mut r, laws.max_segments as usize, version)?;
         species.push(SpeciesRecord {
             id,
             name,
@@ -480,7 +496,7 @@ pub fn decode_snapshot(bytes: &[u8], laws_patch: Option<&str>) -> Option<World> 
             1 => Some((r.u32()?, r.u32()?, r.u64()?)),
             _ => return None,
         };
-        let genome = read_genome(&mut r, laws.max_segments as usize)?;
+        let genome = read_genome(&mut r, laws.max_segments as usize, version)?;
         let hidden = r.f32_vec_exact(genome.brain.hidden as usize)?;
         let mut senses = [0.0_f32; BRAIN_INPUTS];
         for v in &mut senses {
@@ -521,6 +537,11 @@ pub fn decode_snapshot(bytes: &[u8], laws_patch: Option<&str>) -> Option<World> 
             let stiffness = r.f32()?.clamp(0.2, 3.0);
             let muscle_channel = r.u8()? % BRAIN_OUTPUTS as u8;
             let muscle_gain = r.f32()?.clamp(-2.0, 2.0);
+            let flex = if version >= 2 {
+                r.f32()?.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
             let hue_offset = r.f32()?.clamp(-1.0, 1.0);
             let mut seg = Segment {
                 parent,
@@ -538,6 +559,7 @@ pub fn decode_snapshot(bytes: &[u8], laws_patch: Option<&str>) -> Option<World> 
                 stiffness,
                 muscle_channel,
                 muscle_gain,
+                flex,
                 hue_offset,
                 mass: 1.0,
                 inertia: 2.0,

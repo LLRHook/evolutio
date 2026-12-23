@@ -5,7 +5,7 @@ Vita (`core/vita/`) is Evolutio's pure-Rust, deterministic, 2D soft-bodied evolu
 ## How life works
 
 - **Water & fields:** A 2D dish with three diffusing scalar fields (`light`, `nutrient`, `waste`) and a stirred fluid velocity field (`flowX`, `flowY`). Sunlight forms gently drifting bright oases; photosynthetic biomass self-shades local light, naturally bounding carrying capacity without a scripted fitness function.
-- **Soft bodies:** Each creature grows from a **body genome** (a tree of round segments with optional bilateral symmetry `mirror`, rest angles, spacing, stiffness, and muscle channels). There are eight segment kinds:
+- **Soft bodies:** Each creature grows from a **body genome** (a tree of round segments with optional bilateral symmetry `mirror`, radial symmetry `radial` (`3..8`), serial repetition with taper and curvature (`repeat` `1..8`, `scale`, `bend`), trunk-repeated limbs (`repeat_on`), rest angles, spacing, stiffness, and muscle channels). Momentum-conserving position constraints keep parent-child bond lengths tightly bounded even in high-speed collisions. There are eight segment kinds:
   - `body` (0): structural core with modest baseline photosynthesis (`body_leaf_factor`), allowing the 1-segment founding cell to survive and divide.
   - `leaf` (1): specialized photosynthetic frond harvesting energy from local shaded light and trace nutrients.
   - `mouth` (2): feeds on dissolved nutrient detritus and bites flesh from other creatures on contact.
@@ -15,7 +15,7 @@ Vita (`core/vita/`) is Evolutio's pure-Rust, deterministic, 2D soft-bodied evolu
   - `shell` (6): armored segment reducing incoming mouth and spike damage.
   - `store` (7): low-upkeep energy vacuole multiplying storage capacity (`store_capacity`).
 - **Recurrent brains:** Each creature carries a small leaky `tanh` recurrent neural network (`2..10` hidden neurons) mapping 14 normalized senses (bias, light and its forward/side gradients, nutrient and its forward/side gradients, own energy fraction, touch, forward speed, eye prey/angle/threat, waste) to 4 muscle channels. Recurrent loops allow central pattern generators (swimming oscillations) and sensorimotor reflexes to evolve without any "move forward" primitive.
-- **Thermodynamics & economy:** Light is the primary energy input. Upkeep scales with segment area, kind, brain size, muscle effort, local waste toxicity, and gentle senescence after `max_age`. Dead bodies return energy to the `nutrient` field (`corpse_return`) at dissipative efficiency.
+- **Thermodynamics & economy:** Light is the primary energy input. Upkeep scales with segment area, kind, gentle Kleiber-like allometry (letting fast small swimmers and slow large bodies coexist across 5:1+ size spans), brain size, muscle effort, local waste toxicity, and size-scaled senescence after `max_age`. Dead bodies return energy to the `nutrient` field (`corpse_return`) at dissipative efficiency.
 - **Species & events:** Offspring whose genetic distance from their parent species founder exceeds `species_threshold` found a new cladistic species with a stable, deterministic, pronounceable name and ancestry link.
 
 ## Laws (`genome/game/laws.json`)
@@ -87,7 +87,7 @@ Every law below can be set in `genome/game/laws.json` or patched live via `world
 | `repro_cooldown` | `20..4000` | Minimum steps between successive divisions of the same parent. |
 | `mutation_rate` | `0.0..1.0` | Probability scale of continuous parameter and brain-weight mutations per birth. |
 | `structural_mutation_rate` | `0.0..1.0` | Probability of adding, removing, or changing body segments or brain neurons per birth. |
-| `max_segments` | `1..32` | Maximum developed body segments allowed per creature. |
+| `max_segments` | `1..48` | Maximum developed body segments allowed per creature. |
 | `max_creatures` | `10..4000` | Hard safety-net population ceiling above the natural economic carrying capacity. |
 | `species_threshold` | `0.2..6.0` | Genetic distance required from a clade founder to establish a new species. |
 
@@ -100,7 +100,8 @@ const world = await Vita.create({ seed: 1, laws });
 world.step(1);
 world.time;                    // current simulation step
 world.laws(patch);             // read or patch laws live; returns clamped object
-world.segments;                // Float32Array: [x, y, radius, angle, kind, hue, energy, creatureIndex] * N
+world.segments;                // Float32Array: [x, y, radius, angle, kind, hue, energy, creatureIndex, parent, flex] * N
+                               // parent = parent segment index in this same view (-1 for root), flex = muscle now (-1..1)
 world.creatures;               // { count, id, species, x, y, vx, vy, energy, age, generation, firstSegment, segmentCount }
 world.field("light");          // { data: Float32Array, width, height } ("light"|"nutrient"|"waste"|"flowX"|"flowY")
 world.species();               // [{ id, name, parent, population, firstSeen, traits }]
@@ -121,7 +122,7 @@ All typed-array views (`world.segments`, `world.creatures.*`, `world.field(name)
 
 ## Snapshots & determinism
 
-- **Snapshot format:** Magic `VITA` + little-endian `u32` version (`1`) + complete simulation state (seed, step, Xoshiro256++ RNG state, clamped laws JSON, fields, milestones, species table, creatures, exact positions/velocities/brain states) + IEEE CRC-32 footer. Truncated, corrupted, or hostile snapshots return error handle `0` without trapping WebAssembly.
+- **Snapshot format:** Magic `VITA` + little-endian `u32` version (`2`; v1 snapshots remain readable) + complete simulation state (seed, step, Xoshiro256++ RNG state, clamped laws JSON, fields, milestones, species table, creatures, exact positions/velocities/flex/brain states) + IEEE CRC-32 footer. Truncated, corrupted, or hostile snapshots return error handle `0` without trapping WebAssembly.
 - **Bit-exact determinism:** Vita uses pure IEEE-754 `f32` arithmetic with custom polynomial `sin`/`cos`/`atan2`/`tanh` and `Xoshiro256++` (no platform `libm` transcendentals, no `HashMap` iteration). Native x86_64 and `wasm32` agree bit for bit for the same seed and laws.
 
 ## Headless tools

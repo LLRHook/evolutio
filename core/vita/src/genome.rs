@@ -1,9 +1,10 @@
-//! Body and brain genomes, developmental expansion, mutation, and genetic distance.
+//! Body and brain genomes, developmental expansion (bilateral mirror, radial symmetry,
+//! serial repetition with taper), mutation, and genetic distance.
 
 use serde::{Deserialize, Serialize};
 
 use crate::laws::Laws;
-use crate::math::{PI, Rng, sanitize_f32, wrap_angle};
+use crate::math::{PI, Rng, TAU, sanitize_f32, wrap_angle};
 
 pub const BRAIN_INPUTS: usize = 14;
 pub const BRAIN_OUTPUTS: usize = 4;
@@ -63,13 +64,13 @@ impl SegmentKind {
     pub fn upkeep_factor(self) -> f32 {
         match self {
             Self::Body => 0.85,
-            Self::Leaf => 1.05,
-            Self::Mouth => 1.10,
-            Self::Spike => 0.92,
-            Self::Tail => 0.28,
-            Self::Eye => 0.72,
-            Self::Shell => 0.85,
-            Self::Store => 0.35,
+            Self::Leaf => 0.98,
+            Self::Mouth => 1.08,
+            Self::Spike => 0.55,
+            Self::Tail => 0.20,
+            Self::Eye => 0.40,
+            Self::Shell => 0.78,
+            Self::Store => 0.30,
         }
     }
 
@@ -77,19 +78,29 @@ impl SegmentKind {
     pub fn density(self) -> f32 {
         match self {
             Self::Body => 1.0,
-            Self::Leaf => 0.85,
+            Self::Leaf => 0.82,
             Self::Mouth => 1.05,
-            Self::Spike => 1.2,
-            Self::Tail => 0.65,
-            Self::Eye => 0.8,
-            Self::Shell => 1.65,
-            Self::Store => 1.15,
+            Self::Spike => 1.15,
+            Self::Tail => 0.62,
+            Self::Eye => 0.75,
+            Self::Shell => 1.60,
+            Self::Store => 1.10,
         }
     }
 }
 
-/// One gene in the body blueprint. When `mirror` is true and `angle` is off-axis,
-/// development grows a symmetric bilateral twin across the parent's axis.
+fn default_one_u8() -> u8 {
+    1
+}
+fn default_scale() -> f32 {
+    0.85
+}
+
+/// One gene in the body blueprint.
+///
+/// Supports bilateral symmetry (`mirror`), radial symmetry (`radial >= 3`),
+/// serial repetition with taper (`repeat > 1`, `scale`, `bend`), and
+/// attaching limbs along every link of a repeated parent trunk (`repeat_on`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SegmentGene {
     pub parent: u8,
@@ -102,6 +113,16 @@ pub struct SegmentGene {
     pub muscle_gain: f32,
     pub mirror: bool,
     pub mirror_phase: i8,
+    #[serde(default = "default_one_u8")]
+    pub repeat: u8,
+    #[serde(default = "default_scale")]
+    pub scale: f32,
+    #[serde(default)]
+    pub bend: f32,
+    #[serde(default = "default_one_u8")]
+    pub radial: u8,
+    #[serde(default)]
+    pub repeat_on: bool,
 }
 
 impl SegmentGene {
@@ -110,16 +131,26 @@ impl SegmentGene {
             self.parent = 0;
             self.angle = 0.0;
             self.mirror = false;
+            self.radial = 1;
+            self.repeat_on = false;
         } else {
             self.parent = (self.parent as usize).min(index - 1) as u8;
             self.angle = wrap_angle(sanitize_f32(self.angle, 0.0, -PI, PI));
+            self.radial = if self.radial >= 3 {
+                self.radial.clamp(3, 8)
+            } else {
+                1
+            };
         }
-        self.radius = sanitize_f32(self.radius, 6.0, 3.4, 16.0);
-        self.spacing = sanitize_f32(self.spacing, 0.78, 0.52, 1.08);
-        self.stiffness = sanitize_f32(self.stiffness, 1.0, 0.3, 2.2);
+        self.radius = sanitize_f32(self.radius, 6.0, 2.2, 20.0);
+        self.spacing = sanitize_f32(self.spacing, 0.78, 0.52, 0.98);
+        self.stiffness = sanitize_f32(self.stiffness, 1.0, 0.35, 2.2);
         self.muscle_channel %= BRAIN_OUTPUTS as u8;
         self.muscle_gain = sanitize_f32(self.muscle_gain, 0.4, -1.2, 1.2);
         self.mirror_phase = if self.mirror_phase < 0 { -1 } else { 1 };
+        self.repeat = self.repeat.clamp(1, 8);
+        self.scale = sanitize_f32(self.scale, 0.85, 0.58, 1.12);
+        self.bend = sanitize_f32(self.bend, 0.0, -0.55, 0.55);
     }
 }
 
@@ -142,7 +173,7 @@ pub struct BodyPlanSegment {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrainGenome {
     pub hidden: u8,
-    /// Leak rates in [0.06, 0.95] per hidden neuron.
+    /// Leak rates in [0.05, 0.95] per hidden neuron.
     pub leak: Vec<f32>,
     /// Biases per hidden neuron.
     pub bias: Vec<f32>,
@@ -204,20 +235,20 @@ impl BrainGenome {
     pub fn mutate(&mut self, rng: &mut Rng, rate: f32, structural_rate: f32) {
         let r = rate.clamp(0.0, 1.0);
         if r > 0.0 {
-            let p_weight = (r * 0.45).min(0.8);
+            let p_weight = (r * 0.48).min(0.85);
             for v in &mut self.w_in {
                 if rng.chance(p_weight) {
-                    *v = (*v + rng.normal_f32() * 0.55).clamp(-4.0, 4.0);
+                    *v = (*v + rng.normal_f32() * 0.58).clamp(-4.0, 4.0);
                 }
             }
             for v in &mut self.w_rec {
                 if rng.chance(p_weight * 1.25) {
-                    *v = (*v + rng.normal_f32() * 0.72).clamp(-4.0, 4.0);
+                    *v = (*v + rng.normal_f32() * 0.74).clamp(-4.0, 4.0);
                 }
             }
             for v in &mut self.w_out {
                 if rng.chance(p_weight * 1.2) {
-                    *v = (*v + rng.normal_f32() * 0.62).clamp(-4.0, 4.0);
+                    *v = (*v + rng.normal_f32() * 0.65).clamp(-4.0, 4.0);
                 }
             }
             for v in &mut self.bias {
@@ -237,9 +268,9 @@ impl BrainGenome {
             }
         }
 
-        if structural_rate > 0.0 && rng.chance(structural_rate * 0.35) {
+        if structural_rate > 0.0 && rng.chance(structural_rate * 0.30) {
             let h = self.hidden as usize;
-            if h < MAX_HIDDEN && (h <= MIN_HIDDEN || rng.chance(0.6)) {
+            if h < MAX_HIDDEN && (h <= MIN_HIDDEN || rng.chance(0.58)) {
                 self.add_neuron(rng);
             } else if h > MIN_HIDDEN {
                 self.remove_neuron(rng);
@@ -341,24 +372,29 @@ impl Genome {
             segments: vec![SegmentGene {
                 parent: 0,
                 kind: SegmentKind::Body,
-                radius: 7.2,
+                radius: 7.0,
                 angle: 0.0,
-                spacing: 0.80,
+                spacing: 0.78,
                 stiffness: 1.0,
                 muscle_channel: 0,
                 muscle_gain: 0.5,
                 mirror: false,
                 mirror_phase: 1,
+                repeat: 1,
+                scale: 0.85,
+                bend: 0.0,
+                radial: 1,
+                repeat_on: false,
             }],
             brain: BrainGenome::minimal(),
-            hue: 0.44, // pale mint family in Rheinberg wine illumination
+            hue: 0.44,
             hue_shift: 0.03,
             child_share: 0.45,
         }
     }
 
     pub fn sanitize(&mut self, max_segments: usize) {
-        let cap = max_segments.clamp(1, 32);
+        let cap = max_segments.clamp(1, 48);
         if self.segments.is_empty() {
             self.segments.push(Self::first_cell().segments[0].clone());
         }
@@ -375,23 +411,85 @@ impl Genome {
         self.child_share = sanitize_f32(self.child_share, 0.45, 0.28, 0.62);
     }
 
-    /// Develop the body genome into concrete segments, expanding bilateral mirrors
-    /// and respecting `max_segments`.
+    /// Develop the body genome into concrete segments, expanding serial repetition
+    /// (`repeat`, `scale`, `bend`), bilateral symmetry (`mirror`), radial symmetry
+    /// (`radial`), and trunk-repeated limbs (`repeat_on`).
     pub fn develop(&self, max_segments: usize) -> Vec<BodyPlanSegment> {
-        let cap = max_segments.clamp(1, 32);
-        let mut out: Vec<BodyPlanSegment> = Vec::with_capacity(cap.min(self.segments.len() * 2));
-        // Map gene index -> (primary_plan_index, optional_mirror_plan_index)
-        let mut gene_map: Vec<(usize, Option<usize>)> = Vec::with_capacity(self.segments.len());
+        let cap = max_segments.clamp(1, 48);
+        let mut out: Vec<BodyPlanSegment> = Vec::with_capacity(cap.min(self.segments.len() * 4));
+        // For each gene: list of (plan_index, mirror_sign: +1 or -1)
+        let mut gene_nodes: Vec<Vec<(usize, i8)>> = Vec::with_capacity(self.segments.len());
+
+        let push_chain = |out: &mut Vec<BodyPlanSegment>,
+                          nodes: &mut Vec<(usize, i8)>,
+                          parent_idx: i16,
+                          base_r: f32,
+                          start_angle: f32,
+                          g: &SegmentGene,
+                          sign: i8,
+                          hue_shift: f32| {
+            let mut cur_parent = parent_idx;
+            let mut cur_r = base_r.clamp(1.6, 20.0);
+            let reps = g.repeat.clamp(1, 8) as usize;
+            let base_gain = if sign < 0 {
+                g.muscle_gain * (g.mirror_phase as f32)
+            } else {
+                g.muscle_gain
+            };
+
+            for k in 0..reps {
+                if out.len() >= cap {
+                    break;
+                }
+                let p_depth = if cur_parent >= 0 {
+                    out[cur_parent as usize].depth
+                } else {
+                    0
+                };
+                let depth = if cur_parent < 0 {
+                    0
+                } else {
+                    p_depth.saturating_add(1)
+                };
+                let ang = if k == 0 {
+                    start_angle
+                } else {
+                    wrap_angle(g.bend * (sign as f32))
+                };
+                // Phase-shift muscle channel along a repeated chain so traveling waves emerge naturally.
+                let ch = ((g.muscle_channel as usize + k) % BRAIN_OUTPUTS) as u8;
+                let idx = out.len();
+                out.push(BodyPlanSegment {
+                    parent: cur_parent,
+                    kind: g.kind,
+                    radius: cur_r,
+                    rest_angle: ang,
+                    spacing: g.spacing,
+                    stiffness: g.stiffness,
+                    muscle_channel: ch,
+                    muscle_gain: base_gain,
+                    hue_offset: hue_shift * (depth as f32),
+                    depth,
+                });
+                nodes.push((idx, sign));
+                cur_parent = idx as i16;
+                cur_r = (cur_r * g.scale).clamp(1.6, 20.0);
+            }
+        };
 
         for (gi, g) in self.segments.iter().enumerate() {
+            let mut nodes = Vec::new();
             if out.len() >= cap {
-                break;
+                gene_nodes.push(nodes);
+                continue;
             }
             if gi == 0 {
+                // Root gene can itself repeat into an articulated spine/worm!
+                let idx0 = out.len();
                 out.push(BodyPlanSegment {
                     parent: -1,
                     kind: g.kind,
-                    radius: g.radius,
+                    radius: g.radius.clamp(2.2, 20.0),
                     rest_angle: 0.0,
                     spacing: g.spacing,
                     stiffness: g.stiffness,
@@ -400,67 +498,151 @@ impl Genome {
                     hue_offset: 0.0,
                     depth: 0,
                 });
-                gene_map.push((0, None));
+                nodes.push((idx0, 1));
+                let reps = g.repeat.clamp(1, 8) as usize;
+                let mut cur_parent = idx0 as i16;
+                let mut cur_r = (g.radius * g.scale).clamp(1.6, 20.0);
+                for k in 1..reps {
+                    if out.len() >= cap {
+                        break;
+                    }
+                    let ang = if k == 1 {
+                        wrap_angle(PI + g.bend)
+                    } else {
+                        wrap_angle(g.bend)
+                    };
+                    let ch = ((g.muscle_channel as usize + k) % BRAIN_OUTPUTS) as u8;
+                    let idx = out.len();
+                    out.push(BodyPlanSegment {
+                        parent: cur_parent,
+                        kind: g.kind,
+                        radius: cur_r,
+                        rest_angle: ang,
+                        spacing: g.spacing,
+                        stiffness: g.stiffness,
+                        muscle_channel: ch,
+                        muscle_gain: g.muscle_gain,
+                        hue_offset: self.hue_shift * (k as f32),
+                        depth: k as u8,
+                    });
+                    nodes.push((idx, 1));
+                    cur_parent = idx as i16;
+                    cur_r = (cur_r * g.scale).clamp(1.6, 20.0);
+                }
+                gene_nodes.push(nodes);
                 continue;
             }
 
-            let p_gene = (g.parent as usize).min(gene_map.len().saturating_sub(1));
-            let (p_primary, p_mirror) = gene_map[p_gene];
-            let p_depth = out[p_primary].depth;
-            let depth = p_depth.saturating_add(1);
-            let hue_offset = self.hue_shift * (depth as f32);
+            let p_gene = (g.parent as usize).min(gene_nodes.len().saturating_sub(1));
+            let parent_list = &gene_nodes[p_gene];
+            if parent_list.is_empty() {
+                gene_nodes.push(nodes);
+                continue;
+            }
+            let base_parent_r = out[parent_list[0].0].radius.max(1.0);
 
-            let primary_idx = out.len();
-            out.push(BodyPlanSegment {
-                parent: p_primary as i16,
-                kind: g.kind,
-                radius: g.radius,
-                rest_angle: g.angle,
-                spacing: g.spacing,
-                stiffness: g.stiffness,
-                muscle_channel: g.muscle_channel,
-                muscle_gain: g.muscle_gain,
-                hue_offset,
-                depth,
-            });
-
-            let mut mirror_idx = None;
-            if let Some(pm) = p_mirror {
-                // Parent was mirrored: grow mirrored branch on the twin parent too!
-                if out.len() < cap {
-                    mirror_idx = Some(out.len());
-                    out.push(BodyPlanSegment {
-                        parent: pm as i16,
-                        kind: g.kind,
-                        radius: g.radius,
-                        rest_angle: -g.angle,
-                        spacing: g.spacing,
-                        stiffness: g.stiffness,
-                        muscle_channel: g.muscle_channel,
-                        muscle_gain: g.muscle_gain * (g.mirror_phase as f32),
-                        hue_offset,
-                        depth,
-                    });
+            // Choose which parent instances this gene attaches to:
+            // - `repeat_on`: attach along every link of a repeated parent trunk (centipede/fish ribs!)
+            // - otherwise: if parent is bilaterally mirrored, attach to both mirrors;
+            //   if parent is a chain and this gene extends axially (tail/chain), attach to its tip;
+            //   else attach to parent's primary node.
+            let mut targets: Vec<(usize, i8)> = Vec::new();
+            let parent_has_mirror = parent_list.iter().any(|&(_, s)| s < 0);
+            if g.repeat_on && parent_list.len() > 1 {
+                // Attach to every link (skipping tip if very long so limbs stay balanced)
+                for &t in parent_list {
+                    targets.push(t);
                 }
-            } else if g.mirror && g.angle.abs() > 0.12 && (PI - g.angle.abs()) > 0.12 {
-                // Bilateral pair on an axial parent
-                if out.len() < cap {
-                    mirror_idx = Some(out.len());
-                    out.push(BodyPlanSegment {
-                        parent: p_primary as i16,
-                        kind: g.kind,
-                        radius: g.radius,
-                        rest_angle: -g.angle,
-                        spacing: g.spacing,
-                        stiffness: g.stiffness,
-                        muscle_channel: g.muscle_channel,
-                        muscle_gain: g.muscle_gain * (g.mirror_phase as f32),
-                        hue_offset,
-                        depth,
-                    });
+            } else if parent_has_mirror {
+                // Attach to the first +1 and first -1 (or last of each mirrored branch)
+                let last_pos = parent_list.iter().rfind(|&&(_, s)| s > 0).copied();
+                let last_neg = parent_list.iter().rfind(|&&(_, s)| s < 0).copied();
+                if let Some(t) = last_pos {
+                    targets.push(t);
+                }
+                if let Some(t) = last_neg {
+                    targets.push(t);
+                }
+            } else if parent_list.len() > 1 && (g.kind == SegmentKind::Tail || g.angle.abs() > 2.4)
+            {
+                // Attach tail/rear extension at the tip of the parent trunk
+                targets.push(*parent_list.last().unwrap());
+            } else {
+                targets.push(parent_list[0]);
+            }
+
+            for (p_idx, p_sign) in targets {
+                if out.len() >= cap {
+                    break;
+                }
+                let p_r = out[p_idx].radius;
+                let r_scale = if g.repeat_on {
+                    (p_r / base_parent_r).clamp(0.45, 1.4)
+                } else {
+                    1.0
+                };
+                let eff_r = g.radius * r_scale;
+
+                if g.radial >= 3 && !parent_has_mirror && !g.repeat_on {
+                    // Radial symmetry (rosettes, blooms, spiny urchins, starfish)
+                    let m = g.radial as usize;
+                    for j in 0..m {
+                        if out.len() >= cap {
+                            break;
+                        }
+                        let a = wrap_angle(g.angle + (j as f32) * (TAU / m as f32));
+                        push_chain(
+                            &mut out,
+                            &mut nodes,
+                            p_idx as i16,
+                            eff_r,
+                            a,
+                            g,
+                            1,
+                            self.hue_shift,
+                        );
+                    }
+                } else if !parent_has_mirror
+                    && g.mirror
+                    && g.angle.abs() > 0.14
+                    && (PI - g.angle.abs()) > 0.14
+                {
+                    // Bilateral symmetric pair
+                    push_chain(
+                        &mut out,
+                        &mut nodes,
+                        p_idx as i16,
+                        eff_r,
+                        g.angle,
+                        g,
+                        1,
+                        self.hue_shift,
+                    );
+                    push_chain(
+                        &mut out,
+                        &mut nodes,
+                        p_idx as i16,
+                        eff_r,
+                        -g.angle,
+                        g,
+                        -1,
+                        self.hue_shift,
+                    );
+                } else {
+                    let a = wrap_angle(g.angle * (p_sign as f32));
+                    push_chain(
+                        &mut out,
+                        &mut nodes,
+                        p_idx as i16,
+                        eff_r,
+                        a,
+                        g,
+                        p_sign,
+                        self.hue_shift,
+                    );
                 }
             }
-            gene_map.push((primary_idx, mirror_idx));
+            gene_nodes.push(nodes);
         }
 
         if out.is_empty() {
@@ -469,7 +651,7 @@ impl Genome {
                 kind: SegmentKind::Body,
                 radius: 7.0,
                 rest_angle: 0.0,
-                spacing: 0.8,
+                spacing: 0.78,
                 stiffness: 1.0,
                 muscle_channel: 0,
                 muscle_gain: 0.5,
@@ -480,118 +662,195 @@ impl Genome {
         out
     }
 
-    /// Produce a mutated offspring genome.
+    /// Produce a mutated offspring genome with rich developmental variation.
     pub fn mutate(&self, rng: &mut Rng, laws: &Laws) -> Self {
         let mut child = self.clone();
         let r = laws.mutation_rate;
         let sr = laws.structural_mutation_rate;
 
         // Global traits
-        if rng.chance(r * 0.7) {
-            child.hue = (child.hue + rng.normal_f32() * 0.035).rem_euclid(1.0);
+        if rng.chance(r * 0.75) {
+            child.hue = (child.hue + rng.normal_f32() * 0.04).rem_euclid(1.0);
         }
-        if rng.chance(r * 0.4) {
-            child.hue_shift = (child.hue_shift + rng.normal_f32() * 0.015).clamp(-0.18, 0.18);
+        if rng.chance(r * 0.45) {
+            child.hue_shift = (child.hue_shift + rng.normal_f32() * 0.018).clamp(-0.18, 0.18);
         }
-        if rng.chance(r * 0.4) {
+        if rng.chance(r * 0.40) {
             child.child_share = (child.child_share + rng.normal_f32() * 0.03).clamp(0.28, 0.62);
+        }
+
+        // Occasional whole-body allometric scaling (enables dwarf & giant clades to diverge)
+        if r > 0.0 && rng.chance(r * 0.24) {
+            let factor = if rng.chance(0.5) {
+                rng.range_f32(1.14, 1.36)
+            } else {
+                rng.range_f32(0.72, 0.88)
+            };
+            for g in &mut child.segments {
+                g.radius = (g.radius * factor).clamp(2.2, 20.0);
+            }
         }
 
         // Per-segment parameter mutations
         for i in 0..child.segments.len() {
             let g = &mut child.segments[i];
-            if rng.chance(r * 0.6) {
-                g.radius = (g.radius + rng.normal_f32() * 0.75).clamp(3.4, 16.0);
+            if rng.chance(r * 0.65) {
+                g.radius = (g.radius + rng.normal_f32() * 1.05).clamp(2.2, 20.0);
             }
             if i > 0 && rng.chance(r * 0.55) {
-                g.angle = wrap_angle(g.angle + rng.normal_f32() * 0.25);
+                g.angle = wrap_angle(g.angle + rng.normal_f32() * 0.28);
             }
             if rng.chance(r * 0.35) {
-                g.spacing = (g.spacing + rng.normal_f32() * 0.06).clamp(0.52, 1.08);
+                g.spacing = (g.spacing + rng.normal_f32() * 0.06).clamp(0.52, 0.98);
             }
             if rng.chance(r * 0.35) {
-                g.stiffness = (g.stiffness + rng.normal_f32() * 0.15).clamp(0.3, 2.2);
+                g.stiffness = (g.stiffness + rng.normal_f32() * 0.15).clamp(0.35, 2.2);
             }
-            if rng.chance(r * 0.5) {
-                g.muscle_gain = (g.muscle_gain + rng.normal_f32() * 0.22).clamp(-1.2, 1.2);
+            if rng.chance(r * 0.50) {
+                g.muscle_gain = (g.muscle_gain + rng.normal_f32() * 0.25).clamp(-1.2, 1.2);
             }
-            if rng.chance(r * 0.15) {
+            if rng.chance(r * 0.18) {
                 g.muscle_channel = (rng.next_u32() % BRAIN_OUTPUTS as u32) as u8;
             }
-            if i > 0 && rng.chance(r * 0.12) {
+            if rng.chance(r * 0.35) {
+                g.scale = (g.scale + rng.normal_f32() * 0.07).clamp(0.58, 1.12);
+            }
+            if rng.chance(r * 0.30) {
+                g.bend = (g.bend + rng.normal_f32() * 0.09).clamp(-0.55, 0.55);
+            }
+            if i > 0 && rng.chance(r * 0.14) {
                 g.mirror = !g.mirror;
             }
-            if i > 0 && rng.chance(r * 0.12) {
+            if i > 0 && rng.chance(r * 0.14) {
                 g.mirror_phase = -g.mirror_phase;
             }
         }
 
-        // Structural body mutations
+        // Structural & developmental body mutations
         if sr > 0.0 && rng.chance(sr) {
             let max_seg = laws.max_segments as usize;
             let current_expanded = child.develop(max_seg).len();
             let roll = rng.next_f32();
-            if roll < 0.52 && current_expanded < max_seg && child.segments.len() < max_seg {
-                // Add a new segment (often tapered or bilaterally symmetric)
+
+            if roll < 0.44 && current_expanded < max_seg && child.segments.len() < max_seg {
+                // Add a new segment or developmental motif (chain, bilateral pair, radial ring, or trunk limbs)
                 let parent = rng.usize_below(child.segments.len());
                 let parent_r = child.segments[parent].radius;
-                let parent_kind = child.segments[parent].kind;
-                let extending_tail = parent_kind == SegmentKind::Tail && rng.chance(0.65);
-                let kind = if extending_tail {
-                    SegmentKind::Tail
-                } else {
-                    SegmentKind::random(rng)
-                };
-                let axial = extending_tail || rng.chance(0.45);
-                let angle = if extending_tail {
-                    0.0
-                } else if axial {
-                    if kind == SegmentKind::Tail {
-                        PI
-                    } else if matches!(
-                        kind,
-                        SegmentKind::Mouth | SegmentKind::Eye | SegmentKind::Spike
-                    ) {
-                        0.0
-                    } else if rng.chance(0.55) {
-                        PI
+                let parent_rep = child.segments[parent].repeat;
+                let kind = SegmentKind::random(rng);
+
+                let motif = rng.next_f32();
+                let (angle, mirror, repeat, scale, radial, repeat_on) =
+                    if parent_rep >= 2 && motif < 0.35 {
+                        // Repeated bilateral limbs/fins/leaves along a segmented trunk
+                        let a = rng.range_f32(0.75, 2.15);
+                        (a, true, 1, 0.85, 1, true)
+                    } else if motif < 0.55 {
+                        // Tapered serial chain (long worm trunk or articulated fish tail)
+                        let a = if kind == SegmentKind::Tail || rng.chance(0.65) {
+                            PI
+                        } else {
+                            0.0
+                        };
+                        let rep = (2 + rng.usize_below(4)) as u8;
+                        let sc = rng.range_f32(0.72, 0.90);
+                        (a, false, rep, sc, 1, false)
+                    } else if motif < 0.72 {
+                        // Radial symmetry (rosette bloom, sea-anemone, spiny urchin)
+                        let rad = (3 + rng.usize_below(5)) as u8; // 3..=7
+                        let rep = if rad <= 4 && rng.chance(0.35) { 2 } else { 1 };
+                        (
+                            rng.range_f32(-PI, PI),
+                            false,
+                            rep,
+                            rng.range_f32(0.70, 0.90),
+                            rad,
+                            false,
+                        )
                     } else {
-                        0.0
-                    }
-                } else {
-                    rng.range_f32(0.35, 2.55) * if rng.chance(0.5) { 1.0 } else { -1.0 }
-                };
-                // Natural developmental tapering: child tends to be slightly smaller than parent
+                        // Axial organ (head mouth/eye/spike or rear tail) or bilateral pair
+                        let axial = rng.chance(0.45);
+                        let a = if axial {
+                            if kind == SegmentKind::Tail {
+                                PI
+                            } else if matches!(
+                                kind,
+                                SegmentKind::Mouth | SegmentKind::Eye | SegmentKind::Spike
+                            ) {
+                                0.0
+                            } else if rng.chance(0.55) {
+                                PI
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            rng.range_f32(0.35, 2.55) * if rng.chance(0.5) { 1.0 } else { -1.0 }
+                        };
+                        let mir = !axial && rng.chance(0.80);
+                        (a, mir, 1, 0.85, 1, false)
+                    };
+
                 let taper = match kind {
-                    SegmentKind::Tail => rng.range_f32(0.62, 0.84),
-                    SegmentKind::Eye => rng.range_f32(0.45, 0.65),
-                    SegmentKind::Spike => rng.range_f32(0.50, 0.75),
-                    _ => rng.range_f32(0.68, 1.05),
+                    SegmentKind::Tail => rng.range_f32(0.55, 0.82),
+                    SegmentKind::Eye => rng.range_f32(0.38, 0.62),
+                    SegmentKind::Spike => rng.range_f32(0.42, 0.72),
+                    _ => rng.range_f32(0.58, 1.08),
                 };
-                let radius = (parent_r * taper).clamp(3.4, 14.5);
-                let mirror = !axial && rng.chance(0.78);
+                let radius = (parent_r * taper).clamp(2.2, 18.0);
                 let mirror_phase = if rng.chance(0.5) { 1 } else { -1 };
                 child.segments.push(SegmentGene {
                     parent: parent as u8,
                     kind,
                     radius,
                     angle,
-                    spacing: rng.range_f32(0.68, 0.90),
+                    spacing: rng.range_f32(0.66, 0.88),
                     stiffness: rng.range_f32(0.7, 1.4),
                     muscle_channel: (rng.next_u32() % BRAIN_OUTPUTS as u32) as u8,
                     muscle_gain: rng.range_f32(-0.95, 0.95),
                     mirror,
                     mirror_phase,
+                    repeat,
+                    scale,
+                    bend: if repeat > 1 {
+                        rng.range_f32(-0.18, 0.18)
+                    } else {
+                        0.0
+                    },
+                    radial,
+                    repeat_on,
                 });
-            } else if roll < 0.76 && child.segments.len() > 1 {
-                // Change an existing non-root segment's kind (or occasionally root)
+            } else if roll < 0.68 {
+                // Mutate developmental repeat / radial / repeat_on on an existing gene
+                let idx = rng.usize_below(child.segments.len());
+                let g = &mut child.segments[idx];
+                let droll = rng.next_f32();
+                if droll < 0.55 {
+                    if g.repeat < 8 && (g.repeat == 1 || rng.chance(0.55)) {
+                        g.repeat += 1;
+                    } else if g.repeat > 1 {
+                        g.repeat -= 1;
+                    }
+                } else if droll < 0.82 && idx > 0 {
+                    if g.radial == 1 {
+                        g.radial = (3 + rng.usize_below(5)) as u8;
+                    } else if rng.chance(0.45) {
+                        g.radial = 1;
+                    } else {
+                        g.radial = (g.radial as i32 + if rng.chance(0.5) { 1 } else { -1 })
+                            .clamp(3, 8) as u8;
+                    }
+                } else if idx > 0 {
+                    g.repeat_on = !g.repeat_on;
+                }
+            } else if roll < 0.84 && child.segments.len() > 1 {
+                // Change an existing segment's kind
                 let idx = if rng.chance(0.85) {
                     1 + rng.usize_below(child.segments.len() - 1)
                 } else {
                     0
                 };
                 child.segments[idx].kind = SegmentKind::random(rng);
-            } else if roll < 0.90 && child.segments.len() > 1 {
+            } else if child.segments.len() > 1 {
                 // Remove a leaf gene in the gene tree
                 let mut has_child = vec![false; child.segments.len()];
                 for g in child.segments.iter().skip(1) {
@@ -614,34 +873,6 @@ impl Genome {
                         }
                         g.sanitize(idx);
                     }
-                }
-            } else if child.segments.len() == 1 {
-                // Single cell: occasionally mutate into a leaf or add a segment
-                if rng.chance(0.65) {
-                    let kind = SegmentKind::random(rng);
-                    let angle = if kind == SegmentKind::Tail {
-                        PI
-                    } else if matches!(
-                        kind,
-                        SegmentKind::Mouth | SegmentKind::Eye | SegmentKind::Spike
-                    ) {
-                        0.0
-                    } else {
-                        rng.range_f32(-PI, PI)
-                    };
-                    child.segments.push(SegmentGene {
-                        parent: 0,
-                        kind,
-                        radius: (child.segments[0].radius * rng.range_f32(0.55, 0.9))
-                            .clamp(2.8, 12.0),
-                        angle,
-                        spacing: rng.range_f32(0.70, 0.90),
-                        stiffness: 1.0,
-                        muscle_channel: 0,
-                        muscle_gain: rng.range_f32(-0.8, 0.8),
-                        mirror: angle.abs() > 0.25 && (PI - angle.abs()) > 0.25 && rng.chance(0.75),
-                        mirror_phase: if rng.chance(0.5) { 1 } else { -1 },
-                    });
                 }
             }
         }
@@ -671,7 +902,6 @@ impl Genome {
             area_b += ar;
         }
 
-        // Composition distance
         let mut comp_d = 0.0_f32;
         for k in 0..SegmentKind::COUNT {
             let fa = if area_a > 0.0 {
@@ -687,16 +917,35 @@ impl Genome {
             comp_d += (fa - fb).abs();
         }
 
-        // Segment count & size distance
-        let count_d = (a.len() as f32 - b.len() as f32).abs() * 0.22;
-        let size_d = (area_a.sqrt() - area_b.sqrt()).abs() * 0.045;
+        let count_d = (a.len() as f32 - b.len() as f32).abs() * 0.16;
+        let size_d = (area_a.sqrt() - area_b.sqrt()).abs() * 0.04;
 
-        // Symmetry / geometry difference
         let sym_a = self.segments.iter().filter(|g| g.mirror).count() as f32;
         let sym_b = other.segments.iter().filter(|g| g.mirror).count() as f32;
-        let sym_d = (sym_a - sym_b).abs() * 0.12;
+        let rad_a = self
+            .segments
+            .iter()
+            .map(|g| g.radial.saturating_sub(1) as f32)
+            .sum::<f32>();
+        let rad_b = other
+            .segments
+            .iter()
+            .map(|g| g.radial.saturating_sub(1) as f32)
+            .sum::<f32>();
+        let rep_a = self
+            .segments
+            .iter()
+            .map(|g| g.repeat.saturating_sub(1) as f32)
+            .sum::<f32>();
+        let rep_b = other
+            .segments
+            .iter()
+            .map(|g| g.repeat.saturating_sub(1) as f32)
+            .sum::<f32>();
+        let plan_d = (sym_a - sym_b).abs() * 0.10
+            + (rad_a - rad_b).abs() * 0.12
+            + (rep_a - rep_b).abs() * 0.08;
 
-        // Brain weight distance (normalized)
         let n_in = self.brain.w_in.len().min(other.brain.w_in.len());
         let mut bw = 0.0_f32;
         for i in 0..n_in {
@@ -707,16 +956,15 @@ impl Genome {
             bw += (self.brain.w_out[i] - other.brain.w_out[i]).abs();
         }
         let brain_d = if n_in + n_out > 0 {
-            bw / ((n_in + n_out) as f32) * 0.45
+            bw / ((n_in + n_out) as f32) * 0.40
         } else {
             0.0
-        } + (self.brain.hidden as f32 - other.brain.hidden as f32).abs() * 0.12;
+        } + (self.brain.hidden as f32 - other.brain.hidden as f32).abs() * 0.10;
 
-        // Small circular hue distance
         let dh = (self.hue - other.hue).abs();
-        let hue_d = dh.min(1.0 - dh) * 0.35;
+        let hue_d = dh.min(1.0 - dh) * 0.30;
 
-        comp_d * 1.15 + count_d + size_d + sym_d + brain_d + hue_d
+        comp_d * 1.15 + count_d + size_d + plan_d + brain_d + hue_d
     }
 
     /// Parse a genome from untrusted JSON, sanitizing every field.
@@ -734,7 +982,7 @@ mod tests {
     #[test]
     fn first_cell_is_single_body_segment() {
         let g = Genome::first_cell();
-        let plan = g.develop(16);
+        let plan = g.develop(28);
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].kind, SegmentKind::Body);
     }
@@ -753,11 +1001,66 @@ mod tests {
             muscle_gain: 0.4,
             mirror: true,
             mirror_phase: -1,
+            repeat: 1,
+            scale: 0.85,
+            bend: 0.0,
+            radial: 1,
+            repeat_on: false,
         });
-        let plan = g.develop(16);
+        let plan = g.develop(28);
         assert_eq!(plan.len(), 3);
         assert!((plan[1].rest_angle + plan[2].rest_angle).abs() < 1e-6);
         assert!((plan[1].muscle_gain + plan[2].muscle_gain).abs() < 1e-6);
+    }
+
+    #[test]
+    fn serial_repeat_and_radial_and_trunk_limbs_develop_cleanly() {
+        // Tapered worm trunk (4 segments) with repeated bilateral limbs along every trunk link
+        let mut g = Genome::first_cell();
+        g.segments[0].repeat = 4;
+        g.segments[0].scale = 0.82;
+        g.segments.push(SegmentGene {
+            parent: 0,
+            kind: SegmentKind::Leaf,
+            radius: 4.5,
+            angle: 1.4,
+            spacing: 0.78,
+            stiffness: 1.0,
+            muscle_channel: 0,
+            muscle_gain: 0.4,
+            mirror: true,
+            mirror_phase: -1,
+            repeat: 1,
+            scale: 0.85,
+            bend: 0.0,
+            radial: 1,
+            repeat_on: true,
+        });
+        let plan = g.develop(28);
+        assert_eq!(plan.len(), 4 + 8);
+        assert!(plan[3].radius < plan[0].radius * 0.65);
+
+        // Radial spiny urchin (1 core + 6 radial spikes)
+        let mut u = Genome::first_cell();
+        u.segments.push(SegmentGene {
+            parent: 0,
+            kind: SegmentKind::Spike,
+            radius: 4.0,
+            angle: 0.0,
+            spacing: 0.75,
+            stiffness: 1.0,
+            muscle_channel: 0,
+            muscle_gain: 0.2,
+            mirror: false,
+            mirror_phase: 1,
+            repeat: 1,
+            scale: 0.85,
+            bend: 0.0,
+            radial: 6,
+            repeat_on: false,
+        });
+        let uplan = u.develop(28);
+        assert_eq!(uplan.len(), 7);
     }
 
     #[test]

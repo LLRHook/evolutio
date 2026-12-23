@@ -98,6 +98,9 @@ pub fn step_creature_physics(
     let mut tail_effort = 0.0_f32;
     let mut bend_sum = 0.0_f32;
     let mut bend_cnt = 0.0_f32;
+    if !c.segs.is_empty() {
+        c.segs[0].flex = 0.0;
+    }
 
     // 1. Internal joint constraints and angular muscles (exact Newton 3rd law).
     for i in 1..n {
@@ -190,6 +193,7 @@ pub fn step_creature_physics(
         c.segs[p].torque -= tau_align;
 
         let effort = m_cmd.abs();
+        c.segs[i].flex = m_cmd.clamp(-1.0, 1.0);
         muscle_work += effort * (0.3 + f_tan.abs() * 0.25);
         let joint_bend = wrap_angle(bond_angle - (p_angle + rest_angle));
         if kind == SegmentKind::Tail {
@@ -214,12 +218,6 @@ pub fn step_creature_physics(
     let w = laws.world_width;
     let h = laws.world_height;
     let temp = laws.temperature;
-
-    let mut sum_m = 0.0_f32;
-    let mut sum_x = 0.0_f32;
-    let mut sum_y = 0.0_f32;
-    let mut sum_vx = 0.0_f32;
-    let mut sum_vy = 0.0_f32;
 
     for s in &mut c.segs {
         let (wx, wy) = fields.sample_flow(s.x, s.y);
@@ -293,7 +291,17 @@ pub fn step_creature_physics(
         s.x = (s.x + s.vx * dt).clamp(4.0, w - 4.0);
         s.y = (s.y + s.vy * dt).clamp(4.0, h - 4.0);
         s.angle = wrap_angle(s.angle + s.omega * dt);
+    }
 
+    // 3. Momentum-conserving PBD bond length enforcement so bodies never stretch.
+    enforce_bond_constraints(c, laws);
+
+    let mut sum_m = 0.0_f32;
+    let mut sum_x = 0.0_f32;
+    let mut sum_y = 0.0_f32;
+    let mut sum_vx = 0.0_f32;
+    let mut sum_vy = 0.0_f32;
+    for s in &c.segs {
         sum_m += s.mass;
         sum_x += s.x * s.mass;
         sum_y += s.y * s.mass;
@@ -310,6 +318,84 @@ pub fn step_creature_physics(
     }
 
     (muscle_work, tail_effort)
+}
+
+/// Enforce parent-child distance bounds via inverse-mass-weighted position corrections
+/// and matching radial velocity projection. Preserves linear & angular momentum and COM.
+pub fn enforce_bond_constraints(c: &mut Creature, laws: &Laws) {
+    let n = c.segs.len();
+    if n <= 1 {
+        return;
+    }
+    let dt = laws.dt.max(0.05);
+    let w = laws.world_width;
+    let h = laws.world_height;
+
+    // Two bidirectional Gauss-Seidel passes keep chains up to 48 links under ~1.18x radius sum.
+    for pass in 0..4 {
+        let forward = pass % 2 == 0;
+        for step_k in 1..n {
+            let i = if forward { step_k } else { n - step_k };
+            let p = c.segs[i].parent as usize;
+            if p >= i {
+                continue;
+            }
+            let px = c.segs[p].x;
+            let py = c.segs[p].y;
+            let ix = c.segs[i].x;
+            let iy = c.segs[i].y;
+            let dx = ix - px;
+            let dy = iy - py;
+            let dist2 = dx * dx + dy * dy;
+
+            let r_sum = c.segs[p].radius + c.segs[i].radius;
+            let d0 = r_sum * c.segs[i].spacing;
+            let d_min = d0 * 0.72;
+            let d_max = (r_sum * 1.08).max(d0 * 1.06);
+
+            if dist2 >= d_min * d_min && dist2 <= d_max * d_max {
+                continue;
+            }
+
+            let (ux, uy, dist) = if dist2 > 1e-6 {
+                let d = dist2.sqrt();
+                (dx / d, dy / d, d)
+            } else {
+                let (sn, cs) = sincos_f32(c.segs[p].angle + c.segs[i].rest_angle);
+                (cs, sn, 0.01)
+            };
+
+            let target = dist.clamp(d_min, d_max);
+            let err = dist - target;
+            let wp = 1.0 / c.segs[p].mass.max(0.15);
+            let wi = 1.0 / c.segs[i].mass.max(0.15);
+            let w_sum = wp + wi;
+            let corr = err / w_sum;
+
+            let dpx = ux * corr * wp;
+            let dpy = uy * corr * wp;
+            let dix = -ux * corr * wi;
+            let diy = -uy * corr * wi;
+
+            c.segs[p].x = (px + dpx).clamp(4.0, w - 4.0);
+            c.segs[p].y = (py + dpy).clamp(4.0, h - 4.0);
+            c.segs[i].x = (ix + dix).clamp(4.0, w - 4.0);
+            c.segs[i].y = (iy + diy).clamp(4.0, h - 4.0);
+
+            // Damp outward/inward relative radial velocity conservatively along the bond
+            let rvx = c.segs[i].vx - c.segs[p].vx;
+            let rvy = c.segs[i].vy - c.segs[p].vy;
+            let v_rel = rvx * ux + rvy * uy;
+            if (err > 0.0 && v_rel > 0.0) || (err < 0.0 && v_rel < 0.0) {
+                let imp = (v_rel * 0.65) / w_sum;
+                c.segs[p].vx = (c.segs[p].vx + ux * imp * wp).clamp(-18.0, 18.0);
+                c.segs[p].vy = (c.segs[p].vy + uy * imp * wp).clamp(-18.0, 18.0);
+                c.segs[i].vx = (c.segs[i].vx - ux * imp * wi).clamp(-18.0, 18.0);
+                c.segs[i].vy = (c.segs[i].vy - uy * imp * wi).clamp(-18.0, 18.0);
+            }
+            let _ = dt;
+        }
+    }
 }
 
 /// Resolve soft-body collisions, touch sensing, mouth predation, and spike combat.
@@ -462,8 +548,10 @@ pub fn resolve_collisions_and_combat(
                             };
                             let (sa, ca_ang) = sincos_f32(a_angle);
                             let facing = (ca_ang * ux + sa * uy).clamp(0.3, 1.0);
+                            let size_ratio = (ar / br.max(1.0)).clamp(0.55, 1.25);
                             let bite = laws.mouth_bite_rate
                                 * ((ar * ar) / 36.0)
+                                * size_ratio
                                 * facing
                                 * (1.0 - armor)
                                 * laws.temperature;
@@ -513,8 +601,10 @@ pub fn resolve_collisions_and_combat(
                             };
                             let (sb, cb_ang) = sincos_f32(b_angle);
                             let facing = (cb_ang * (-ux) + sb * (-uy)).clamp(0.3, 1.0);
+                            let size_ratio = (br / ar.max(1.0)).clamp(0.55, 1.25);
                             let bite = laws.mouth_bite_rate
                                 * ((br * br) / 36.0)
+                                * size_ratio
                                 * facing
                                 * (1.0 - armor)
                                 * laws.temperature;

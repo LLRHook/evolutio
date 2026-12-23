@@ -56,6 +56,11 @@ mod tests {
             muscle_gain: 1.0,
             mirror: false,
             mirror_phase: 1,
+            repeat: 1,
+            scale: 0.85,
+            bend: 0.0,
+            radial: 1,
+            repeat_on: false,
         });
         // 2-neuron Hopf oscillator in hidden units 0 and 1 driving output 0
         let h = g.brain.hidden as usize;
@@ -72,6 +77,7 @@ mod tests {
         let laws_water = Laws {
             temperature: 0.0, // zero thermal jitter (set directly after World::new)
             base_upkeep: 0.0005,
+            repro_cooldown: 4000,
             ..Laws::default()
         };
         let mut w_water = World::new(9, Laws::default());
@@ -353,5 +359,70 @@ mod tests {
         vita_destroy(h);
         // Double destroy is safe
         vita_destroy(h);
+    }
+
+    #[test]
+    fn bonds_never_stretch_in_collisions_and_segments_export_ten_floats() {
+        let laws = Laws::default();
+        let mut w = World::new(7, laws.clone());
+        // Spawn a multi-segment worm and slam another creature into it at high speed
+        let mut worm = Genome::first_cell();
+        worm.segments[0].repeat = 6;
+        worm.segments[0].scale = 0.85;
+        worm.segments.push(SegmentGene {
+            parent: 0,
+            kind: SegmentKind::Leaf,
+            radius: 4.5,
+            angle: 1.3,
+            spacing: 0.78,
+            stiffness: 1.0,
+            muscle_channel: 0,
+            muscle_gain: 0.8,
+            mirror: true,
+            mirror_phase: -1,
+            repeat: 1,
+            scale: 0.85,
+            bend: 0.0,
+            radial: 1,
+            repeat_on: true,
+        });
+        let j = serde_json::to_string(&worm).unwrap();
+        let idx_a = w.spawn_json(&j, 700.0, 450.0) as usize;
+        let idx_b = w.spawn_json(&j, 725.0, 450.0) as usize;
+        w.push(idx_a, 18.0, 4.0);
+        w.push(idx_b, -18.0, -4.0);
+
+        let mut worst_ratio = 0.0_f32;
+        for _ in 0..300 {
+            w.step(1);
+            let st = w.stats();
+            worst_ratio = worst_ratio.max(st.max_bond_ratio);
+        }
+        assert!(
+            worst_ratio < 1.25,
+            "expected max bond ratio < 1.25 in high-speed collisions, got {worst_ratio:.3}"
+        );
+
+        // Verify 10-float segment export layout: [x,y,r,ang,kind,hue,energy,ci,parent,flex]
+        assert_eq!(w.exports.segments.len() % 10, 0);
+        let n_seg = w.exports.segments.len() / 10;
+        for s in 0..n_seg {
+            let base = s * 10;
+            let ci = w.exports.segments[base + 7] as usize;
+            let parent = w.exports.segments[base + 8] as i32;
+            let flex = w.exports.segments[base + 9];
+            assert!((-1.0..=1.0).contains(&flex), "flex out of range: {flex}");
+            if parent >= 0 {
+                let p_idx = parent as usize;
+                assert!(p_idx < n_seg, "parent index out of bounds: {p_idx}/{n_seg}");
+                assert_eq!(
+                    w.exports.segments[p_idx * 10 + 7] as usize,
+                    ci,
+                    "parent segment must belong to same creature"
+                );
+            } else {
+                assert_eq!(parent, -1);
+            }
+        }
     }
 }
