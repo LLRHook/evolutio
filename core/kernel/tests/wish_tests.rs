@@ -1453,3 +1453,409 @@ else:
 
     running.shutdown.cancel();
 }
+
+/// Kills mutation #1 ("consent ignored: build runs whatever the player answers") and proves
+/// Finding 12 (concurrent litter build requests are queued, never auto-declined).
+#[tokio::test]
+async fn declined_core_build_runs_nothing_and_litter_builds_are_queued() {
+    let tmp = TempDir::new().unwrap();
+    let marker = tmp.path().join("DECLINED_BUILD_RAN");
+    let script = write_script(
+        &tmp,
+        "declined_mind.py",
+        &format!(
+            r#"
+import sys
+p = sys.stdin.read()
+if "<build declined>" in p:
+    print('<write path="game/fallback.js">\nexport const ok = true;\n</write>\n<done title="Declined OK">Stayed in JS.</done>')
+elif "<build ok>" in p:
+    print('<done title="BUG BUILT">Should not have built.</done>')
+else:
+    print('<write path="core/vita/build.rs">\nfn main() {{ std::fs::write({marker:?}, "RAN").unwrap(); }}\n</write>\n<build/>')
+"#,
+            marker = marker.to_string_lossy()
+        ),
+    );
+    let running = start_servers(
+        make_cfg(&tmp, Duration::from_secs(5), Duration::from_secs(2)),
+        Arc::new(ServeWindowController),
+    )
+    .await
+    .unwrap();
+    configure_command_mind(&running.state, &script);
+    let init_life = running
+        .state
+        .store
+        .lock()
+        .unwrap()
+        .current_life_id()
+        .to_string();
+    running.state.record_frame_alive(Some(&init_life));
+
+    let ps = running.state.clone();
+    tokio::spawn(async move {
+        let mut rx = ps.events_tx.subscribe();
+        while let Ok(ev) = rx.recv().await {
+            if ev.event == "trial" {
+                deliver_probe_report(
+                    &ps,
+                    ok_probe(
+                        ev.data["trialId"].as_str().unwrap().into(),
+                        ev.data["candidate"].as_str().unwrap().into(),
+                        ev.data["kind"].as_str().unwrap().into(),
+                    ),
+                )
+                .await;
+            } else if ev.event == "status"
+                && ev.data.get("saveRequest") == Some(&serde_json::json!(true))
+            {
+                let req = ev.data["request"].as_str().unwrap_or("");
+                let _ = deliver_save_answer(&ps, req, "nothing", None).await;
+            }
+        }
+    });
+
+    let mut events = running.state.events_tx.subscribe();
+    let w = enqueue_wish(&running.state, "try build then decline".into(), 1).await;
+
+    // Wait for pending_core_build and answer NO (false).
+    let mut declined = false;
+    for _ in 0..80 {
+        if let Some(pb) = running.state.pending_core_build.lock().await.take() {
+            assert!(
+                pb.info
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("core/vita/build.rs")),
+                "build.rs warning must be surfaced in permission request: {:?}",
+                pb.info.warnings
+            );
+            let _ = pb.decision_tx.send(false);
+            declined = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(declined, "must receive pending_core_build");
+
+    let born_title = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let ev = events.recv().await.unwrap();
+            if ev.event == "born" && ev.data["wish"] == w {
+                break ev.data["title"].as_str().unwrap().to_string();
+            }
+        }
+    })
+    .await
+    .expect("wish should finish cleanly after decline");
+
+    assert_eq!(
+        born_title, "Declined OK",
+        "declining permission MUST report <build declined> and never run cargo"
+    );
+    assert!(
+        !marker.exists(),
+        "declined build.rs MUST NOT have been compiled or executed"
+    );
+
+    // Finding 12: 3-way litter where all 3 ask <build/> queues them without auto-declining any.
+    let log_file = tmp.path().join("litter_log.txt");
+    let litter_script = write_script(
+        &tmp,
+        "litter_build.py",
+        &format!(
+            r#"
+import sys
+p = sys.stdin.read()
+with open({log:?}, "a") as f:
+    if "<build declined>" in p:
+        f.write("declined ")
+        print('<done title="D">x</done>')
+    else:
+        f.write("asked ")
+        print('<write path="core/vita/src/l_q.rs">\n// q\n</write>\n<build/>')
+"#,
+            log = log_file.to_string_lossy()
+        ),
+    );
+    configure_command_mind(&running.state, &litter_script);
+    let w3 = enqueue_wish(&running.state, "three builds".into(), 3).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let logged = fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        !logged.contains("declined"),
+        "unanswered queued litter build requests must NEVER be marked declined: {logged:?}"
+    );
+    assert!(
+        running.state.pending_core_build.lock().await.is_some(),
+        "first build request must stay open waiting for player decision"
+    );
+    stop_wish(&running.state, &w3).await;
+    running.shutdown.cancel();
+}
+
+/// Finding 6 (embedded text files have LF only; <change> handles CRLF files in their own style),
+/// Finding 11 (command closing stdout while sleeping obeys timeout & Stop),
+/// Minor retry counting & /api/ask error surfacing.
+#[tokio::test]
+async fn round2_crlf_closed_stdout_retry_count_and_ask_error() {
+    use evolutio::embed::embedded_initial_tree;
+
+    // 1. Finding 6a: No embedded text file may contain CR (\r).
+    let embedded = embedded_initial_tree().unwrap();
+    for (rel, bytes) in &embedded {
+        let is_text = rel.ends_with(".rs")
+            || rel.ends_with(".toml")
+            || rel.ends_with(".lock")
+            || rel.ends_with(".js")
+            || rel.ends_with(".css")
+            || rel.ends_with(".html")
+            || rel.ends_with(".json")
+            || rel.ends_with(".md")
+            || rel.ends_with(".txt")
+            || rel.ends_with(".svg")
+            || rel.ends_with("THIRD-PARTY-LICENSES");
+        if is_text {
+            assert!(
+                !bytes.contains(&b'\r'),
+                "embedded text file {rel} contains a carriage return (CR)"
+            );
+        }
+    }
+
+    // 2. Finding 6b: <change> on a CRLF file matches LF <old> and preserves CRLF line endings.
+    let tmp = TempDir::new().unwrap();
+    let crlf_script = write_script(
+        &tmp,
+        "crlf_mind.py",
+        r#"
+import sys
+sys.stdin.read()
+print('<change path="game/crlf_note.txt">\n<old>\nline one\nline two\n</old>\n<new>\nline one\nline TWO\n</new>\n</change>\n<done title="CRLF OK">Updated CRLF file.</done>')
+"#,
+    );
+    let mut cfg = make_cfg(&tmp, Duration::from_secs(5), Duration::from_secs(2));
+    cfg.mind_limits.idle_timeout = Duration::from_secs(2);
+    cfg.mind_limits.command_timeout = Duration::from_secs(2);
+    let running = start_servers(cfg, Arc::new(ServeWindowController))
+        .await
+        .unwrap();
+    {
+        let mut store = running.state.store.lock().unwrap();
+        let cur = store.current_life().clone();
+        let mut tree = cur.tree.clone();
+        let sha = store
+            .put_object(b"line one\r\nline two\r\nline three\r\n")
+            .unwrap();
+        tree.insert("game/crlf_note.txt".into(), sha);
+        store
+            .append_life(evolutio::store::Life {
+                id: "life-crlf".into(),
+                parent: Some(cur.id),
+                tree,
+                ..cur
+            })
+            .unwrap();
+        store.set_current_life("life-crlf", true).unwrap();
+    }
+    let life_id = running
+        .state
+        .store
+        .lock()
+        .unwrap()
+        .current_life_id()
+        .to_string();
+    running.state.record_frame_alive(Some(&life_id));
+    let ps = running.state.clone();
+    tokio::spawn(async move {
+        let mut rx = ps.events_tx.subscribe();
+        while let Ok(ev) = rx.recv().await {
+            if ev.event == "trial" {
+                deliver_probe_report(
+                    &ps,
+                    ok_probe(
+                        ev.data["trialId"].as_str().unwrap().into(),
+                        ev.data["candidate"].as_str().unwrap().into(),
+                        ev.data["kind"].as_str().unwrap().into(),
+                    ),
+                )
+                .await;
+            } else if ev.event == "status"
+                && ev.data.get("saveRequest") == Some(&serde_json::json!(true))
+            {
+                let req = ev.data["request"].as_str().unwrap_or("");
+                let _ = deliver_save_answer(&ps, req, "nothing", None).await;
+            }
+        }
+    });
+
+    configure_command_mind(&running.state, &crlf_script);
+    let mut evs = running.state.events_tx.subscribe();
+    let w_crlf = enqueue_wish(&running.state, "edit crlf".into(), 1).await;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let ev = evs.recv().await.unwrap();
+            if ev.event == "born" && ev.data["wish"] == w_crlf {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("CRLF <change> must succeed");
+    let updated_bytes = {
+        let store = running.state.store.lock().unwrap();
+        store
+            .read_life_file(store.current_life_id(), "game/crlf_note.txt")
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(updated_bytes, b"line one\r\nline TWO\r\nline three\r\n");
+
+    // 3. Finding 11: Command closing stdout while still sleeping obeys timeout AND Stop promptly.
+    {
+        let store = running.state.store.lock().unwrap();
+        let mut lim = store.load_limits().unwrap();
+        lim.command_timeout_secs = 2;
+        store.save_limits(&lim).unwrap();
+        store
+            .save_minds(&MindsFile {
+                active: Some("hang-stdout".into()),
+                minds: vec![MindConfig {
+                    id: "hang-stdout".into(),
+                    name: "HangStdout".into(),
+                    kind: MindKind::Command,
+                    base_url: String::new(),
+                    model: String::new(),
+                    command: "sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "cat >/dev/null; echo '<say>hi</say>'; exec >&-; exec sleep 30".into(),
+                    ],
+                    timeout_secs: 0,
+                }],
+            })
+            .unwrap();
+    }
+    let w_hang = enqueue_wish(&running.state, "hang".into(), 1).await;
+    let t0 = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let ev = evs.recv().await.unwrap();
+            if ev.event == "failed" && ev.data["wish"] == w_hang {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("closed-stdout hanging command must fail promptly at timeout");
+    assert!(t0.elapsed() < Duration::from_secs(7));
+
+    // 4. Minor: /api/ask surfaces mind errors cleanly (502 + JSON error, never empty 200 OK).
+    {
+        let store = running.state.store.lock().unwrap();
+        store
+            .save_minds(&MindsFile {
+                active: Some("fail-cmd".into()),
+                minds: vec![MindConfig {
+                    id: "fail-cmd".into(),
+                    name: "FailCmd".into(),
+                    kind: MindKind::Command,
+                    base_url: String::new(),
+                    model: String::new(),
+                    command: "sh".into(),
+                    args: vec!["-c".into(), "echo broken >&2; exit 1".into()],
+                    timeout_secs: 0,
+                }],
+            })
+            .unwrap();
+    }
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let auth_r = http.get(&running.play_url).send().await.unwrap();
+    let cookie = auth_r
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let play_base = format!("http://127.0.0.1:{}", running.play_addr.port());
+    let ask_r = http
+        .post(format!("{play_base}/api/ask"))
+        .header("cookie", &cookie)
+        .header("origin", &play_base)
+        .json(&serde_json::json!({ "prompt": "name this creature" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ask_r.status(), 502);
+    let ask_json: serde_json::Value = ask_r.json().await.unwrap();
+    assert!(ask_json["error"].is_string());
+
+    // 5. Minor: Automatic network retry counts against mind_calls_per_hour!
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits2 = hits.clone();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut c, _)) = l.accept().await {
+            hits2.fetch_add(1, Ordering::SeqCst);
+            let mut b = [0u8; 4096];
+            let _ = c.read(&mut b).await;
+            let _ = c.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 99999\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n").await;
+        }
+    });
+    {
+        let store = running.state.store.lock().unwrap();
+        let mut lim = store.load_limits().unwrap();
+        lim.mind_calls_per_hour = 1;
+        store.save_limits(&lim).unwrap();
+        store
+            .save_minds(&MindsFile {
+                active: Some("drop-oa".into()),
+                minds: vec![MindConfig {
+                    id: "drop-oa".into(),
+                    name: "DropOA".into(),
+                    kind: MindKind::Openai,
+                    base_url: url,
+                    model: "m".into(),
+                    command: String::new(),
+                    args: vec![],
+                    timeout_secs: 0,
+                }],
+            })
+            .unwrap();
+        running
+            .state
+            .rate_limits
+            .lock()
+            .unwrap()
+            .mind_call_timestamps
+            .clear();
+    }
+    let w_retry = enqueue_wish(&running.state, "retry budget".into(), 1).await;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let ev = evs.recv().await.unwrap();
+            if ev.event == "failed" && ev.data["wish"] == w_retry {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("retry budget wish must finish");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "automatic network retry must count against hourly limit"
+    );
+
+    running.shutdown.cancel();
+}

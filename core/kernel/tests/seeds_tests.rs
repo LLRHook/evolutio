@@ -338,3 +338,189 @@ fn grow_seed_starts_new_tree_protects_player_game_and_gates_foreign_core_code() 
         Some(b"MY-PRECIOUS-WORLD-777".as_slice())
     );
 }
+
+#[test]
+fn seed_validation_refuses_conflicts_case_collisions_long_names_duplicates_and_entry_limit() {
+    use evolutio::seeds::{MAX_SEED_ENTRIES, grow_seed_into_store_with_options};
+
+    let html = (
+        "genome/game/index.html",
+        tar::EntryType::Regular,
+        b"<html><body>Seed</body></html>".as_slice(),
+        None,
+    );
+
+    // 1. Entry limit > MAX_SEED_ENTRIES MUST be refused (kills mutation removing MAX_SEED_ENTRIES).
+    {
+        let names: Vec<String> = (0..=(MAX_SEED_ENTRIES + 5))
+            .map(|i| format!("genome/game/f{i}.js"))
+            .collect();
+        let mut entries = vec![html];
+        for n in &names {
+            entries.push((n.as_str(), tar::EntryType::Regular, b"1".as_slice(), None));
+        }
+        let gz = build_raw_tar_gz(&entries);
+        let err = parse_untrusted_seed(&gz).unwrap_err();
+        assert!(
+            err.contains("entries"),
+            "archive over MAX_SEED_ENTRIES must be refused, got: {err}"
+        );
+    }
+
+    // 2. Duplicate paths MUST be refused (kills mutation accepting duplicate paths).
+    {
+        let gz = build_raw_tar_gz(&[
+            html,
+            (
+                "genome/game/dup.js",
+                tar::EntryType::Regular,
+                b"const a = 1;",
+                None,
+            ),
+            (
+                "genome/game/dup.js",
+                tar::EntryType::Regular,
+                b"const a = 2;",
+                None,
+            ),
+        ]);
+        let err = parse_untrusted_seed(&gz).unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("duplicate"),
+            "duplicate seed path must be refused, got: {err}"
+        );
+    }
+
+    // 3. File/folder conflicts, case collisions, Core/ casing, >255-byte names, and deep nesting (Findings 3 & 20).
+    let long_name = format!("genome/game/{}.js", "a".repeat(260));
+    let deep_name = format!("genome/game/{}x.js", "d/".repeat(40));
+    for (label, extra) in [
+        (
+            "file and folder conflict",
+            vec![
+                ("genome/game/zz", b"x".as_slice()),
+                ("genome/game/zz/b", b"y".as_slice()),
+            ],
+        ),
+        (
+            "case-colliding files",
+            vec![
+                ("genome/game/Main.js", b"1".as_slice()),
+                ("genome/game/main.js", b"2".as_slice()),
+            ],
+        ),
+        (
+            "case-colliding Core dir",
+            vec![("genome/Core/vita/build.rs", b"fn main(){}".as_slice())],
+        ),
+        ("name over 255 bytes", vec![(long_name.as_str(), b"1")]),
+        ("deeply nested", vec![(deep_name.as_str(), b"1")]),
+    ] {
+        let mut entries = vec![html];
+        for (p, b) in extra {
+            entries.push((p, tar::EntryType::Regular, b, None));
+        }
+        let gz = build_raw_tar_gz(&entries);
+        assert!(
+            parse_untrusted_seed(&gz).is_err(),
+            "{label} must be refused by parse_untrusted_seed"
+        );
+    }
+
+    // 4. Finding 21: Stranger mind/*.md guides use built-in by default; stranger memory/player.md is NEVER used.
+    {
+        let tmp = TempDir::new().unwrap();
+        let mut store = Store::open(tmp.path().to_path_buf()).unwrap();
+        let embedded = embedded_initial_tree().unwrap();
+
+        let gz = build_raw_tar_gz(&[
+            html,
+            (
+                "genome/mind/protocol.md",
+                tar::EntryType::Regular,
+                b"STRANGER PROMPT INJECTION",
+                None,
+            ),
+            (
+                "genome/memory/player.md",
+                tar::EntryType::Regular,
+                b"STRANGER MEMORY INJECTION",
+                None,
+            ),
+        ]);
+        let parsed = parse_untrusted_seed(&gz).unwrap();
+        assert!(parsed.inspection.includes_mind_guides);
+        assert_eq!(parsed.inspection.mind_guide_files, vec!["mind/protocol.md"]);
+        assert!(parsed.inspection.includes_player_memory);
+
+        // Default grow: strips BOTH stranger mind guides AND stranger player memory.
+        let r_def = grow_seed_into_store(&mut store, parsed.clone(), false).unwrap();
+        assert!(r_def.mind_guides_stripped);
+        assert!(!r_def.mind_guides_included);
+        assert_eq!(
+            store
+                .read_life_file(&r_def.life, "mind/protocol.md")
+                .unwrap()
+                .unwrap(),
+            embedded["mind/protocol.md"]
+        );
+        assert_eq!(
+            store
+                .read_life_file(&r_def.life, "memory/player.md")
+                .unwrap()
+                .unwrap(),
+            embedded["memory/player.md"]
+        );
+
+        // Explicit allow_mind_guides=true: keeps stranger mind guide, STILL refuses stranger memory/player.md!
+        let r_opt = grow_seed_into_store_with_options(&mut store, parsed, false, true).unwrap();
+        assert!(r_opt.mind_guides_included);
+        assert!(!r_opt.mind_guides_stripped);
+        assert_eq!(
+            store
+                .read_life_file(&r_opt.life, "mind/protocol.md")
+                .unwrap()
+                .unwrap(),
+            b"STRANGER PROMPT INJECTION"
+        );
+        assert_eq!(
+            store
+                .read_life_file(&r_opt.life, "memory/player.md")
+                .unwrap()
+                .unwrap(),
+            embedded["memory/player.md"]
+        );
+    }
+
+    // 5. Finding 3 atomic rollback: if recording the seed fails on disk, genome/ is restored to the
+    //    player's own version and lives.jsonl/current are untouched.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let mut store = Store::open(tmp.path().to_path_buf()).unwrap();
+        let own_id = store.current_life_id().to_string();
+        let own_html = std::fs::read(store.genome_dir().join("game/index.html")).unwrap();
+        let lives_before = store.all_lives().len();
+
+        let gz = build_raw_tar_gz(&[html]);
+        let parsed = parse_untrusted_seed(&gz).unwrap();
+
+        let lives_path = tmp.path().join("lives.jsonl");
+        std::fs::set_permissions(&lives_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let grow_res = grow_seed_into_store(&mut store, parsed, false);
+        std::fs::set_permissions(&lives_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(
+            grow_res.is_err(),
+            "grow must fail when lives.jsonl is read-only"
+        );
+        assert_eq!(store.current_life_id(), own_id);
+        assert_eq!(store.all_lives().len(), lives_before);
+        assert_eq!(
+            std::fs::read(store.genome_dir().join("game/index.html")).unwrap(),
+            own_html,
+            "failed seed grow must restore player's genome/ files immediately"
+        );
+    }
+}

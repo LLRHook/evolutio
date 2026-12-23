@@ -1008,3 +1008,77 @@ emit({"type": "result", "is_error": False, "stop_reason": "end_turn"})
     assert!(full_text.contains("<say>First sentence</say>"));
     assert!(full_text.contains("<done title=\"Streamed\">Done.</done>"));
 }
+
+#[tokio::test]
+async fn endless_thinking_only_stream_hits_overall_cap() {
+    use evolutio::minds::stream_mind_events;
+
+    let app = Router::new().route(
+        "/endless/chat/completions",
+        post(|| async {
+            let (tx, rx) = mpsc::channel::<Result<String, std::io::Error>>(16);
+            tokio::spawn(async move {
+                for _ in 0..200 {
+                    if tx
+                        .send(Ok(
+                            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"loop\"}}]}\n\n"
+                                .into(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
+            });
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(axum::body::Body::from_stream(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+                .unwrap()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cfg = MindConfig {
+        id: "loop-oa".into(),
+        name: "Loop".into(),
+        kind: MindKind::Openai,
+        base_url: format!("http://{addr}/endless"),
+        model: "m".into(),
+        command: String::new(),
+        args: vec![],
+        timeout_secs: 0,
+    };
+    let client = build_mind_http_client().unwrap();
+    let (tx, _rx) = mpsc::channel(32);
+    let lim = StreamLimits {
+        idle_timeout: Duration::from_millis(300),
+        command_timeout: Duration::from_millis(300),
+        max_reply_bytes: 1024 * 1024,
+    };
+    let err = stream_mind_events(
+        &client,
+        &cfg,
+        None,
+        &sample_req(),
+        lim,
+        CancellationToken::new(),
+        tx,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.message.contains("too long thinking"),
+        "expected overall thinking cap error, got: {}",
+        err.message
+    );
+    srv.abort();
+}

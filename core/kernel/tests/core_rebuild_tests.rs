@@ -506,13 +506,12 @@ async fn upgrade_rules_across_two_real_builds_and_downgrade_protection() {
     };
     let bin_011 = core_binary_path(&build_011_data, &id_011);
 
-    // Build real player-custom 0.1.0 binary (same version 0.1.0, player-changed core).
+    // Build real player-custom 0.1.0 binary (same version 0.1.0, player-changed core),
+    // reusing build_011_data so Cargo reuses all cached third-party crates under identical rustflags.
     let cand_custom =
         stage_and_build_variant("custom", "0.1.0", ("playerCustomMarker", "mine-010"));
-    let build_custom_data = work.path().join("build-custom-data");
-    fs::create_dir_all(&build_custom_data).unwrap();
     let art_custom = run_core_build(
-        &build_custom_data,
+        &build_011_data,
         &cand_custom,
         CoreBuildKind::Kernel,
         false,
@@ -523,7 +522,7 @@ async fn upgrade_rules_across_two_real_builds_and_downgrade_protection() {
     let CoreBuildArtifact::Kernel { core_id: id_custom } = art_custom else {
         panic!("expected kernel artifact for custom core");
     };
-    let bin_custom = core_binary_path(&build_custom_data, &id_custom);
+    let bin_custom = core_binary_path(&build_011_data, &id_custom);
 
     let spawn_serve = |exe: &std::path::Path, data: &std::path::Path| {
         let mut child = Command::new(exe)
@@ -943,4 +942,259 @@ async fn real_private_toolchain_download_and_engine_build_without_system_rust() 
         wasm.len(),
         installed.cargo_path
     );
+}
+
+/// Covers Round 2 Findings 1 (post-ready crash window + --recover built-in),
+/// 4 (zero $HOME path in rebuilt seed), 10 (already-open exit code 76 does not trip fallback),
+/// 17 (hand core edit preserved), 18 (interrupted private toolchain falls back to system),
+/// and kills Mutation #11 (rebuilt core failing --self-test MUST be rejected).
+#[cfg(unix)]
+#[tokio::test]
+async fn round2_post_ready_crash_recover_already_open_selftest_failure_and_clean_seed_paths() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = env!("CARGO_BIN_EXE_evolutio");
+    let write_fake_core = |data_dir: &std::path::Path, id: &str, script: &str| {
+        let p = core_binary_path(data_dir, id);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, script).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+
+    // 1. Finding 1: Core crashing right after writing ready file counts as a failure;
+    //    two consecutive crashes revert to built-in and record fallback_notice; --recover always runs built-in.
+    {
+        let tmp = TempDir::new().unwrap();
+        write_fake_core(
+            tmp.path(),
+            "core-bad",
+            "#!/bin/sh\necho alive > \"$EVOLUTIO_READY_FILE\"\nsleep 0.2\nexit 101\n",
+        );
+        save_core_state(
+            tmp.path(),
+            &CoreState {
+                active: Some("core-bad".into()),
+                previous: None,
+                failures: 0,
+                unproven: true,
+                ..CoreState::default()
+            },
+        )
+        .unwrap();
+
+        let out1 = Command::new(bin)
+            .args(["serve", "--data", tmp.path().to_str().unwrap()])
+            .env_remove("EVOLUTIO_CORE_CHILD")
+            .env("EVOLUTIO_CORE_ALIVE_TIMEOUT_SECS", "2")
+            .output()
+            .unwrap();
+        assert_eq!(out1.status.code(), Some(101));
+        let st1 = load_core_state(tmp.path());
+        assert_eq!(st1.active.as_deref(), Some("core-bad"));
+        assert_eq!(st1.failures, 1);
+
+        let out2 = Command::new(bin)
+            .args(["serve", "--data", tmp.path().to_str().unwrap()])
+            .env_remove("EVOLUTIO_CORE_CHILD")
+            .env("EVOLUTIO_CORE_ALIVE_TIMEOUT_SECS", "2")
+            .output()
+            .unwrap();
+        assert_eq!(out2.status.code(), Some(101));
+        let st2 = load_core_state(tmp.path());
+        assert_eq!(
+            st2.active, None,
+            "2nd post-ready crash must revert to built-in"
+        );
+        assert!(
+            st2.fallback_notice.is_some(),
+            "fallback_notice must be recorded for next start"
+        );
+
+        // --recover ALWAYS runs built-in even if active is a hanging core!
+        write_fake_core(tmp.path(), "core-hang-rec", "#!/bin/sh\nexec sleep 30\n");
+        save_core_state(
+            tmp.path(),
+            &CoreState {
+                active: Some("core-hang-rec".into()),
+                ..CoreState::default()
+            },
+        )
+        .unwrap();
+        let mut rec_child = Command::new(bin)
+            .args(["serve", "--recover", "--data", tmp.path().to_str().unwrap()])
+            .env_remove("EVOLUTIO_CORE_CHILD")
+            .env("EVOLUTIO_NO_KEYCHAIN", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = rec_child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let mut sent = false;
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if !sent && line.starts_with("Keeper:") {
+                    let _ = tx.send(line);
+                    sent = true;
+                }
+            }
+        });
+        let keeper_line = rx
+            .recv_timeout(Duration::from_secs(8))
+            .expect("--recover must start built-in immediately without spawning core-hang-rec");
+        assert!(keeper_line.contains("/recovery#"));
+        let _ = rec_child.kill();
+        let _ = rec_child.wait();
+    }
+
+    // 2. Finding 10: Second launch against locked folder returns ALREADY_OPEN_EXIT_CODE without disabling custom core.
+    {
+        let tmp = TempDir::new().unwrap();
+        let child_pid_file = tmp.path().join("core-good.pid");
+        write_fake_core(
+            tmp.path(),
+            "core-good",
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec \"{bin}\" \"$@\"\n",
+                child_pid_file.display()
+            ),
+        );
+        save_core_state(
+            tmp.path(),
+            &CoreState {
+                active: Some("core-good".into()),
+                ..CoreState::default()
+            },
+        )
+        .unwrap();
+        let mut first = Command::new(bin)
+            .args(["serve", "--data", tmp.path().to_str().unwrap()])
+            .env_remove("EVOLUTIO_CORE_CHILD")
+            .env("EVOLUTIO_NO_KEYCHAIN", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = first.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let mut sent = false;
+            // Keep draining stdout until child exits so the child never receives SIGPIPE!
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if !sent && line.starts_with("Keeper:") {
+                    let _ = tx.send(());
+                    sent = true;
+                }
+            }
+        });
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let second = Command::new(bin)
+            .args(["serve", "--data", tmp.path().to_str().unwrap()])
+            .env_remove("EVOLUTIO_CORE_CHILD")
+            .env("EVOLUTIO_NO_KEYCHAIN", "1")
+            .output()
+            .unwrap();
+        let _ = first.kill();
+        let _ = first.wait();
+        if let Ok(pid_str) = fs::read_to_string(&child_pid_file) {
+            let pid_str = pid_str.trim();
+            if !pid_str.is_empty() {
+                let _ = Command::new("kill").args(["-9", pid_str]).status();
+            }
+        }
+        assert_eq!(
+            second.status.code(),
+            Some(evolutio::core_rebuild::ALREADY_OPEN_EXIT_CODE)
+        );
+        let st = load_core_state(tmp.path());
+        assert_eq!(st.active.as_deref(), Some("core-good"));
+        assert_eq!(st.failures, 0);
+    }
+
+    // 3. Finding 18: Interrupted private toolchain install (broken proxies) falls back to system cargo.
+    {
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("toolchain/cargo/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        for name in ["cargo", "rustc"] {
+            let p = bin_dir.join(name);
+            fs::write(&p, "#!/bin/sh\nexit 1\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let tc = detect_toolchain(tmp.path());
+        assert_eq!(tc.source, "system");
+        assert!(tc.has_wasm_target);
+        assert!(detect_build_capabilities(tmp.path()).can_build_engine);
+    }
+
+    // 4. Finding 4: In-game engine rebuild produces a seed with ZERO occurrences of $HOME.
+    {
+        let tmp = TempDir::new().unwrap();
+        let embedded = embedded_initial_tree().unwrap();
+        let cand = tmp.path().join("cand-clean-paths");
+        for (rel, bytes) in &embedded {
+            let dest = cand.join(rel);
+            if let Some(p) = dest.parent() {
+                fs::create_dir_all(p).unwrap();
+            }
+            fs::write(&dest, bytes).unwrap();
+        }
+        let target_dir = std::env::var("CARGO_TARGET_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| std::path::PathBuf::from(format!("{s}-rebuild")))
+            .unwrap_or_else(|| tmp.path().join("target"));
+        unsafe {
+            std::env::set_var("EVOLUTIO_CORE_TARGET_DIR", &target_dir);
+            std::env::set_var("EVOLUTIO_REBUILD_PROFILE", "debug");
+        }
+        let art = run_core_build(
+            tmp.path(),
+            &cand,
+            CoreBuildKind::Engine,
+            true,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("clean-paths engine build must succeed");
+        assert_eq!(art, CoreBuildArtifact::EngineOnly);
+        let wasm = fs::read(cand.join("engine/vita.wasm")).unwrap();
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+        {
+            let count = wasm
+                .windows(home.len())
+                .filter(|w| *w == home.as_bytes())
+                .count();
+            assert_eq!(
+                count, 0,
+                "rebuilt vita.wasm must contain ZERO occurrences of $HOME"
+            );
+        }
+
+        // 5. Mutation #11: A rebuilt kernel whose `--self-test` fails MUST be rejected and deleted!
+        let bad_main = cand.join("core/kernel/src/main.rs");
+        let main_src = fs::read_to_string(&bad_main).unwrap();
+        let patched_main = main_src.replace(
+            "println!(\"self-test ok\");\n    Ok(())",
+            "Err(\"intentional broken self-test\".to_string())",
+        );
+        assert_ne!(main_src, patched_main);
+        fs::write(&bad_main, patched_main).unwrap();
+
+        let bad_res = run_core_build(
+            tmp.path(),
+            &cand,
+            CoreBuildKind::Kernel,
+            false,
+            CancellationToken::new(),
+        )
+        .await;
+        let err = bad_res.expect_err("rebuilt core failing --self-test MUST be rejected");
+        assert!(
+            err.contains("failed --self-test"),
+            "expected self-test failure message, got: {err}"
+        );
+    }
 }

@@ -399,6 +399,12 @@ async fn hand_edit_watcher_ignores_dotfiles_and_detects_offline_edits() {
                     },
                 )
                 .await;
+            } else if ev.event == "status"
+                && ev.data.get("saveRequest") == Some(&serde_json::json!(true))
+            {
+                let req = ev.data["request"].as_str().unwrap_or("");
+                let _ =
+                    evolutio::wish::deliver_save_answer(&probe_state, req, "nothing", None).await;
             }
         }
     });
@@ -439,6 +445,41 @@ async fn hand_edit_watcher_ignores_dotfiles_and_detects_offline_edits() {
         count_before,
         "dotfiles and editor backups must not create hand lives"
     );
+
+    // Finding 17: A player's own hand edit under core/ MUST set core_modified = true
+    // and survive into the next wish's candidate (never overwritten by the built-in core).
+    let species_path = genome_dir.join("core/vita/src/species.rs");
+    let orig_species = fs::read_to_string(&species_path).unwrap();
+    fs::write(
+        &species_path,
+        format!("{orig_species}\n// my own hand core edit\n"),
+    )
+    .unwrap();
+    let hand_core_ev = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let ev = events.recv().await.unwrap();
+            if ev.event == "hand" {
+                break ev;
+            }
+        }
+    })
+    .await
+    .expect("hand core edit should be recorded");
+    assert_eq!(hand_core_ev.data["ok"], serde_json::json!(true));
+    {
+        let store = running.state.store.lock().unwrap();
+        assert_eq!(store.current_life().by, "hand");
+        assert!(
+            store.current_life().core_modified,
+            "hand edit under core/ must set core_modified = true (Finding 17)"
+        );
+        let cand_dir = store.create_candidate_from_current("cand-f17").unwrap();
+        let cand_species = fs::read_to_string(cand_dir.join("core/vita/src/species.rs")).unwrap();
+        assert!(
+            cand_species.contains("my own hand core edit"),
+            "next wish candidate must preserve the player's hand edit under core/"
+        );
+    }
 
     running.shutdown.cancel();
 }
