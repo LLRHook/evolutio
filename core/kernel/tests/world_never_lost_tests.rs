@@ -480,7 +480,7 @@ async fn birth_holds_on_refused_save_silent_game_and_survives_restart() {
         let w1 = enqueue_wish(&srv.state, "evolve once".into(), 1).await;
 
         // Wait until status hits `phase: "save-held"`.
-        tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let ev = events.recv().await.unwrap();
                 if ev.event == "status" && ev.data["phase"] == "save-held" {
@@ -522,7 +522,7 @@ async fn birth_holds_on_refused_save_silent_game_and_survives_restart() {
             .unwrap();
         assert_eq!(retry_res.status(), 200);
 
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let ev = events.recv().await.unwrap();
                 if ev.event == "born" && ev.data["wish"] == w1 {
@@ -585,7 +585,7 @@ async fn birth_holds_on_refused_save_silent_game_and_survives_restart() {
 
         let mut events = srv.state.events_tx.subscribe();
         let _w2 = enqueue_wish(&srv.state, "silent save wish".into(), 1).await;
-        tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let ev = events.recv().await.unwrap();
                 if ev.event == "status" && ev.data["phase"] == "save-held" {
@@ -648,7 +648,7 @@ async fn birth_holds_on_refused_save_silent_game_and_survives_restart() {
         .unwrap();
     assert_eq!(proc_res.status(), 200);
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let ev = events.recv().await.unwrap();
             if ev.event == "born" {

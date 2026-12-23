@@ -413,7 +413,8 @@ try {
 
   await closeTab(play2aBack);
   srv.proc.kill("SIGTERM");
-  await sleep(400);
+  await new Promise((r) => srv.proc.once("exit", r));
+  await sleep(600);
 
   // === 3. Kernel that crashes at start is replaced by the previous working core (rebuilt-by-mind!) ===
   const crashDir = path.join(DATA_DIR, "cores", "core-bad-crash");
@@ -427,17 +428,106 @@ try {
   fs.writeFileSync(path.join(DATA_DIR, "cores", "current"), "core-bad-crash");
 
   srv = startEvolutio();
-  await waitFor("fallback after crash", () => srv.playUrls.length >= 1, 20000, 100);
-  const play3 = await openTab(srv.playUrls[0]);
+  await waitFor("fallback after crash", () => srv.playUrls.length >= 1 && srv.keeperUrls.length >= 1, 20000, 100);
+  const crashPlayUrl = srv.playUrls[0];
+  const crashKeeperUrl = srv.keeperUrls[0];
+  const crashKeeperOrigin = new URL(crashKeeperUrl).origin;
+  const crashKeeperToken = new URL(crashKeeperUrl).hash.slice(1);
+
+  // Round 3 D4: Polling /api/status before the frame renders must NOT clear coreFallbackNotice!
+  const playAuthRes = await fetch(crashPlayUrl, { redirect: "manual" });
+  const playCookie = (playAuthRes.headers.get("set-cookie") || "").split(";")[0];
+  const [cookieName, ...cookieValParts] = playCookie.split("=");
+  const cookieValue = cookieValParts.join("=");
+  const playOrigin = new URL(crashPlayUrl).origin;
+  const stBefore1 = await (await fetch(`${playOrigin}/api/status`, { headers: { cookie: playCookie } })).json();
+  const stBefore2 = await (await fetch(`${playOrigin}/api/status`, { headers: { cookie: playCookie } })).json();
+  if (!stBefore1.coreFallbackNotice || !stBefore2.coreFallbackNotice) {
+    throw new Error(`D4 FAILED: /api/status cleared fallback notice before frame displayed it! s1=${JSON.stringify(stBefore1.coreFallbackNotice)} s2=${JSON.stringify(stBefore2.coreFallbackNotice)}`);
+  }
+
+  // Hand the already-exchanged play cookie to Chromium via CDP (the URL token is single-use) and open /frame/.
+  const play3 = await openTab("about:blank");
+  await play3.send("Network.enable");
+  await play3.send("Network.setCookie", {
+    name: cookieName,
+    value: cookieValue,
+    url: `${playOrigin}/`,
+    httpOnly: true,
+    sameSite: "Strict",
+  });
+  await play3.send("Page.navigate", { url: `${playOrigin}/frame/` });
   await waitFor("play3 loaded", async () => (await play3.eval("location.pathname")) === "/frame/");
   const stAfterCrash = await play3.eval(`fetch("/api/status", { credentials: "same-origin" }).then(r => r.json())`);
   if (stAfterCrash.coreBuildTag !== "rebuilt-by-mind") {
     throw new Error(`Crash fallback did not restore previous core! got: ${JSON.stringify(stAfterCrash)}`);
   }
-  console.log("PASS 3/4 crashing kernel replaced automatically by previous working core:", activeCoreId);
+
+  // Round 3 D4: Frame displays the one-time notice mentioning Keeper -> Core, then acknowledges it on disk.
+  const noticeText = await waitFor(
+    "frame displays one-time core fallback notice",
+    () =>
+      play3.eval(`(() => {
+        const el = document.getElementById("core-fallback-note");
+        if (!el || el.classList.contains("hidden")) return "";
+        return (el.innerText || "").trim();
+      })()`),
+    15000,
+    150,
+  );
+  if (!noticeText.toLowerCase().includes("switched back") || !noticeText.includes("Core")) {
+    throw new Error(`D4 FAILED: unexpected fallback notice text: ${JSON.stringify(noticeText)}`);
+  }
+  await waitFor(
+    "coreFallbackNotice cleared after frame displayed it",
+    async () => {
+      const st = await play3.eval(`fetch("/api/status", { credentials: "same-origin" }).then(r => r.json())`);
+      const diskState = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "cores", "state.json"), "utf8"));
+      return !st.coreFallbackNotice && !diskState.fallback_notice;
+    },
+    10000,
+    150,
+  );
+  // Reload frame -> one-time notice must NOT reappear.
+  await play3.send("Page.reload");
+  await waitFor("play3 reloaded", async () => (await play3.eval("location.pathname")) === "/frame/");
+  await sleep(600);
+  const hiddenAfterReload = await play3.eval(`(() => {
+    const el = document.getElementById("core-fallback-note");
+    return !el || el.classList.contains("hidden");
+  })()`);
+  if (!hiddenAfterReload) {
+    throw new Error("D4 FAILED: fallback notice reappeared after reload");
+  }
+
+  // Round 3 A (easy undo): Keeper /core exposes revertedCore and one-click restore button.
+  const keeperCoreInfo = await (
+    await fetch(`${crashKeeperOrigin}/api/core`, { headers: { "x-evolutio-keeper": crashKeeperToken } })
+  ).json();
+  if (keeperCoreInfo.revertedCore !== "core-bad-crash") {
+    throw new Error(`Expected revertedCore="core-bad-crash" in Keeper /api/core, got: ${JSON.stringify(keeperCoreInfo)}`);
+  }
+  const keeperCoreTab = await openTab(`${crashKeeperOrigin}/core#${crashKeeperToken}`);
+  const restoreBtnText = await waitFor(
+    "Keeper /core shows one-click restore reverted core button",
+    () =>
+      keeperCoreTab.eval(`(() => {
+        const b = document.getElementById("core-restore-reverted-btn");
+        return b && !b.classList.contains("hidden") ? (b.innerText || "").trim() : "";
+      })()`),
+    10000,
+    150,
+  );
+  if (!restoreBtnText.includes("core-bad-crash")) {
+    throw new Error(`Expected restore button to name core-bad-crash, got: ${JSON.stringify(restoreBtnText)}`);
+  }
+  await closeTab(keeperCoreTab);
+
+  console.log("PASS 3/5 crashing kernel replaced automatically by previous working core + D4 one-time frame notice + Keeper restore button:", activeCoreId);
   await closeTab(play3);
   srv.proc.kill("SIGTERM");
-  await sleep(400);
+  await new Promise((r) => srv.proc.once("exit", r));
+  await sleep(600);
 
   // === 4. Kernel that starts but hangs is killed after alive timeout and replaced by previous core ===
   const hangDir = path.join(DATA_DIR, "cores", "core-bad-hang");

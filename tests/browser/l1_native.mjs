@@ -1,6 +1,8 @@
 // Adapted L1 native Linux WebKitGTK verification on a private broadwayd display against the new game.
-// Proves B16/B15 (no external links/network), B3 (stuck webview recreation), and B17 (native Ctrl+Shift+Backspace).
+// Proves B16/B15 (no external links/network), B3 (stuck webview recreation), B17 (native Ctrl+Shift+Backspace),
+// Finding 22 (native startup dialog), Round 3 D1 (second copy with active custom core), and Round 3 D3 (native core switches).
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -337,7 +339,279 @@ if (!evo.trial) {
     }
   }
 
-  console.log("L1_NATIVE_ADAPTED PASSED (4/4).");
+  async function craftCoreSwitchDataDir(dataDir, startAt, autoGoTo) {
+    fs.mkdirSync(dataDir, { recursive: true });
+    const initProc = spawn(BIN, ["serve", "--data", dataDir], {
+      env: { ...process.env, EVOLUTIO_NO_KEYCHAIN: "1", RUST_LOG: "error", NO_COLOR: "1" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let initOut = "";
+    initProc.stdout.on("data", (d) => (initOut += d.toString()));
+    try {
+      await waitFor("craft init serve", () => initOut.includes("Keeper:"), 15000, 100);
+    } finally {
+      initProc.kill("SIGINT");
+      await new Promise((r) => initProc.on("exit", r));
+    }
+    const writeObj = (str) => {
+      const buf = Buffer.from(str, "utf8");
+      const hash = crypto.createHash("sha256").update(buf).digest("hex");
+      fs.writeFileSync(path.join(dataDir, "objects", hash), buf);
+      return hash;
+    };
+    const makeGame = (targetId) => `import { evo } from "/bridge/evo.js";
+const c = document.getElementById("field") || document.body.appendChild(document.createElement("canvas"));
+const ctx = c.getContext("2d");
+(function draw() { ctx.fillStyle = "#5B1033"; ctx.fillRect(0, 0, 100, 100); requestAnimationFrame(draw); })();
+await evo.load();
+evo.onSave(() => null);
+${targetId ? `if (!evo.trial) setTimeout(() => evo.goTo(${JSON.stringify(targetId)}), 2500);` : ""}
+`;
+    const firstLine = fs.readFileSync(path.join(dataDir, "lives.jsonl"), "utf8").trim().split("\n")[0];
+    const lifeA = JSON.parse(firstLine);
+    const lifeB = JSON.parse(JSON.stringify(lifeA));
+    lifeB.id = "life-bbbbbbbbbbbb";
+    lifeB.parent = lifeA.id;
+    lifeB.title = "With custom core";
+    lifeB.wish = "custom core";
+    lifeB.by = "M";
+    lifeB.core_modified = true;
+    lifeB.custom_core_id = "core-good";
+    lifeB.tree["core/vita/src/mine.rs"] = writeObj("// custom core marker\n");
+    lifeA.tree["game/main.js"] = writeObj(makeGame(startAt === "A" && autoGoTo ? lifeB.id : null));
+    lifeB.tree["game/main.js"] = writeObj(makeGame(startAt === "B" && autoGoTo ? lifeA.id : null));
+    fs.writeFileSync(
+      path.join(dataDir, "lives.jsonl"),
+      `${JSON.stringify(lifeA)}\n${JSON.stringify(lifeB)}\n`,
+    );
+    fs.writeFileSync(path.join(dataDir, "current"), startAt === "A" ? lifeA.id : lifeB.id);
+    fs.rmSync(path.join(dataDir, "genome"), { recursive: true, force: true });
+    fs.mkdirSync(path.join(dataDir, "cores", "core-good"), { recursive: true });
+    fs.copyFileSync(BIN, path.join(dataDir, "cores", "core-good", "evolutio"));
+    fs.chmodSync(path.join(dataDir, "cores", "core-good", "evolutio"), 0o755);
+    fs.writeFileSync(
+      path.join(dataDir, "cores", "state.json"),
+      JSON.stringify({
+        active: startAt === "B" ? "core-good" : null,
+        previous: null,
+        failures: 0,
+        unproven: startAt === "B",
+      }),
+    );
+    return { lifeA: lifeA.id, lifeB: lifeB.id };
+  }
+
+  // Round 3 D1: Opening a second copy while a custom core is active must show the native
+  // "already open" dialog from the launcher without reverting the active core or bumping failures.
+  {
+    const disp = 88;
+    const bwPort = 18400 + disp;
+    const work = path.join(EVIDENCE_DIR, "L5-native-d1-second-copy");
+    const dataDir = path.join(work, "data");
+    const homeDir = path.join(work, "home");
+    const prof = path.join(work, "chrome");
+    fs.rmSync(work, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
+    fs.mkdirSync(homeDir, { recursive: true });
+    fs.mkdirSync(prof, { recursive: true });
+    await craftCoreSwitchDataDir(dataDir, "B", false);
+    // Mark core-good proven so we verify failures stays 0 and active stays core-good.
+    fs.writeFileSync(
+      path.join(dataDir, "cores", "state.json"),
+      JSON.stringify({ active: "core-good", previous: null, failures: 0, unproven: false }),
+    );
+    const bw = spawn("broadwayd", ["-a", "127.0.0.1", "-p", String(bwPort), `:${disp}`], { stdio: "ignore" });
+    await sleep(400);
+    const env = {
+      ...process.env,
+      HOME: homeDir,
+      XDG_DATA_HOME: path.join(homeDir, "xdg-data"),
+      XDG_CACHE_HOME: path.join(homeDir, "xdg-cache"),
+      GDK_BACKEND: "broadway",
+      BROADWAY_DISPLAY: `:${disp}`,
+      EVOLUTIO_NO_KEYCHAIN: "1",
+      EVOLUTIO_CORE_ALIVE_TIMEOUT_SECS: "3",
+      EVOLUTIO_CORE_HEALTHY_SECS: "2",
+      RUST_LOG: "info",
+      NO_COLOR: "1",
+    };
+    delete env.WAYLAND_DISPLAY;
+    delete env.DISPLAY;
+
+    const app1 = spawn(BIN, ["--data", dataDir], { env, stdio: ["ignore", "pipe", "pipe"] });
+    let logs1 = "";
+    app1.stdout.on("data", (d) => (logs1 += d.toString()));
+    app1.stderr.on("data", (d) => (logs1 += d.toString()));
+    let app2 = null;
+    let ch = null;
+    try {
+      await waitFor("D1 first copy heartbeat", () => /frame heartbeat received/.test(logs1), 20000, 100);
+      // Also proves native window event loop + page heartbeat mark core-good healthy (failures -> 0)!
+      await waitFor(
+        "D1 first copy marked healthy",
+        () => {
+          const st = JSON.parse(fs.readFileSync(path.join(dataDir, "cores", "state.json"), "utf8"));
+          return st.active === "core-good" && st.failures === 0;
+        },
+        15000,
+        150,
+      );
+      app2 = spawn(BIN, ["--data", dataDir], { env, stdio: ["ignore", "pipe", "pipe"] });
+      let stderr2 = "";
+      let exit2 = null;
+      app2.stderr.on("data", (d) => (stderr2 += d.toString()));
+      app2.on("exit", (code) => {
+        exit2 = code;
+      });
+      await waitFor("D1 second copy already-open message", () => stderr2.toLowerCase().includes("already open"), 10000, 100);
+      // Leave the GTK dialog open for > alive timeout (4s) — launcher must NOT kill or revert core-good!
+      await sleep(4000);
+      if (exit2 !== null) {
+        throw new Error(`D1 FAILED: second copy exited (${exit2}) while GTK dialog should still be open`);
+      }
+      const stOpen = JSON.parse(fs.readFileSync(path.join(dataDir, "cores", "state.json"), "utf8"));
+      if (stOpen.active !== "core-good" || stOpen.failures !== 0) {
+        throw new Error(`D1 FAILED while dialog open: ${JSON.stringify(stOpen)}`);
+      }
+
+      ch = spawn(
+        "/usr/bin/chromium",
+        [
+          "--headless=new",
+          "--no-sandbox",
+          "--disable-gpu",
+          "--remote-debugging-port=0",
+          `--user-data-dir=${prof}`,
+          `http://127.0.0.1:${bwPort}/`,
+        ],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let cdpPort = 0;
+      ch.stderr.on("data", (d) => {
+        const m = d.toString().match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
+        if (m) cdpPort = Number(m[1]);
+      });
+      await waitFor("D1 broadway cdp", () => cdpPort > 0, 10000, 100);
+      await sleep(400);
+      const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json`)).json();
+      const pageTarget = targets.find((t) => t.type === "page");
+      const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+      await new Promise((r) => ws.addEventListener("open", r));
+      let id = 1;
+      const send = (method, params = {}) =>
+        new Promise((resolve) => {
+          const myId = id++;
+          const onMsg = (ev) => {
+            const m = JSON.parse(String(ev.data));
+            if (m.id === myId) {
+              ws.removeEventListener("message", onMsg);
+              resolve(m.result);
+            }
+          };
+          ws.addEventListener("message", onMsg);
+          ws.send(JSON.stringify({ id: myId, method, params }));
+        });
+      await send("Input.dispatchKeyEvent", {
+        type: "rawKeyDown",
+        key: "Enter",
+        code: "Enter",
+        windowsVirtualKeyCode: 13,
+        nativeVirtualKeyCode: 13,
+      });
+      await send("Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key: "Enter",
+        code: "Enter",
+        windowsVirtualKeyCode: 13,
+        nativeVirtualKeyCode: 13,
+      });
+      await waitFor("D1 second copy exited after Enter", () => exit2 !== null, 10000, 100);
+      ws.close();
+      if (exit2 === 0) throw new Error("D1 FAILED: expected non-zero exit after already-open dialog");
+      const stAfter = JSON.parse(fs.readFileSync(path.join(dataDir, "cores", "state.json"), "utf8"));
+      if (stAfter.active !== "core-good" || stAfter.failures !== 0) {
+        throw new Error(`D1 FAILED after dialog dismissed: ${JSON.stringify(stAfter)}`);
+      }
+      console.log("PASS native Round 3 D1: second copy showed already-open dialog without reverting custom core");
+    } finally {
+      if (app2) app2.kill("SIGKILL");
+      app1.kill("SIGKILL");
+      if (ch) ch.kill("SIGKILL");
+      bw.kill("SIGKILL");
+      await sleep(200);
+      fs.rmSync(work, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
+    }
+  }
+
+  // Round 3 D3: Switching cores in native window mode closes and reopens the window cleanly
+  // in both directions: (a) rebuilt core -> built-in core, (b) built-in core -> rebuilt core.
+  for (const [label, disp, startAt, expectActive] of [
+    ["D3a rebuilt->builtin", 89, "B", null],
+    ["D3b builtin->rebuilt", 90, "A", "core-good"],
+  ]) {
+    const bwPort = 18400 + disp;
+    const work = path.join(EVIDENCE_DIR, `L5-native-${label.replace(/[^a-z0-9]+/gi, "-")}`);
+    const dataDir = path.join(work, "data");
+    const homeDir = path.join(work, "home");
+    fs.rmSync(work, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
+    fs.mkdirSync(homeDir, { recursive: true });
+    const { lifeA, lifeB } = await craftCoreSwitchDataDir(dataDir, startAt, true);
+    const expectLife = startAt === "B" ? lifeA : lifeB;
+    const bw = spawn("broadwayd", ["-a", "127.0.0.1", "-p", String(bwPort), `:${disp}`], { stdio: "ignore" });
+    await sleep(400);
+    const env = {
+      ...process.env,
+      HOME: homeDir,
+      XDG_DATA_HOME: path.join(homeDir, "xdg-data"),
+      XDG_CACHE_HOME: path.join(homeDir, "xdg-cache"),
+      GDK_BACKEND: "broadway",
+      BROADWAY_DISPLAY: `:${disp}`,
+      EVOLUTIO_NO_KEYCHAIN: "1",
+      RUST_LOG: "info",
+      NO_COLOR: "1",
+    };
+    delete env.WAYLAND_DISPLAY;
+    delete env.DISPLAY;
+
+    const app = spawn(BIN, ["--data", dataDir], { env, stdio: ["ignore", "pipe", "pipe"] });
+    let logs = "";
+    let exitCode = null;
+    app.stdout.on("data", (d) => (logs += d.toString()));
+    app.stderr.on("data", (d) => (logs += d.toString()));
+    app.on("exit", (code) => {
+      exitCode = code;
+    });
+    try {
+      await waitFor(`${label} initial heartbeat`, () => /frame heartbeat received/.test(logs), 20000, 100);
+      await waitFor(
+        `${label} switched current life`,
+        () => fs.readFileSync(path.join(dataDir, "current"), "utf8").trim() === expectLife,
+        20000,
+        150,
+      );
+      const hbAtSwitch = (logs.match(/frame heartbeat received/g) || []).length;
+      await waitFor(
+        `${label} reopened window and resumed heartbeats`,
+        () => (logs.match(/frame heartbeat received/g) || []).length >= hbAtSwitch + 2,
+        25000,
+        200,
+      );
+      if (exitCode !== null) {
+        throw new Error(`${label} FAILED: launcher exited (${exitCode}) instead of staying open on the new core`);
+      }
+      const st = JSON.parse(fs.readFileSync(path.join(dataDir, "cores", "state.json"), "utf8"));
+      if (st.active !== expectActive) {
+        throw new Error(`${label} FAILED: expected active=${expectActive}, got ${JSON.stringify(st)}`);
+      }
+      console.log(`PASS native Round 3 ${label}: window reopened cleanly on ${expectActive || "built-in"} core`);
+    } finally {
+      app.kill("SIGKILL");
+      bw.kill("SIGKILL");
+      await sleep(200);
+      fs.rmSync(work, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
+    }
+  }
+
+  console.log("L1_NATIVE_ADAPTED PASSED (7/7).");
 } finally {
   sink.srv.close();
 }

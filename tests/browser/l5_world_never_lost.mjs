@@ -5,6 +5,8 @@
 // - `GET/PUT/DELETE /api/held-wish`
 // - Keeper `/recovery` lists earlier moments with age and restores one while keeping the replaced moment.
 
+import fs from "node:fs";
+import path from "node:path";
 import { startHarness, waitFor } from "./_harness.mjs";
 
 const BIN = process.argv[2];
@@ -82,8 +84,44 @@ try {
   if (restored !== "WORLD-MOMENT-ALPHA") {
     throw new Error(`Expected restored moment WORLD-MOMENT-ALPHA, got: ${restored}`);
   }
-  console.log("PASS 2/2 Keeper Recovery lists moments with age and restores while keeping replaced moment");
-  console.log("L5_WORLD_NEVER_LOST PASSED (2/2).");
+  console.log("PASS 2/3 Keeper Recovery lists moments with age and restores while keeping replaced moment");
+
+  // Round 3 Minor E: A stale page whose PUT /api/save gets 409 Conflict reloads itself so it cannot play on unsaved.
+  fs.writeFileSync(
+    path.join(h.dataDir, "genome/game/stale_409_check.html"),
+    "<!doctype html><html><body>stale 409 check</body></html>\n",
+  );
+  const staleTab = await h.openTab(`${h.playOrigin}/game/stale_409_check.html`);
+  await waitFor("stale play-origin page loaded", () => staleTab.eval(`document.readyState === "complete"`), 15000, 150);
+  // Load current save epoch into evo.js, then restore another moment via Keeper so staleTab's epoch is stale!
+  await staleTab.eval(`(async () => {
+    const m = await import("/bridge/evo.js");
+    await m.evo.load();
+    window.__staleBefore409 = true;
+  })()`);
+  await keeper.eval(`document.querySelector("#moments-list li button").click()`);
+  await waitFor(
+    "save epoch bumped after second restore",
+    async () => {
+      const st = await play.eval(`fetch("/api/status", { credentials: "same-origin" }).then(r => r.json())`);
+      return Number(st.saveEpoch) >= 3;
+    },
+    10000,
+    150,
+  );
+  // Trigger evo.save() from staleTab -> receives 409 Conflict -> MUST reload page (clearing window.__staleBefore409)!
+  await staleTab.eval(`(async () => {
+    const m = await import("/bridge/evo.js");
+    await m.evo.save(new Uint8Array([1, 2, 3, 4]));
+  })()`).catch(() => {});
+  await waitFor(
+    "stale page reloaded on 409 Conflict",
+    () => staleTab.eval(`window.__staleBefore409 !== true`).catch(() => false),
+    10000,
+    150,
+  );
+  console.log("PASS 3/3 evo.save() reloaded stale page on 409 Conflict (Round 3 E)");
+  console.log("L5_WORLD_NEVER_LOST PASSED (3/3).");
 } finally {
   await h.cleanup();
 }

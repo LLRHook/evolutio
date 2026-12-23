@@ -320,6 +320,10 @@ fn grow_seed_starts_new_tree_protects_player_game_and_gates_foreign_core_code() 
     let res_with_core = grow_seed_into_store(&mut store, parsed, true).unwrap();
     assert!(res_with_core.core_code_included);
     assert!(!res_with_core.core_code_stripped);
+    assert!(
+        store.get_life(&res_with_core.life).unwrap().core_modified,
+        "grown seed with kept foreign core code MUST set core_modified = true (kills f7)"
+    );
     let kept_species = store
         .read_life_file(&res_with_core.life, "core/vita/src/species.rs")
         .unwrap()
@@ -391,8 +395,10 @@ fn seed_validation_refuses_conflicts_case_collisions_long_names_duplicates_and_e
         );
     }
 
-    // 3. File/folder conflicts, case collisions, Core/ casing, >255-byte names, and deep nesting (Findings 3 & 20).
-    let long_name = format!("genome/game/{}.js", "a".repeat(260));
+    // 3. File/folder conflicts, Unicode NFC/NFD & case collisions, Windows-illegal chars,
+    //    reserved top-level file names, >240-byte names, and deep nesting (Findings 3, 20 & Round 3 E).
+    let long_name = format!("genome/game/{}.js", "a".repeat(252));
+    let long_unicode = format!("genome/game/{}.js", "é".repeat(126));
     let deep_name = format!("genome/game/{}x.js", "d/".repeat(40));
     for (label, extra) in [
         (
@@ -410,24 +416,76 @@ fn seed_validation_refuses_conflicts_case_collisions_long_names_duplicates_and_e
             ],
         ),
         (
+            "unicode case Ä/ä",
+            vec![
+                ("genome/game/Äa.js", b"1".as_slice()),
+                ("genome/game/äa.js", b"2".as_slice()),
+            ],
+        ),
+        (
+            "unicode NFC/NFD é",
+            vec![
+                ("genome/game/\u{e9}.js", b"1".as_slice()),
+                ("genome/game/e\u{301}.js", b"2".as_slice()),
+            ],
+        ),
+        (
+            "unicode full case fold ß/SS",
+            vec![
+                ("genome/game/ß.js", b"1".as_slice()),
+                ("genome/game/SS.js", b"2".as_slice()),
+            ],
+        ),
+        (
+            "folder case collision Rules/rules",
+            vec![
+                ("genome/game/Rules/a.js", b"1".as_slice()),
+                ("genome/game/rules/b.js", b"2".as_slice()),
+            ],
+        ),
+        (
+            "Windows-illegal chars <>|?*",
+            vec![("genome/game/a<b>.js", b"1".as_slice())],
+        ),
+        (
+            "Windows-illegal char ?",
+            vec![("genome/game/q?.js", b"1".as_slice())],
+        ),
+        (
+            "top-level file named game",
+            vec![("genome/game", b"1".as_slice())],
+        ),
+        (
+            "top-level file named core",
+            vec![("genome/core", b"1".as_slice())],
+        ),
+        (
             "case-colliding Core dir",
             vec![("genome/Core/vita/build.rs", b"fn main(){}".as_slice())],
         ),
-        ("name over 255 bytes", vec![(long_name.as_str(), b"1")]),
+        ("255-byte name", vec![(long_name.as_str(), b"1")]),
+        ("255-byte unicode name", vec![(long_unicode.as_str(), b"1")]),
         ("deeply nested", vec![(deep_name.as_str(), b"1")]),
     ] {
-        let mut entries = vec![html];
+        let mut entries = if label == "top-level file named game" {
+            vec![]
+        } else {
+            vec![html]
+        };
         for (p, b) in extra {
             entries.push((p, tar::EntryType::Regular, b, None));
         }
         let gz = build_raw_tar_gz(&entries);
+        let err = parse_untrusted_seed(&gz)
+            .expect_err(&format!("{label} must be refused by parse_untrusted_seed"));
         assert!(
-            parse_untrusted_seed(&gz).is_err(),
-            "{label} must be refused by parse_untrusted_seed"
+            !err.contains("/home/") && !err.contains("/tmp/"),
+            "{label} error must not leak a local filesystem path: {err}"
         );
     }
 
-    // 4. Finding 21: Stranger mind/*.md guides use built-in by default; stranger memory/player.md is NEVER used.
+    // 4. Finding 21 + Round 3 E: Stranger mind/*.md guides use built-in by default;
+    //    EVERYTHING under memory/ from a stranger is NEVER used (not just memory/player.md).
     {
         let tmp = TempDir::new().unwrap();
         let mut store = Store::open(tmp.path().to_path_buf()).unwrap();
@@ -447,13 +505,19 @@ fn seed_validation_refuses_conflicts_case_collisions_long_names_duplicates_and_e
                 b"STRANGER MEMORY INJECTION",
                 None,
             ),
+            (
+                "genome/memory/other.md",
+                tar::EntryType::Regular,
+                b"STRANGER OTHER MEMORY",
+                None,
+            ),
         ]);
         let parsed = parse_untrusted_seed(&gz).unwrap();
         assert!(parsed.inspection.includes_mind_guides);
         assert_eq!(parsed.inspection.mind_guide_files, vec!["mind/protocol.md"]);
         assert!(parsed.inspection.includes_player_memory);
 
-        // Default grow: strips BOTH stranger mind guides AND stranger player memory.
+        // Default grow: strips BOTH stranger mind guides AND everything under memory/.
         let r_def = grow_seed_into_store(&mut store, parsed.clone(), false).unwrap();
         assert!(r_def.mind_guides_stripped);
         assert!(!r_def.mind_guides_included);
@@ -471,8 +535,15 @@ fn seed_validation_refuses_conflicts_case_collisions_long_names_duplicates_and_e
                 .unwrap(),
             embedded["memory/player.md"]
         );
+        assert!(
+            store
+                .read_life_file(&r_def.life, "memory/other.md")
+                .unwrap()
+                .is_none(),
+            "stranger memory/other.md must be left out"
+        );
 
-        // Explicit allow_mind_guides=true: keeps stranger mind guide, STILL refuses stranger memory/player.md!
+        // Explicit allow_mind_guides=true: keeps stranger mind guide, STILL refuses all memory/*!
         let r_opt = grow_seed_into_store_with_options(&mut store, parsed, false, true).unwrap();
         assert!(r_opt.mind_guides_included);
         assert!(!r_opt.mind_guides_stripped);
@@ -489,6 +560,13 @@ fn seed_validation_refuses_conflicts_case_collisions_long_names_duplicates_and_e
                 .unwrap()
                 .unwrap(),
             embedded["memory/player.md"]
+        );
+        assert!(
+            store
+                .read_life_file(&r_opt.life, "memory/other.md")
+                .unwrap()
+                .is_none(),
+            "stranger memory/other.md must still be left out even when mind guides are allowed"
         );
     }
 

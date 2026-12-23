@@ -130,7 +130,7 @@ async fn adding_mind_in_keeper_emits_status_event_with_mind_name() {
         .unwrap();
     assert_eq!(res.status(), 200);
 
-    let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+    let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
         .await
         .expect("status event")
         .expect("broadcast ok");

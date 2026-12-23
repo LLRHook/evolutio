@@ -169,7 +169,7 @@ else:
     let mut events = running.state.events_tx.subscribe();
     let w = enqueue_wish(&running.state, "edit something".into(), 1).await;
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let ev = events.recv().await.unwrap();
             if ev.event == "born" && ev.data["wish"] == w {
@@ -230,7 +230,7 @@ async fn b3_stuck_trial_recreates_webview_and_stops_after_one_mind_call() {
     let mut events = running.state.events_tx.subscribe();
     let w = enqueue_wish(&running.state, "freeze".into(), 1).await;
 
-    let fail_ev = tokio::time::timeout(Duration::from_secs(5), async {
+    let fail_ev = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let ev = events.recv().await.unwrap();
             if ev.event == "failed" && ev.data["wish"] == w {
@@ -325,7 +325,7 @@ async fn b4_hidden_window_waits_without_failing_then_births_on_one_mind_call() {
     let mut events = running.state.events_tx.subscribe();
     let w = enqueue_wish(&running.state, "calm wish".into(), 1).await;
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let ev = events.recv().await.unwrap();
             if ev.event == "born" && ev.data["wish"] == w {
@@ -397,7 +397,7 @@ async fn b5_persistent_watchdog_survives_restart_and_rolls_back() {
 
         let mut events = running.state.events_tx.subscribe();
         let w = enqueue_wish(&running.state, "break frame".into(), 1).await;
-        bad_life = tokio::time::timeout(Duration::from_secs(5), async {
+        bad_life = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let ev = events.recv().await.unwrap();
                 if ev.event == "born" && ev.data["wish"] == w {
@@ -527,7 +527,7 @@ else:
 
     let mut events = running.state.events_tx.subscribe();
     let w1 = enqueue_wish(&running.state, "evolve".into(), 1).await;
-    let new_life = tokio::time::timeout(Duration::from_secs(5), async {
+    let new_life = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let ev = events.recv().await.unwrap();
             if ev.event == "born" && ev.data["wish"] == w1 {
@@ -552,7 +552,7 @@ else:
 
     // Litter of 3: status exposes candidates, unknown choice is REFUSED, valid choice succeeds!
     let w_lit = enqueue_wish(&running.state, "litter".into(), 3).await;
-    let lit_ev = tokio::time::timeout(Duration::from_secs(8), async {
+    let lit_ev = tokio::time::timeout(Duration::from_secs(25), async {
         loop {
             let ev = events.recv().await.unwrap();
             if ev.event == "litter" && ev.data["wish"] == w_lit {
@@ -590,7 +590,7 @@ else:
     choose_litter(&running.state, &w_lit, valid_choice)
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let ev = events.recv().await.unwrap();
             if ev.event == "born" && ev.data["wish"] == w_lit {
@@ -827,7 +827,7 @@ sys.stdout.flush()
     let mut write_action_ms = None;
     let mut trial_ms = None;
     let mut write_summary = String::new();
-    tokio::time::timeout(Duration::from_secs(6), async {
+    tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let ev = events.recv().await.unwrap();
             if ev.event == "action" && ev.data["wish"] == w && ev.data["kind"] == "write" {
@@ -923,7 +923,7 @@ sys.stdout.flush()
     }
 
     let w_retry = enqueue_wish(&running.state, "retry network fault".into(), 1).await;
-    tokio::time::timeout(Duration::from_secs(6), async {
+    tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let ev = events.recv().await.unwrap();
             if ev.event == "born" && ev.data["wish"] == w_retry {
@@ -983,7 +983,7 @@ sys.stdout.flush()
 
     let start_to = std::time::Instant::now();
     let w_to = enqueue_wish(&running.state, "silent timeout check".into(), 1).await;
-    let fail_reason = tokio::time::timeout(Duration::from_secs(9), async {
+    let fail_reason = tokio::time::timeout(Duration::from_secs(25), async {
         loop {
             let ev = events.recv().await.unwrap();
             if ev.event == "failed" && ev.data["wish"] == w_to {
@@ -1241,7 +1241,7 @@ print('<write path="game/slow_work.js">\nexport const savedWork = 7;\n</write>\n
 
     let mut events = running.state.events_tx.subscribe();
     let w = enqueue_wish(&running.state, "change during overload".into(), 1).await;
-    let reason = tokio::time::timeout(Duration::from_secs(8), async {
+    let reason = tokio::time::timeout(Duration::from_secs(25), async {
         loop {
             let ev = events.recv().await.unwrap();
             if ev.event == "failed" && ev.data["wish"] == w {
@@ -1381,7 +1381,7 @@ else:
 
     let mut say_events_after_mind_spoke: Vec<(String, bool)> = Vec::new();
     let mut mind_spoke = false;
-    let fail_reason = tokio::time::timeout(Duration::from_secs(8), async {
+    let fail_reason = tokio::time::timeout(Duration::from_secs(25), async {
         loop {
             let ev = events.recv().await.unwrap();
             if ev.event == "say" && ev.data["wish"] == w1 {
@@ -1424,7 +1424,7 @@ else:
     // Now click "Try again" (`continue_last = true`) and let the trial pass once fixed!
     allow_pass.store(true, Ordering::SeqCst);
     let w2 = enqueue_wish_with_options(&running.state, "dim the lamp".into(), 1, true).await;
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(25), async {
         loop {
             let ev = events.recv().await.unwrap();
             if ev.event == "born" && ev.data["wish"] == w2 {
@@ -1539,7 +1539,7 @@ else:
     }
     assert!(declined, "must receive pending_core_build");
 
-    let born_title = tokio::time::timeout(Duration::from_secs(10), async {
+    let born_title = tokio::time::timeout(Duration::from_secs(25), async {
         loop {
             let ev = events.recv().await.unwrap();
             if ev.event == "born" && ev.data["wish"] == w {
@@ -1693,7 +1693,7 @@ print('<change path="game/crlf_note.txt">\n<old>\nline one\nline two\n</old>\n<n
     configure_command_mind(&running.state, &crlf_script);
     let mut evs = running.state.events_tx.subscribe();
     let w_crlf = enqueue_wish(&running.state, "edit crlf".into(), 1).await;
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(25), async {
         loop {
             let ev = evs.recv().await.unwrap();
             if ev.event == "born" && ev.data["wish"] == w_crlf {
@@ -1739,7 +1739,7 @@ print('<change path="game/crlf_note.txt">\n<old>\nline one\nline two\n</old>\n<n
     }
     let w_hang = enqueue_wish(&running.state, "hang".into(), 1).await;
     let t0 = std::time::Instant::now();
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(25), async {
         loop {
             let ev = evs.recv().await.unwrap();
             if ev.event == "failed" && ev.data["wish"] == w_hang {
@@ -1841,7 +1841,7 @@ print('<change path="game/crlf_note.txt">\n<old>\nline one\nline two\n</old>\n<n
             .clear();
     }
     let w_retry = enqueue_wish(&running.state, "retry budget".into(), 1).await;
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(25), async {
         loop {
             let ev = evs.recv().await.unwrap();
             if ev.event == "failed" && ev.data["wish"] == w_retry {

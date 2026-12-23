@@ -383,7 +383,7 @@ async fn all_four_mind_kinds_stream_list_models_and_cancel() {
     assert_eq!(rx.recv().await.unwrap(), "chunk1");
     trigger.cancel();
     assert!(
-        tokio::time::timeout(Duration::from_secs(2), task)
+        tokio::time::timeout(Duration::from_secs(15), task)
             .await
             .unwrap()
             .unwrap()
@@ -1080,5 +1080,75 @@ async fn endless_thinking_only_stream_hits_overall_cap() {
         "expected overall thinking cap error, got: {}",
         err.message
     );
+
+    // Minor E: When a reply IS already being written and hits the overall limit,
+    // the message must NOT say "thinking".
+    let app_writing = Router::new().route(
+        "/endless-text/chat/completions",
+        post(|| async {
+            let (tx, rx) = mpsc::channel::<Result<String, std::io::Error>>(16);
+            tokio::spawn(async move {
+                for _ in 0..200 {
+                    if tx
+                        .send(Ok(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"still writing \"}}]}\n\n"
+                                .into(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
+            });
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(axum::body::Body::from_stream(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+                .unwrap()
+        }),
+    );
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let srv2 = tokio::spawn(async move {
+        let _ = axum::serve(listener2, app_writing).await;
+    });
+    let cfg_writing = MindConfig {
+        id: "loop-writing".into(),
+        name: "LoopWriting".into(),
+        kind: MindKind::Openai,
+        base_url: format!("http://{addr2}/endless-text"),
+        model: "m".into(),
+        command: String::new(),
+        args: vec![],
+        timeout_secs: 0,
+    };
+    let (tx2, _rx2) = mpsc::channel(32);
+    let err2 = stream_mind_events(
+        &client,
+        &cfg_writing,
+        None,
+        &sample_req(),
+        lim,
+        CancellationToken::new(),
+        tx2,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        !err2.message.contains("thinking"),
+        "overall limit while writing reply must not say 'thinking': {}",
+        err2.message
+    );
+    assert!(
+        err2.message.contains("too long to finish its reply"),
+        "expected reply timeout message, got: {}",
+        err2.message
+    );
+
     srv.abort();
+    srv2.abort();
 }

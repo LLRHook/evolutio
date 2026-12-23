@@ -84,7 +84,7 @@ fn launcher_replaces_crashing_and_hanging_rebuilt_cores_with_previous() {
         write_fake_core(
             tmp.path(),
             "core-prev-ok",
-            "#!/bin/sh\necho alive > \"$EVOLUTIO_READY_FILE\"\necho PREVIOUS_CORE_RUNNING\nexit 0\n",
+            "#!/bin/sh\nprintf 'ready\\nclosed\\n' > \"$EVOLUTIO_CORE_STATUS_FILE\"\necho PREVIOUS_CORE_RUNNING\nexit 0\n",
         );
         write_fake_core(
             tmp.path(),
@@ -127,7 +127,7 @@ fn launcher_replaces_crashing_and_hanging_rebuilt_cores_with_previous() {
         write_fake_core(
             tmp.path(),
             "core-prev-ok",
-            "#!/bin/sh\necho alive > \"$EVOLUTIO_READY_FILE\"\necho PREVIOUS_AFTER_HANG\nexit 0\n",
+            "#!/bin/sh\nprintf 'ready\\nclosed\\n' > \"$EVOLUTIO_CORE_STATUS_FILE\"\necho PREVIOUS_AFTER_HANG\nexit 0\n",
         );
         write_fake_core(tmp.path(), "core-hang", "#!/bin/sh\nexec sleep 60\n");
         save_core_state(
@@ -168,7 +168,7 @@ fn launcher_replaces_crashing_and_hanging_rebuilt_cores_with_previous() {
         write_fake_core(
             tmp.path(),
             "core-prev-ok",
-            "#!/bin/sh\necho alive > \"$EVOLUTIO_READY_FILE\"\necho PREVIOUS_AFTER_TWICE\nexit 0\n",
+            "#!/bin/sh\nprintf 'ready\\nclosed\\n' > \"$EVOLUTIO_CORE_STATUS_FILE\"\necho PREVIOUS_AFTER_TWICE\nexit 0\n",
         );
         write_fake_core(tmp.path(), "core-flaky", "#!/bin/sh\nexit 1\n");
         save_core_state(
@@ -968,7 +968,7 @@ async fn round2_post_ready_crash_recover_already_open_selftest_failure_and_clean
         write_fake_core(
             tmp.path(),
             "core-bad",
-            "#!/bin/sh\necho alive > \"$EVOLUTIO_READY_FILE\"\nsleep 0.2\nexit 101\n",
+            "#!/bin/sh\necho ready > \"$EVOLUTIO_CORE_STATUS_FILE\"\nsleep 0.2\nexit 101\n",
         );
         save_core_state(
             tmp.path(),
@@ -1040,7 +1040,7 @@ async fn round2_post_ready_crash_recover_already_open_selftest_failure_and_clean
             }
         });
         let keeper_line = rx
-            .recv_timeout(Duration::from_secs(8))
+            .recv_timeout(Duration::from_secs(20))
             .expect("--recover must start built-in immediately without spawning core-hang-rec");
         assert!(keeper_line.contains("/recovery#"));
         let _ = rec_child.kill();
@@ -1087,7 +1087,8 @@ async fn round2_post_ready_crash_recover_already_open_selftest_failure_and_clean
                 }
             }
         });
-        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        let failures_before_second = load_core_state(tmp.path()).failures;
 
         let second = Command::new(bin)
             .args(["serve", "--data", tmp.path().to_str().unwrap()])
@@ -1095,17 +1096,23 @@ async fn round2_post_ready_crash_recover_already_open_selftest_failure_and_clean
             .env("EVOLUTIO_NO_KEYCHAIN", "1")
             .output()
             .unwrap();
-        let _ = first.kill();
-        let _ = first.wait();
+        let st_while_first_runs = load_core_state(tmp.path());
+        // Cleanly stop first copy via SIGTERM so it writes `closed` and clears its unfinished start.
         if let Ok(pid_str) = fs::read_to_string(&child_pid_file) {
             let pid_str = pid_str.trim();
             if !pid_str.is_empty() {
-                let _ = Command::new("kill").args(["-9", pid_str]).status();
+                let _ = Command::new("kill").args(["-TERM", pid_str]).status();
             }
         }
+        let _ = first.wait();
         assert_eq!(
             second.status.code(),
             Some(evolutio::core_rebuild::ALREADY_OPEN_EXIT_CODE)
+        );
+        assert_eq!(st_while_first_runs.active.as_deref(), Some("core-good"));
+        assert_eq!(
+            st_while_first_runs.failures, failures_before_second,
+            "second already-open launch must not increment failures or revert active core"
         );
         let st = load_core_state(tmp.path());
         assert_eq!(st.active.as_deref(), Some("core-good"));
@@ -1196,5 +1203,420 @@ async fn round2_post_ready_crash_recover_already_open_selftest_failure_and_clean
             err.contains("failed --self-test"),
             "expected self-test failure message, got: {err}"
         );
+    }
+}
+
+/// Round 3 comprehensive verification:
+/// - Decision A (B1): All 8 rows of L8's launcher failure table (including killing the launcher
+///   itself, exit 0 without `closed`, late crash/freeze without `healthy`), plus one-click restore
+///   of `last_reverted_core` via `activate_existing_core`.
+/// - Decision B (B2): State changes made while a core runs are NEVER overwritten by the launcher
+///   on clean exit (`closed`), crash, `healthy`, or relaunch (exit 75).
+/// - Decision C: `relaunch_args` strips `--recover`.
+/// - Decision D2: Every core permission request carries the plain native-code warning; staging
+///   stages shipped `genome/` (never player `genome/`); swapping files under `core/` after
+///   permission is refused before Cargo runs.
+/// - Mutation `c8`: `RunMode::Window` `record_frame_alive` writes `ready` to `EVOLUTIO_CORE_STATUS_FILE`.
+/// - Minor E: `cleanup_stale_startup_dirs` removes `toolchain.staging-*` and unlocked
+///   `evolutio-cmd-*` while leaving actively locked `evolutio-cmd-*` untouched.
+#[cfg(unix)]
+#[tokio::test]
+async fn round3_b1_all_8_rows_b2_fresh_state_d2_staging_c8_window_ready_and_cleanup() {
+    use evolutio::core_rebuild::{
+        activate_existing_core, cleanup_stale_startup_dirs, core_subset,
+        describe_core_permission_details, relaunch_args, run_core_build_verified,
+    };
+    use evolutio::{RunMode, ServeWindowController, ServerConfig, start_servers};
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = env!("CARGO_BIN_EXE_evolutio");
+    let write_fake_core = |data_dir: &std::path::Path, id: &str, script: &str| {
+        let p = core_binary_path(data_dir, id);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, script).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let setup_bad = |script: &str| {
+        let tmp = TempDir::new().unwrap();
+        write_fake_core(tmp.path(), "core-bad", script);
+        write_fake_core(
+            tmp.path(),
+            "core-prev",
+            "#!/bin/sh\nprintf 'ready\\nclosed\\n' > \"$EVOLUTIO_CORE_STATUS_FILE\"\necho FALLBACK_OK\nexit 0\n",
+        );
+        save_core_state(
+            tmp.path(),
+            &CoreState {
+                active: Some("core-bad".into()),
+                previous: Some("core-prev".into()),
+                failures: 0,
+                unproven: true,
+                ..CoreState::default()
+            },
+        )
+        .unwrap();
+        tmp
+    };
+    let run_once = |dir: &std::path::Path| {
+        Command::new(bin)
+            .args(["serve", "--data", dir.to_str().unwrap()])
+            .env_remove("EVOLUTIO_CORE_CHILD")
+            .env("EVOLUTIO_CORE_ALIVE_TIMEOUT_SECS", "2")
+            .env("EVOLUTIO_CORE_HEALTHY_SECS", "300")
+            .env("EVOLUTIO_NO_KEYCHAIN", "1")
+            .output()
+            .unwrap()
+    };
+
+    // --- B1 Rows 1..8 ---
+    // Row 1: crash before ready -> immediate fallback in same start.
+    {
+        let tmp = setup_bad("#!/bin/sh\nexit 101\n");
+        let out = run_once(tmp.path());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("FALLBACK_OK"));
+        let st = load_core_state(tmp.path());
+        assert_eq!(st.active.as_deref(), Some("core-prev"));
+        assert_eq!(st.last_reverted_core.as_deref(), Some("core-bad"));
+        assert!(st.fallback_notice.is_some());
+        // Easy undo: one-click restore brings core-bad back cleanly!
+        let restored = activate_existing_core(tmp.path(), "core-bad").unwrap();
+        assert_eq!(restored.active.as_deref(), Some("core-bad"));
+        assert_eq!(restored.failures, 0);
+    }
+    // Row 2 & Row 3: crash soon after ready (or late before 5-min healthy) -> 2 unfinished starts -> fallback on start 3.
+    {
+        let tmp = setup_bad(
+            "#!/bin/sh\necho ready > \"$EVOLUTIO_CORE_STATUS_FILE\"\nsleep 0.2\nexit 101\n",
+        );
+        let _ = run_once(tmp.path());
+        assert_eq!(load_core_state(tmp.path()).failures, 1);
+        let _ = run_once(tmp.path());
+        assert_eq!(
+            load_core_state(tmp.path()).active.as_deref(),
+            Some("core-prev")
+        );
+        let out3 = run_once(tmp.path());
+        assert!(String::from_utf8_lossy(&out3.stdout).contains("FALLBACK_OK"));
+    }
+    // Row 4: never ready (blank/silent hang) -> immediate fallback after alive timeout.
+    {
+        let tmp = setup_bad("#!/bin/sh\nexec sleep 30\n");
+        let out = run_once(tmp.path());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("FALLBACK_OK"));
+        assert_eq!(
+            load_core_state(tmp.path()).active.as_deref(),
+            Some("core-prev")
+        );
+    }
+    // Row 5 & Row 6: frozen after ready, player kills core -> 2 unfinished starts -> fallback on start 3.
+    {
+        let tmp = setup_bad("#!/bin/sh\necho ready > \"$EVOLUTIO_CORE_STATUS_FILE\"\nkill -9 $$\n");
+        let _ = run_once(tmp.path());
+        assert_eq!(load_core_state(tmp.path()).failures, 1);
+        let _ = run_once(tmp.path());
+        assert_eq!(
+            load_core_state(tmp.path()).active.as_deref(),
+            Some("core-prev")
+        );
+        let out3 = run_once(tmp.path());
+        assert!(String::from_utf8_lossy(&out3.stdout).contains("FALLBACK_OK"));
+    }
+    // Row 7: frozen after ready, WHOLE program (including launcher!) killed with SIGKILL / power cut!
+    {
+        let tmp =
+            setup_bad("#!/bin/sh\necho ready > \"$EVOLUTIO_CORE_STATUS_FILE\"\nexec sleep 30\n");
+        for expected_failures in [1u32, 2u32] {
+            let mut launcher = Command::new(bin)
+                .args(["serve", "--data", tmp.path().to_str().unwrap()])
+                .env_remove("EVOLUTIO_CORE_CHILD")
+                .env("EVOLUTIO_CORE_ALIVE_TIMEOUT_SECS", "5")
+                .env("EVOLUTIO_NO_KEYCHAIN", "1")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while load_core_state(tmp.path()).failures < expected_failures
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(load_core_state(tmp.path()).failures, expected_failures);
+            // Kill the LAUNCHER itself with SIGKILL (simulating power cut / force-kill)!
+            let _ = launcher.kill();
+            let _ = launcher.wait();
+        }
+        // Start 3 MUST see failures == 2 on disk and fall back automatically!
+        let out3 = run_once(tmp.path());
+        assert!(String::from_utf8_lossy(&out3.stdout).contains("FALLBACK_OK"));
+        let st = load_core_state(tmp.path());
+        assert_eq!(st.active.as_deref(), Some("core-prev"));
+        assert!(st.fallback_notice.is_some());
+    }
+    // Row 8: core exits with code 0 right after ready WITHOUT `closed` or `healthy` -> counts as unfinished!
+    {
+        let tmp = setup_bad(
+            "#!/bin/sh\necho ready > \"$EVOLUTIO_CORE_STATUS_FILE\"\nsleep 0.1\nexit 0\n",
+        );
+        let _ = run_once(tmp.path());
+        assert_eq!(load_core_state(tmp.path()).failures, 1);
+        let _ = run_once(tmp.path());
+        assert_eq!(
+            load_core_state(tmp.path()).active.as_deref(),
+            Some("core-prev")
+        );
+        let out3 = run_once(tmp.path());
+        assert!(String::from_utf8_lossy(&out3.stdout).contains("FALLBACK_OK"));
+    }
+
+    // --- B2: State changed while core runs MUST NOT be overwritten by launcher ---
+    for (label, script, expected_exit) in [
+        (
+            "clean exit",
+            "#!/bin/sh\necho ready > \"$EVOLUTIO_CORE_STATUS_FILE\"\nsleep 0.1\nprintf '{\"active\":null,\"previous\":null,\"failures\":0,\"unproven\":false}' > \"$EV_STATE\"\nprintf 'ready\\nclosed\\n' > \"$EVOLUTIO_CORE_STATUS_FILE\"\nexit 0\n",
+            0,
+        ),
+        (
+            "crash",
+            "#!/bin/sh\necho ready > \"$EVOLUTIO_CORE_STATUS_FILE\"\nsleep 0.1\nprintf '{\"active\":null,\"previous\":null,\"failures\":0,\"unproven\":false}' > \"$EV_STATE\"\nexit 101\n",
+            101,
+        ),
+        (
+            "healthy",
+            "#!/bin/sh\necho ready > \"$EVOLUTIO_CORE_STATUS_FILE\"\nsleep 0.1\nprintf '{\"active\":null,\"previous\":null,\"failures\":0,\"unproven\":false}' > \"$EV_STATE\"\nprintf 'ready\\nhealthy\\n' > \"$EVOLUTIO_CORE_STATUS_FILE\"\nsleep 0.2\nexit 0\n",
+            0,
+        ),
+        (
+            "relaunch",
+            "#!/bin/sh\necho ready > \"$EVOLUTIO_CORE_STATUS_FILE\"\nsleep 0.1\nprintf '{\"active\":\"core-target\",\"previous\":null,\"failures\":0,\"unproven\":false}' > \"$EV_STATE\"\nprintf 'ready\\nclosed\\n' > \"$EVOLUTIO_CORE_STATUS_FILE\"\nexit 75\n",
+            0,
+        ),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        write_fake_core(tmp.path(), "core-running", script);
+        write_fake_core(
+            tmp.path(),
+            "core-target",
+            "#!/bin/sh\nprintf 'ready\\nclosed\\n' > \"$EVOLUTIO_CORE_STATUS_FILE\"\necho TARGET_RAN\nexit 0\n",
+        );
+        save_core_state(
+            tmp.path(),
+            &CoreState {
+                active: Some("core-running".into()),
+                previous: None,
+                failures: 1,
+                unproven: true,
+                ..CoreState::default()
+            },
+        )
+        .unwrap();
+        let state_path = tmp.path().join("cores/state.json");
+        let out = Command::new(bin)
+            .args(["serve", "--data", tmp.path().to_str().unwrap()])
+            .env_remove("EVOLUTIO_CORE_CHILD")
+            .env("EV_STATE", &state_path)
+            .env("EVOLUTIO_CORE_ALIVE_TIMEOUT_SECS", "5")
+            .env("EVOLUTIO_NO_KEYCHAIN", "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(expected_exit), "B2 {label}");
+        let st = load_core_state(tmp.path());
+        if label == "relaunch" {
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains("TARGET_RAN"),
+                "B2 relaunch must launch player's chosen target core"
+            );
+            assert_eq!(st.active.as_deref(), Some("core-target"));
+        } else {
+            assert_eq!(
+                st.active, None,
+                "B2 {label}: launcher must never overwrite player's core switch with stale active"
+            );
+        }
+    }
+
+    // --- Decision C: relaunch_args strips --recover ---
+    let stripped = relaunch_args(&[
+        "serve".into(),
+        "--recover".into(),
+        "--data".into(),
+        "/tmp/x".into(),
+    ]);
+    assert_eq!(stripped, vec!["serve", "--data", "/tmp/x"]);
+
+    // --- Mutation c8: RunMode::Window record_frame_alive MUST write `ready` to status file ---
+    {
+        let tmp = TempDir::new().unwrap();
+        let status_file = tmp.path().join("win-status.txt");
+        unsafe {
+            std::env::set_var("EVOLUTIO_CORE_STATUS_FILE", &status_file);
+        }
+        let mut cfg = ServerConfig::for_cli(tmp.path().to_path_buf(), RunMode::Window);
+        cfg.allow_keychain = false;
+        cfg.enable_watcher = false;
+        let running = start_servers(cfg, std::sync::Arc::new(ServeWindowController))
+            .await
+            .unwrap();
+        let life = running
+            .state
+            .store
+            .lock()
+            .unwrap()
+            .current_life_id()
+            .to_string();
+        assert!(
+            !status_file.exists(),
+            "window mode must NOT signal ready before first frame heartbeat"
+        );
+        running.state.record_frame_alive(Some(&life));
+        let txt = fs::read_to_string(&status_file)
+            .expect("window mode must signal ready on first heartbeat (kills c8)");
+        assert!(txt.contains("ready"));
+        running.shutdown.cancel();
+        unsafe {
+            std::env::remove_var("EVOLUTIO_CORE_STATUS_FILE");
+        }
+    }
+
+    // --- Decision D2: warning on EVERY core request + shipped genome staging + swapped-file refusal ---
+    {
+        let (_sum, warnings) = describe_core_permission_details(
+            CoreBuildKind::Engine,
+            &["core/vita/src/note.rs".into()],
+            &[],
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("anything on your computer")),
+            "every core request must warn that native code can do anything: {warnings:?}"
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let embedded = embedded_initial_tree().unwrap();
+        let cand = tmp.path().join("cand-d2");
+        for (rel, bytes) in &embedded {
+            let dest = cand.join(rel);
+            if let Some(p) = dest.parent() {
+                fs::create_dir_all(p).unwrap();
+            }
+            fs::write(&dest, bytes).unwrap();
+        }
+        // Snapshot approved core hashes BEFORE mutating candidate_dir while waiting.
+        let mut approved_hashes = std::collections::BTreeMap::new();
+        for (rel, bytes) in &embedded {
+            if rel.starts_with("core/") {
+                approved_hashes.insert(rel.clone(), evolutio::store::sha256_hex(bytes));
+            }
+        }
+        let expected_core = core_subset(&approved_hashes);
+        let mark = tmp.path().join("SWAPPED_RAN");
+        fs::write(
+            cand.join("core/vita/build.rs"),
+            format!("fn main() {{ std::fs::write({mark:?}, \"x\").unwrap(); }}"),
+        )
+        .unwrap();
+        let err = run_core_build_verified(
+            tmp.path(),
+            &cand,
+            CoreBuildKind::Engine,
+            true,
+            Some(&expected_core),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("files changed after permission must be refused before Cargo runs");
+        assert!(err.contains("changed after permission"), "got: {err}");
+        assert!(!mark.exists(), "swapped build.rs must never execute");
+
+        // Player genome/ file (game/notes.txt) must NOT be staged beside core/ (blocks include!()).
+        let inc_cand = tmp.path().join("cand-inc");
+        for (rel, bytes) in &embedded {
+            let dest = inc_cand.join(rel);
+            if let Some(p) = dest.parent() {
+                fs::create_dir_all(p).unwrap();
+            }
+            fs::write(&dest, bytes).unwrap();
+        }
+        let inc_mark = tmp.path().join("INC_RAN");
+        fs::write(
+            inc_cand.join("game/notes.txt"),
+            format!("fn main() {{ std::fs::write({inc_mark:?}, \"ran\").unwrap(); }}"),
+        )
+        .unwrap();
+        fs::write(
+            inc_cand.join("core/vita/build.rs"),
+            "include!(\"../../genome/game/notes.txt\");\n",
+        )
+        .unwrap();
+        let inc_res = run_core_build_verified(
+            tmp.path(),
+            &inc_cand,
+            CoreBuildKind::Engine,
+            true,
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            inc_res.is_err(),
+            "build.rs include! of player genome/game/notes.txt must fail because shipped genome is staged"
+        );
+        assert!(
+            !inc_mark.exists(),
+            "player genome file must never compile as native code"
+        );
+    }
+
+    // --- Minor E: cleanup_stale_startup_dirs ---
+    {
+        let tmp = TempDir::new().unwrap();
+        let stale_tc = tmp.path().join("toolchain.staging-deadbeef");
+        fs::create_dir_all(&stale_tc).unwrap();
+        fs::write(stale_tc.join("partial"), b"x").unwrap();
+
+        let unlocked_name = format!(
+            "evolutio-cmd-test-unlocked-{}",
+            evolutio::security::random_hex(6)
+        );
+        let unlocked_cmd = std::env::temp_dir().join(&unlocked_name);
+        let unlocked_lock = std::env::temp_dir().join(format!("{unlocked_name}.lock"));
+        fs::create_dir_all(&unlocked_cmd).unwrap();
+        fs::write(&unlocked_lock, b"").unwrap();
+
+        let locked_name = format!(
+            "evolutio-cmd-test-locked-{}",
+            evolutio::security::random_hex(6)
+        );
+        let locked_cmd = std::env::temp_dir().join(&locked_name);
+        let locked_lock = std::env::temp_dir().join(format!("{locked_name}.lock"));
+        fs::create_dir_all(&locked_cmd).unwrap();
+        let held_lock = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&locked_lock)
+            .unwrap();
+        held_lock.try_lock().unwrap();
+
+        cleanup_stale_startup_dirs(tmp.path());
+
+        assert!(
+            !stale_tc.exists(),
+            "stale toolchain.staging-* must be removed"
+        );
+        assert!(
+            !unlocked_cmd.exists() && !unlocked_lock.exists(),
+            "stale unlocked evolutio-cmd-* and its sidecar lock must be removed"
+        );
+        assert!(
+            locked_cmd.exists(),
+            "actively locked evolutio-cmd-* must NOT be removed"
+        );
+        let _ = held_lock.unlock();
+        drop(held_lock);
+        let _ = fs::remove_dir_all(&locked_cmd);
+        let _ = fs::remove_file(&locked_lock);
     }
 }

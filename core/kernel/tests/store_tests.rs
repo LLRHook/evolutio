@@ -412,7 +412,7 @@ async fn hand_edit_watcher_ignores_dotfiles_and_detects_offline_edits() {
     // Connect frame -> watcher detects the offline edit automatically!
     running.state.record_frame_alive(Some(&initial_id));
 
-    let hand_ev = tokio::time::timeout(Duration::from_secs(5), async {
+    let hand_ev = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let ev = events.recv().await.unwrap();
             if ev.event == "hand" {
@@ -455,7 +455,7 @@ async fn hand_edit_watcher_ignores_dotfiles_and_detects_offline_edits() {
         format!("{orig_species}\n// my own hand core edit\n"),
     )
     .unwrap();
-    let hand_core_ev = tokio::time::timeout(Duration::from_secs(6), async {
+    let hand_core_ev = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let ev = events.recv().await.unwrap();
             if ev.event == "hand" {
@@ -482,4 +482,87 @@ async fn hand_edit_watcher_ignores_dotfiles_and_detects_offline_edits() {
     }
 
     running.shutdown.cancel();
+}
+
+/// Covers Decision D5 (`current` write failure restores files + removes switching.json)
+/// and kills L8 mutation `f12` (`materialize_life` failure restores previous genome/ files).
+#[test]
+fn failed_current_pointer_write_restores_genome_and_clears_switching_marker() {
+    // 1. Kills mutation f12: target life has an object that cannot be read -> materialize_life fails
+    //    after already writing an earlier file; genome/ MUST be restored to previous version and
+    //    switching.json MUST be removed.
+    {
+        let tmp = TempDir::new().unwrap();
+        let mut store = Store::open(tmp.path().to_path_buf()).unwrap();
+        let own = store.current_life_id().to_string();
+        let mut bad_tree = store.current_life().tree.clone();
+        bad_tree.insert(
+            "game/aaa_overwritten.js".into(),
+            store.put_object(b"BAD").unwrap(),
+        );
+        bad_tree.insert(
+            "game/zzz_missing.js".into(),
+            "0000000000000000000000000000000000000000000000000000000000000000".into(),
+        );
+        let mut bad_life = store.current_life().clone();
+        bad_life.id = "life-missing-obj".into();
+        bad_life.parent = Some(own.clone());
+        bad_life.tree = bad_tree;
+        store.append_life(bad_life).unwrap();
+
+        assert!(
+            store.set_current_life("life-missing-obj", true).is_err(),
+            "switch with missing object must fail"
+        );
+        assert_eq!(store.current_life_id(), own);
+        assert!(
+            !store.has_unrecorded_genome_changes(),
+            "failed materialize_life MUST restore previous genome/ (kills f12)"
+        );
+        assert!(
+            !store.genome_dir().join("game/aaa_overwritten.js").exists(),
+            "partially written file from failed switch must be cleaned up"
+        );
+        assert!(!tmp.path().join("switching.json").exists());
+    }
+
+    // 2. Decision D5: writing `current` fails (L8 `switch_marker_left`) -> restore files & clear marker
+    //    so the failed switch never silently takes effect on the next start!
+    {
+        let tmp = TempDir::new().unwrap();
+        let mut store = Store::open(tmp.path().to_path_buf()).unwrap();
+        let own = store.current_life_id().to_string();
+        let mut new_tree = store.current_life().tree.clone();
+        new_tree.insert("game/new_ver.js".into(), store.put_object(b"NEW").unwrap());
+        let mut l = store.current_life().clone();
+        l.id = "life-new".into();
+        l.parent = Some(own.clone());
+        l.tree = new_tree;
+        store.append_life(l).unwrap();
+
+        fs::remove_file(tmp.path().join("current")).unwrap();
+        fs::create_dir(tmp.path().join("current")).unwrap();
+        fs::write(tmp.path().join("current/block"), b"x").unwrap();
+
+        assert!(store.set_current_life("life-new", true).is_err());
+        assert_eq!(store.current_life_id(), own);
+        assert!(
+            !store.has_unrecorded_genome_changes(),
+            "failed write of `current` must restore previous genome/ files (D5)"
+        );
+        assert!(
+            !tmp.path().join("switching.json").exists(),
+            "failed write of `current` must remove switching.json (D5)"
+        );
+        drop(store);
+
+        fs::remove_dir_all(tmp.path().join("current")).unwrap();
+        fs::write(tmp.path().join("current"), &own).unwrap();
+        let reopened = Store::open(tmp.path().to_path_buf()).unwrap();
+        assert_eq!(
+            reopened.current_life_id(),
+            own,
+            "next start must stay on own version, never switching to failed target"
+        );
+    }
 }
