@@ -186,16 +186,27 @@ impl Store {
         self.snapshot_dir_to_tree_opts(dir, false)
     }
 
+    /// With `keep_going` (hand edits), links and names Evolutio cannot store are left out;
+    /// without it (what a mind wrote) they are an error.
     pub fn snapshot_dir_to_tree_opts(
         &self,
         dir: &Path,
-        skip_symlinks: bool,
+        keep_going: bool,
     ) -> Result<BTreeMap<String, String>, String> {
         let mut files = Vec::new();
-        io::collect_files_recursive(dir, dir, &mut files, skip_symlinks)?;
+        io::collect_files_recursive(dir, dir, &mut files, keep_going)?;
         let mut tree = BTreeMap::new();
         for rel in files {
-            let norm = normalize_genome_path(&rel, false).map_err(|e| e.to_string())?;
+            let norm = match normalize_genome_path(&rel, false) {
+                Ok(norm) => norm,
+                // One name that other systems cannot store must not cost the edits beside it. The
+                // file itself stays where it is.
+                Err(e) if keep_going => {
+                    tracing::warn!("Left {rel} out of this version: {e}");
+                    continue;
+                }
+                Err(e) => return Err(e.to_string()),
+            };
             let full = resolve_under_root_no_symlinks(dir, &norm).map_err(|e| e.to_string())?;
             let bytes = fs::read(&full).map_err(|e| format!("read {norm}: {e}"))?;
             let sha = self.put_object(&bytes)?;

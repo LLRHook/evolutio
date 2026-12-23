@@ -454,6 +454,7 @@ fn spawn_window_signal_watcher(
             tokio::select! {
                 _ = shutdown.cancelled() => {}
                 _ = tokio::signal::ctrl_c() => {
+                    end_even_if_frozen();
                     shutdown.cancel();
                     state.window_control.exit_for_relaunch();
                 }
@@ -464,6 +465,7 @@ fn spawn_window_signal_watcher(
                         std::future::pending::<()>().await;
                     }
                 } => {
+                    end_even_if_frozen();
                     shutdown.cancel();
                     state.window_control.exit_for_relaunch();
                 }
@@ -476,6 +478,18 @@ fn spawn_window_signal_watcher(
     {
         let _ = (state, shutdown);
     }
+}
+
+/// A frozen window loop never gets to close. Someone who asked this process to end must not be
+/// left with a dead window that keeps the world folder locked, so it ends anyway, as unfinished.
+#[cfg(unix)]
+fn end_even_if_frozen() {
+    let _ = std::thread::Builder::new()
+        .name("evolutio-end".to_string())
+        .spawn(|| {
+            std::thread::sleep(Duration::from_secs(10));
+            std::process::exit(1);
+        });
 }
 
 /// Detects a frozen play page outside trials (e.g. a loop that starts after the 3s trial)
@@ -493,7 +507,7 @@ fn spawn_stuck_page_monitor(
                     if state.trial_waiting_hidden.load(Ordering::Relaxed) {
                         continue;
                     }
-                    // Only a page that is still connected can be stuck (so we're not on keeper).
+                    // Only a page that is still connected can be stuck. Keeper has no such line.
                     let connected = state.sse_clients.load(Ordering::Relaxed) > 0;
                     let last_alive = state.frame_health.lock().unwrap().last_alive_ms;
                     if watch.tick(connected, last_alive) {

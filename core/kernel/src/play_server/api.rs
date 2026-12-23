@@ -884,7 +884,13 @@ pub async fn api_events(
             .await;
 
         loop {
-            match rx.recv().await {
+            // Notice at once when the page has gone, not at the next event: while Keeper is open
+            // the game must not count as a page that stopped answering.
+            let next = tokio::select! {
+                _ = tx.closed() => break,
+                next = rx.recv() => next,
+            };
+            match next {
                 Ok(ev) => {
                     let event = Event::default().event(ev.event).data(ev.data.to_string());
                     if tx.send(Ok(event)).await.is_err() {

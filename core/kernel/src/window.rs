@@ -122,6 +122,7 @@ where
         &data_dir,
     )?);
 
+    let mut closing = false;
     event_loop.run_return(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
 
@@ -165,6 +166,7 @@ where
             }
             Event::UserEvent(WindowCommand::ExitForRelaunch)
             | Event::UserEvent(WindowCommand::ExitClean) => {
+                closing = true;
                 crate::core_rebuild::signal_core_closed();
                 drop(webview.take());
                 *control_flow = ControlFlow::Exit;
@@ -173,10 +175,18 @@ where
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                closing = true;
                 (on_close_save)();
                 crate::core_rebuild::signal_core_closed();
                 drop(webview.take());
                 *control_flow = ControlFlow::Exit;
+            }
+            // Quit from the menu or with Cmd+Q on macOS ends the program without closing the window
+            // first. Save and say goodbye here as well.
+            Event::LoopDestroyed if !closing => {
+                closing = true;
+                (on_close_save)();
+                crate::core_rebuild::signal_core_closed();
             }
             _ => {}
         }

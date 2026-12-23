@@ -566,3 +566,23 @@ fn failed_current_pointer_write_restores_genome_and_clears_switching_marker() {
         );
     }
 }
+
+/// A name Evolutio cannot store must not cost the edits beside it, and is not deleted either.
+#[test]
+fn a_refused_name_never_loses_the_hand_edits_beside_it() {
+    let tmp = TempDir::new().unwrap();
+    let mut store = Store::open(tmp.path().to_path_buf()).unwrap();
+    let life = store.current_life_id().to_string();
+    let game = tmp.path().join("genome/game");
+    fs::write(game.join("aux.js"), b"// not a name Windows can store").unwrap();
+    assert!(!store.has_unrecorded_genome_changes());
+    fs::write(game.join("mine.js"), b"// mine").unwrap();
+    assert!(store.has_unrecorded_genome_changes());
+
+    let kept = store.preserve_unrecorded_genome_edits().unwrap().unwrap();
+    store.set_current_life(&life, true).unwrap();
+    assert!(!game.join("mine.js").exists());
+    assert!(game.join("aux.js").is_file());
+    let mine = store.read_life_file(&kept, "game/mine.js").unwrap();
+    assert_eq!(mine.as_deref(), Some(b"// mine".as_slice()));
+}

@@ -194,7 +194,8 @@ export class StageTransitions {
     };
 
     next.onload = () => {
-      if (!finished && seq === this.swapSeq) this._followInert(next);
+      // Also when a slow page arrives after the swap: nothing sent before this reached it.
+      if (seq === this.swapSeq) this._followInert(next);
       setTimeout(finishSwap, reduced ? 20 : 90);
     };
     next.src = url;

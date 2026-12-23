@@ -1,7 +1,7 @@
 // Adapted L1 native Linux WebKitGTK verification on a private broadwayd display against the new game.
 // Proves B16/B15 (no external links/network), B3 (stuck webview recreation), B17 (native Ctrl+Shift+Backspace),
 // Finding 22 (native startup dialog), Round 3 D1 (second copy with active custom core), and Round 3 D3 (native core switches).
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -29,7 +29,7 @@ function startOutsideSink() {
   });
 }
 
-async function runNativeCase({ name, disp, setupGenome, afterBoot }) {
+async function runNativeCase({ name, disp, beforeOpen, setupGenome, afterBoot }) {
   const work = path.join(EVIDENCE_DIR, `L4-native-${name}`);
   const dataDir = path.join(work, "data");
   const homeDir = path.join(work, "home");
@@ -62,6 +62,7 @@ async function runNativeCase({ name, disp, setupGenome, afterBoot }) {
   delete env.WAYLAND_DISPLAY;
   delete env.DISPLAY;
 
+  beforeOpen?.({ dataDir, env });
   const app = spawn(BIN, ["--data", dataDir], { env, stdio: ["ignore", "pipe", "pipe"] });
   let logs = "";
   app.stdout.on("data", (d) => (logs += d.toString()));
@@ -211,7 +212,25 @@ if (!evo.trial) {
     },
   });
 
-  await runNativeCase({
+  // The game's heartbeats stop when Keeper opens. That must not look like a stuck game: it is
+  // called stuck after 12 to 16 seconds, so wait longer than that.
+  const beats = (logs) => (logs().match(/frame heartbeat received/g) || []).length;
+  const made = (logs) => (logs().match(/recreating native webview/g) || []).length;
+  async function staysInKeeper(what, logs) {
+    let last = -1;
+    await waitFor(`${what}: game page gone`, async () => {
+      const n = beats(logs);
+      const quiet = n === last;
+      last = n;
+      return quiet;
+    }, 20000, 4500);
+    const before = [beats(logs), made(logs)];
+    await sleep(18000);
+    if (beats(logs) !== before[0] || made(logs) !== before[1]) {
+      throw new Error(`${what} FAILED: the player was thrown back to the game`);
+    }
+  }
+  const recovery = runNativeCase({
     name: "b17",
     disp: 86,
     setupGenome: async ({ bwPort }) => {
@@ -223,9 +242,35 @@ if (!evo.trial) {
         () => /native recovery shortcut triggered/.test(logs()) && /recreating native webview/.test(logs()),
         10000,
       );
-      console.log("PASS native B17: GTK Ctrl+Shift+Backspace triggered native recovery");
+      await staysInKeeper("B17 recovery", logs);
+      console.log("PASS native B17: GTK Ctrl+Shift+Backspace triggered native recovery, and it stays open");
     },
   });
+  const fromGame = runNativeCase({
+    name: "keeper",
+    disp: 90,
+    beforeOpen: ({ dataDir, env }) => {
+      // This display draws nothing, so an edited game would never pass its trial here. Put the
+      // game in place as the first version instead.
+      spawnSync("timeout", ["-s", "INT", "3", BIN, "serve", "--data", dataDir], { env, stdio: "ignore" });
+      const game = `
+import { evo } from "/bridge/evo.js";
+if (!evo.trial) setTimeout(() => evo.openKeeper("minds"), 4000);
+`;
+      const sha = crypto.createHash("sha256").update(game).digest("hex");
+      fs.writeFileSync(path.join(dataDir, "objects", sha), game);
+      const lives = path.join(dataDir, "lives.jsonl");
+      const first = JSON.parse(fs.readFileSync(lives, "utf8").split("\n")[0]);
+      first.tree["game/main.js"] = sha;
+      fs.writeFileSync(lives, JSON.stringify(first) + "\n");
+      fs.rmSync(path.join(dataDir, "genome"), { recursive: true });
+    },
+    afterBoot: async ({ logs }) => {
+      await staysInKeeper("Keeper opened from the game", logs);
+      console.log("PASS native Keeper opened from the game stays open while the player types");
+    },
+  });
+  await Promise.all([recovery, fromGame]);
 
   // Finding 22: Native startup error dialog renders on the private Broadway display (never on real desktop)
   // when opening a data folder written by a newer version of Evolutio, and exits non-zero cleanly.
@@ -605,7 +650,7 @@ ${targetId ? `if (!evo.trial) setTimeout(() => evo.goTo(${JSON.stringify(targetI
     }
   }
 
-  console.log("L1_NATIVE_ADAPTED PASSED (7/7).");
+  console.log("L1_NATIVE_ADAPTED PASSED (8/8).");
 } finally {
   sink.srv.close();
 }

@@ -76,8 +76,8 @@ async function boot() {
       catch (err) { litter.close(); coil.setState("failed", { errorText: err.message }); }
     },
     onStop: async () => {
-      await evo.stop(flow.activeWishId);
       coil.setState("resting");
+      await evo.stop(flow.activeWishId);
     },
   });
 

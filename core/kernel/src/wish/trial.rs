@@ -45,7 +45,7 @@ pub enum TrialFailure {
     /// The machine/browser was too slow for even the current known-good game to draw in time.
     /// Must NOT count as one of the candidate's 4 tries.
     EnvironmentSlow(String),
-    /// Fatal condition (window closed, no frame connected, stuck page, stopped): do NOT retry mind.
+    /// Fatal condition (no page came back, stuck page, stopped): do NOT retry mind.
     Fatal(String),
 }
 
@@ -83,12 +83,6 @@ pub async fn run_trial(
         _ = cancel.cancelled() => return Err(TrialFailure::Fatal("Stopped.".to_string())),
         g = state.trial_mutex.lock() => g,
     };
-
-    if !state.is_frame_connected() {
-        return Err(TrialFailure::Fatal(
-            "No game window is connected to try this change.".to_string(),
-        ));
-    }
 
     let current_life_id = {
         let store = state.store.lock().unwrap();
@@ -220,6 +214,43 @@ fn format_probe_failure(label: &str, rep: &ProbeReport) -> String {
     }
 }
 
+/// How long a finished version waits for a game page to be tried in. The player may be in Keeper,
+/// or may have closed the browser tab for a while.
+const PAGE_PATIENCE: Duration = Duration::from_secs(30 * 60);
+
+/// Whether a game page is there now. In a hidden tab the heartbeats are rare but the event stream
+/// stays open; with neither, the page is gone.
+fn page_is_here(state: &AppState) -> bool {
+    let last_alive = state.frame_health.lock().unwrap().last_alive_ms;
+    state.sse_clients.load(Ordering::Relaxed) > 0
+        || now_epoch_ms().saturating_sub(last_alive) <= 2_500
+}
+
+/// Waits until a game page can try something. A page that comes back is ready once it has sent a
+/// heartbeat: by then it listens for trials.
+async fn wait_for_page(state: &AppState, cancel: &CancellationToken) -> Result<(), TrialFailure> {
+    if page_is_here(state) {
+        return Ok(());
+    }
+    let beat = |s: &AppState| s.frame_health.lock().unwrap().last_alive_ms;
+    let before = beat(state);
+    let deadline = Instant::now() + PAGE_PATIENCE;
+    while Instant::now() < deadline {
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(TrialFailure::Fatal("Stopped.".to_string())),
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+        if beat(state) != before && page_is_here(state) {
+            return Ok(());
+        }
+    }
+    Err(TrialFailure::Fatal(
+        "The new version was ready, but no game window came back to try it in.".to_string(),
+    ))
+}
+
+/// Tries one version in the game page. If the page goes away meanwhile (the player opened Keeper),
+/// waits for it and tries again from the start: a finished wish must not be lost for that.
 async fn run_single_probe(
     state: &Arc<AppState>,
     wish_id: &str,
@@ -228,6 +259,24 @@ async fn run_single_probe(
     cancel: CancellationToken,
     quiet: bool,
 ) -> Result<ProbeReport, TrialFailure> {
+    loop {
+        wait_for_page(state, &cancel).await?;
+        let tried = probe_once(state, wish_id, candidate_id, kind, cancel.clone(), quiet).await?;
+        if let Some(report) = tried {
+            return Ok(report);
+        }
+    }
+}
+
+/// `None` when the page went away before it could answer.
+async fn probe_once(
+    state: &Arc<AppState>,
+    wish_id: &str,
+    candidate_id: &str,
+    kind: &str,
+    cancel: CancellationToken,
+    quiet: bool,
+) -> Result<Option<ProbeReport>, TrialFailure> {
     let trial_id = format!("trial-{}", random_hex(6));
     let (tx, mut rx) = mpsc::unbounded_channel();
     {
@@ -236,7 +285,6 @@ async fn run_single_probe(
     }
 
     let heartbeat_before = state.frame_health.lock().unwrap().last_alive_ms;
-    let sse_started = state.sse_clients.load(Ordering::Relaxed) > 0;
     let url = format!("/at/{candidate_id}/{kind}/?trialId={trial_id}");
 
     if wish_id != "hand" && !quiet {
@@ -322,22 +370,16 @@ async fn run_single_probe(
                     }
                     Some(rep) => {
                         state.set_trial_waiting_hidden(false);
-                        break Ok(rep);
+                        break Ok(Some(rep));
                     }
                 }
             }
             _ = tokio::time::sleep(step_wait) => {
-                // If an SSE-connected browser tab closed cleanly mid-trial, fail immediately
-                // instead of burning mind retries.
-                let sse_now = state.sse_clients.load(Ordering::Relaxed);
+                if !page_is_here(state) {
+                    break Ok(None);
+                }
                 let last_alive = state.frame_health.lock().unwrap().last_alive_ms;
                 let now = now_epoch_ms();
-                if sse_started && sse_now == 0 && now.saturating_sub(last_alive) > 2_500 {
-                    break Err(TrialFailure::Fatal(
-                        "The game window closed before the change could be tried.".to_string(),
-                    ));
-                }
-
                 if is_hidden {
                     // While hidden, wait patiently without counting a failure.
                     visible_deadline = Instant::now() + state.trial_timeout;

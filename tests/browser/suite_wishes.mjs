@@ -55,6 +55,11 @@ elif "ask-then-done" in prompt:
         print('<done title="Softer light">The light oases are gentler now.</done>')
     else:
         print('<ask>Should the light be softer or brighter?</ask>')
+elif "finished-while-away" in prompt:
+    import time
+    time.sleep(3)
+    print('<write path="game/away.txt">done</write>')
+    print('<done title="Made while away">A note.</done>')
 elif "always-fail-wish" in prompt:
     print('<say>Trying an invalid edit.</say>')
     print('<write path="game/main.js">')
@@ -268,7 +273,19 @@ try {
     throw new Error(`Unexpected waiting-hidden message: ${hiddenMsg}`);
   }
   console.log("PASS 5/5 stirring, limit, failed, and waiting-hidden coil states verified");
-  console.log("SUITE_WISHES PASSED (5/5).");
+
+  // A version that is finished while the player is in Keeper waits for them. It must neither be
+  // lost nor pull them back into the game.
+  const gameAt = await play.eval(`location.origin + location.pathname`);
+  await play.eval(`(async () => { const { evo } = await import("/bridge/evo.js"); await evo.wish("finished-while-away", {}); })()`);
+  await play.send("Page.navigate", { url: h.keeperUrl });
+  await sleep(14000);
+  const where = await play.eval(`location.origin`);
+  if (where !== new URL(h.keeperUrl).origin) throw new Error(`the player was taken out of Keeper to ${where}`);
+  await play.send("Page.navigate", { url: gameAt });
+  await waitFor("the finished version is born after the return", () => play.eval(`fetch("/api/lives").then((r) => r.json()).then((l) => l.some((x) => x.title === "Made while away" && x.fate === "born"))`), 30000);
+  console.log("PASS 6/6 a version finished while the player was in Keeper waited for them and was born");
+  console.log("SUITE_WISHES PASSED (6/6).");
 } finally {
   fs.rmSync(mindScript, { force: true });
   await h.cleanup();

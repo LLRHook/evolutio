@@ -224,6 +224,8 @@ async fn b3_stuck_trial_recreates_webview_and_stops_after_one_mind_call() {
         .current_life_id()
         .to_string();
     running.state.record_frame_alive(Some(&init_life));
+    // A frozen page keeps its event stream open; without one it would count as gone.
+    running.state.sse_clients.fetch_add(1, Ordering::Relaxed);
     // Age heartbeat past 2.5s so stopped heartbeats register as stuck!
     running.state.frame_health.lock().unwrap().last_alive_ms -= 3000;
 
