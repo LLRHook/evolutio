@@ -443,9 +443,15 @@ impl Store {
         if !genome_dir.is_dir() {
             return Ok(None);
         }
-        let Ok(live_tree) = self.snapshot_dir_to_tree_opts(&genome_dir, true) else {
+        let Ok((mut live_tree, unread)) = self.snapshot_hand_edits() else {
             return Ok(None);
         };
+        // One file that cannot be read must not cost the edits beside it: keep it as it was.
+        for rel in unread {
+            if let Some(sha) = self.current_life().tree.get(&rel) {
+                live_tree.insert(rel, sha.clone());
+            }
+        }
         if live_tree.is_empty() {
             return Ok(None);
         }
@@ -494,10 +500,11 @@ impl Store {
         if !genome_dir.is_dir() {
             return false;
         }
-        let Ok(live_tree) = self.snapshot_dir_to_tree_opts(&genome_dir, true) else {
+        // While a file cannot be read (an editor may hold it) there is nothing to try yet.
+        let Ok((live_tree, unread)) = self.snapshot_hand_edits() else {
             return false;
         };
-        !live_tree.is_empty() && live_tree != self.current_life().tree
+        unread.is_empty() && !live_tree.is_empty() && live_tree != self.current_life().tree
     }
 
     pub fn write_switching_marker(&self, target_life: &str, commit_target: bool) {

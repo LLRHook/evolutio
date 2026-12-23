@@ -82,12 +82,19 @@ pub fn collect_files_recursive(
     };
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry: {e}"))?;
+        let path = entry.path();
         let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if is_ignored_worktree_name(&name_str) {
+        // Such a name cannot be written down as a genome path, and would be mistaken for another.
+        let Some(name) = name.to_str().filter(|n| !n.contains('\\')) else {
+            if skip_symlinks {
+                tracing::warn!("Left out a file whose name cannot be stored: {name:?}");
+                continue;
+            }
+            return Err(format!("file name cannot be stored: {name:?}"));
+        };
+        if is_ignored_worktree_name(name) {
             continue;
         }
-        let path = entry.path();
         let meta =
             fs::symlink_metadata(&path).map_err(|e| format!("metadata {}: {e}", path.display()))?;
         if meta.file_type().is_symlink() {

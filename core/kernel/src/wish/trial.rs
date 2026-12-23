@@ -249,8 +249,29 @@ async fn wait_for_page(state: &AppState, cancel: &CancellationToken) -> Result<(
     ))
 }
 
+/// Opens the game again and waits until it answers, so that the reason given next is seen.
+async fn reopen_page(state: &AppState, patience: Duration, cancel: &CancellationToken) {
+    let before = state.frame_health.lock().unwrap().last_alive_ms;
+    let _ = state
+        .window_control
+        .recreate_play_url(state.play_auth_url());
+    let deadline = Instant::now() + patience;
+    while Instant::now() < deadline && !cancel.is_cancelled() {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if state.frame_health.lock().unwrap().last_alive_ms != before && page_is_here(state) {
+            return;
+        }
+    }
+}
+
+/// How often one version may lose its game page for no known reason. In the window that is a crash
+/// (or a rare reload); in a browser it may also be the player closing the tab.
+const LOST_PAGES_WINDOW: u32 = 2;
+const LOST_PAGES_SERVE: u32 = 3;
+
 /// Tries one version in the game page. If the page goes away meanwhile (the player opened Keeper),
-/// waits for it and tries again from the start: a finished wish must not be lost for that.
+/// waits for it and tries again from the start: a finished wish must not be lost for that. A version
+/// that makes the page crash is given up instead of being tried for ever.
 async fn run_single_probe(
     state: &Arc<AppState>,
     wish_id: &str,
@@ -259,11 +280,28 @@ async fn run_single_probe(
     cancel: CancellationToken,
     quiet: bool,
 ) -> Result<ProbeReport, TrialFailure> {
+    let mut lost = 0;
     loop {
         wait_for_page(state, &cancel).await?;
         let tried = probe_once(state, wish_id, candidate_id, kind, cancel.clone(), quiet).await?;
         if let Some(report) = tried {
             return Ok(report);
+        }
+        if state.keeper_shown.load(Ordering::Relaxed) {
+            continue;
+        }
+        lost += 1;
+        let (limit, patience) = match state.mode {
+            RunMode::Window => (LOST_PAGES_WINDOW, Duration::from_secs(30)),
+            RunMode::Serve => (LOST_PAGES_SERVE, PAGE_PATIENCE),
+        };
+        if lost >= limit {
+            tracing::warn!("The game page went away {lost} times during a trial; giving up.");
+            reopen_page(state, patience, &cancel).await;
+            return Err(TrialFailure::Fatal(
+                "The game closed each time the new version was tried, so Evolutio stopped trying it."
+                    .to_string(),
+            ));
         }
     }
 }

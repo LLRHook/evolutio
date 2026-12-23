@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
@@ -113,6 +114,14 @@ where
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let _native_menu = install_native_menu(&window, state.clone(), proxy.clone());
 
+    let show = {
+        let (state, keeper) = (state.clone(), keeper_origin.clone());
+        move |url: &str| {
+            let is_keeper = is_origin_url(url, &keeper);
+            state.keeper_shown.store(is_keeper, Ordering::Relaxed);
+        }
+    };
+    show(&initial_url);
     let mut webview: Option<WebView> = Some(create_webview(
         &window,
         &initial_url,
@@ -128,6 +137,7 @@ where
 
         match event {
             Event::UserEvent(WindowCommand::Navigate(url)) => {
+                show(&url);
                 if let Some(ref wv) = webview
                     && let Err(e) = wv.load_url(&url)
                 {
@@ -136,6 +146,7 @@ where
             }
             Event::UserEvent(WindowCommand::Recreate(url)) => {
                 tracing::info!("recreating native webview");
+                show(&url);
                 // B3 / B5 / B17: Destroy the stuck/broken webview process and create a fresh one.
                 drop(webview.take());
                 #[cfg(target_os = "linux")]

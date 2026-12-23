@@ -643,12 +643,11 @@ impl AppState {
                 let target_tree = match forced_tree.take() {
                     Some(t) => t,
                     None => {
-                        let genome_dir = store.genome_dir();
-                        let Ok(new_tree) = store.snapshot_dir_to_tree_opts(&genome_dir, true)
-                        else {
-                            return;
-                        };
-                        new_tree
+                        // A file that cannot be read now (an editor may hold it) is not a change.
+                        match store.snapshot_hand_edits() {
+                            Ok((new_tree, unread)) if unread.is_empty() => new_tree,
+                            _ => return,
+                        }
                     }
                 };
                 if target_tree.is_empty() || target_tree == cur.tree {

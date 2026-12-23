@@ -586,3 +586,36 @@ fn a_refused_name_never_loses_the_hand_edits_beside_it() {
     let mine = store.read_life_file(&kept, "game/mine.js").unwrap();
     assert_eq!(mine.as_deref(), Some(b"// mine".as_slice()));
 }
+
+/// The same for names that are no text or contain a backslash, and for a file that cannot be read.
+#[cfg(unix)]
+#[test]
+fn an_awkward_file_never_loses_the_hand_edits_beside_it() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let odd: [&[u8]; 3] = [b"a\\b.js", b"caf\xe9.js", b"locked.js"];
+    for name in odd {
+        let tmp = TempDir::new().unwrap();
+        let mut store = Store::open(tmp.path().to_path_buf()).unwrap();
+        let life = store.current_life_id().to_string();
+        let game = tmp.path().join("genome/game");
+        let awkward = game.join(std::ffi::OsStr::from_bytes(name));
+        // Not every file system can hold such a name.
+        if fs::write(&awkward, b"// odd").is_err() {
+            continue;
+        }
+        if name == b"locked.js" {
+            fs::set_permissions(&awkward, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(&awkward).is_ok() {
+                continue; // The administrator can read everything.
+            }
+        }
+        fs::write(game.join("mine.js"), b"// mine").unwrap();
+        store.set_current_life(&life, true).unwrap();
+        assert!(!game.join("mine.js").exists());
+        assert!(awkward.symlink_metadata().is_ok(), "{awkward:?} must stay");
+        let kept = store.all_lives().last().unwrap().id.clone();
+        let mine = store.read_life_file(&kept, "game/mine.js").unwrap();
+        assert_eq!(mine.as_deref(), Some(b"// mine".as_slice()), "{awkward:?}");
+    }
+}

@@ -18,7 +18,7 @@ use evolutio::embed::embedded_initial_tree;
 use evolutio::paths::normalize_genome_path;
 use evolutio::protocol::{ProtocolEvent, ProtocolParser};
 use evolutio::store::{Store, check_data_dir_compatibility, now_epoch_ms};
-use evolutio::watch::{HealthyWatch, StuckPageWatch};
+use evolutio::watch::{GamePage, HealthyWatch, StuckPageWatch};
 use evolutio::window::{NativeBootInfo, run_native_window, show_startup_error};
 use evolutio::wish::request_save_before_transition;
 use evolutio::{RunMode, ServeWindowController, ServerConfig, start_servers};
@@ -492,7 +492,7 @@ fn end_even_if_frozen() {
         });
 }
 
-/// Detects a frozen play page outside trials (e.g. a loop that starts after the 3s trial)
+/// Detects a frozen or crashed play page outside trials (e.g. a loop that starts after the 3s trial)
 /// and recreates the webview cleanly on the last good version (B3).
 fn spawn_stuck_page_monitor(
     state: Arc<evolutio::AppState>,
@@ -507,10 +507,15 @@ fn spawn_stuck_page_monitor(
                     if state.trial_waiting_hidden.load(Ordering::Relaxed) {
                         continue;
                     }
-                    // Only a page that is still connected can be stuck. Keeper has no such line.
-                    let connected = state.sse_clients.load(Ordering::Relaxed) > 0;
+                    let page = if state.keeper_shown.load(Ordering::Relaxed) {
+                        GamePage::NotShown
+                    } else if state.sse_clients.load(Ordering::Relaxed) > 0 {
+                        GamePage::Here
+                    } else {
+                        GamePage::Missing
+                    };
                     let last_alive = state.frame_health.lock().unwrap().last_alive_ms;
-                    if watch.tick(connected, last_alive) {
+                    if watch.tick(page, last_alive) {
                         tracing::warn!("Play page stopped sending heartbeats; recreating webview.");
                         state.window_control.recreate_play_url(state.play_auth_url());
                     }

@@ -60,6 +60,11 @@ elif "finished-while-away" in prompt:
     time.sleep(3)
     print('<write path="game/away.txt">done</write>')
     print('<done title="Made while away">A note.</done>')
+elif "closes-the-page" in prompt:
+    print('<write path="game/main.js">')
+    print('if (location.pathname.startsWith("/at/")) top.location.href = "about:blank";')
+    print('</write>')
+    print('<done title="Closes the page">A note.</done>')
 elif "always-fail-wish" in prompt:
     print('<say>Trying an invalid edit.</say>')
     print('<write path="game/main.js">')
@@ -92,7 +97,7 @@ try {
   })()`);
   await waitFor("coil entered no-mind state", async () => (await play.eval(`window.__evolutioFrame.coilState`)) === "no-mind");
   const life0 = await play.eval(`window.__evolutioFrame.currentLife`);
-  console.log("PASS 1/5 wish made with no mind connected held safely in no-mind state");
+  console.log("PASS 1/7 wish made with no mind connected held safely in no-mind state");
 
   // Connect the mind via Keeper API -> kernel emits SSE status -> frame automatically sends held wish!
   await h.addCommandMind({
@@ -119,7 +124,7 @@ try {
       })()`),
     10000,
   );
-  console.log("PASS 2/5 held wish automatically sent and born once mind connected:", life1);
+  console.log("PASS 2/7 held wish automatically sent and born once mind connected:", life1);
 
   // 2. Law-change wish: SAME creatures alive before and after (compare real Vita creature IDs)!
   await play.eval(`document.getElementById("game-frame").contentWindow.__evolutioGame.fastForward(4000)`);
@@ -182,7 +187,7 @@ try {
   if (overlapRatio < 0.85) {
     throw new Error(`Expected same creatures alive before and after law change, overlap ${overlap}/${beforeIds.length}`);
   }
-  console.log(`PASS 3/5 law change kept same creatures alive (${overlap}/${beforeIds.length} matching IDs, life ${life2})`);
+  console.log(`PASS 3/7 law change kept same creatures alive (${overlap}/${beforeIds.length} matching IDs, life ${life2})`);
 
   // 3. Asking state (mind asks a question -> player answers -> born)
   await play.eval(`(() => {
@@ -210,7 +215,7 @@ try {
     },
     25000,
   );
-  console.log("PASS 4/5 coil asking state answered and wish born");
+  console.log("PASS 4/7 coil asking state answered and wish born");
 
   // 4. Failed state + stirring + waiting-hidden + limit state!
   // Wait for the newly born game iframe to settle and send evo:suggest from the active game (S7).
@@ -272,7 +277,7 @@ try {
   if (!hiddenMsg.toLowerCase().includes("window")) {
     throw new Error(`Unexpected waiting-hidden message: ${hiddenMsg}`);
   }
-  console.log("PASS 5/5 stirring, limit, failed, and waiting-hidden coil states verified");
+  console.log("PASS 5/7 stirring, limit, failed, and waiting-hidden coil states verified");
 
   // A version that is finished while the player is in Keeper waits for them. It must neither be
   // lost nor pull them back into the game.
@@ -284,8 +289,27 @@ try {
   if (where !== new URL(h.keeperUrl).origin) throw new Error(`the player was taken out of Keeper to ${where}`);
   await play.send("Page.navigate", { url: gameAt });
   await waitFor("the finished version is born after the return", () => play.eval(`fetch("/api/lives").then((r) => r.json()).then((l) => l.some((x) => x.title === "Made while away" && x.fate === "born"))`), 30000);
-  console.log("PASS 6/6 a version finished while the player was in Keeper waited for them and was born");
-  console.log("SUITE_WISHES PASSED (6/6).");
+  console.log("PASS 6/7 a version finished while the player was in Keeper waited for them and was born");
+
+  // A version that makes the page go away, as a crash does, is not tried for ever.
+  let lost = 0;
+  const lifeBefore = await play.eval(`fetch("/api/status").then((r) => r.json()).then((s) => s.life)`);
+  await play.eval(`(async () => { const { evo } = await import("/bridge/evo.js"); await evo.wish("closes-the-page", {}); })()`);
+  await waitFor("the version is given up", async () => {
+    if ((await play.eval("location.href")) === "about:blank") {
+      lost += 1;
+      await sleep(3500);
+      await play.send("Page.navigate", { url: gameAt });
+      await sleep(1000);
+    }
+    const st = await play.eval(`fetch("/api/status").then((r) => r.json())`).catch(() => null);
+    return st && st.life && !st.wish;
+  }, 90000);
+  const lifeAfter = await play.eval(`fetch("/api/status").then((r) => r.json()).then((s) => s.life)`);
+  if (lost < 1 || lost > 3 || lifeAfter !== lifeBefore) throw new Error(`the page was lost ${lost} times, version ${lifeAfter}`);
+  await waitFor("the player is told why", () => play.eval(`(document.getElementById("coil-root")?.innerText || "").includes("closed each time")`), 10000);
+  console.log(`PASS 7/7 a version that closes the page was given up after ${lost} tries, and the player was told why`);
+  console.log("SUITE_WISHES PASSED (7/7).");
 } finally {
   fs.rmSync(mindScript, { force: true });
   await h.cleanup();

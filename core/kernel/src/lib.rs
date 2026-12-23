@@ -186,6 +186,8 @@ pub struct AppState {
     pub save_epoch: AtomicU64,
     pub save_epoch_loaded: AtomicU64,
     pub trial_waiting_hidden: AtomicBool,
+    /// The native window shows Keeper, not the game. Without this a crashed game page looks the same.
+    pub keeper_shown: AtomicBool,
     pub frame_health: Mutex<FrameHealth>,
     pub last_save_error: Mutex<Option<String>>,
     pub rate_limits: Mutex<RateTracker>,
@@ -463,6 +465,7 @@ pub async fn start_servers(
         save_epoch: AtomicU64::new(1),
         save_epoch_loaded: AtomicU64::new(1),
         trial_waiting_hidden: AtomicBool::new(false),
+        keeper_shown: AtomicBool::new(false),
         frame_health: Mutex::new(FrameHealth::default()),
         last_save_error: Mutex::new(None),
         rate_limits: Mutex::new(RateTracker::default()),

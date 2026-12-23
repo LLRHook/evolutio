@@ -9,28 +9,57 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Default)]
 pub struct StuckPageWatch {
     last_alive: u64,
-    missed: i32,
+    page: GamePage,
+    missed: u32,
+    /// The page was opened again and has not answered yet.
+    fresh: bool,
+}
+
+/// What the window can say about its game page.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum GamePage {
+    /// Its event stream is open.
+    Here,
+    /// The window should show the game, but no page is there: it is still loading, or it crashed.
+    Missing,
+    /// The window shows Keeper.
+    #[default]
+    NotShown,
 }
 
 impl StuckPageWatch {
     pub const TICK: Duration = Duration::from_secs(2);
     /// The page sends a heartbeat every 2 seconds; 12 seconds without one mean it is stuck.
-    const LIMIT: i32 = 6;
-    /// Extra ticks a freshly opened page gets for its first heartbeat.
-    const FRESH_PAGE: i32 = 2;
+    const LIMIT: u32 = 6;
+    /// A freshly opened page gets a little longer for its first heartbeat,
+    const FRESH_LIMIT: u32 = 8;
+    /// and a minute to load at all: on a slow computer it must not be opened again and again.
+    const LOADING_LIMIT: u32 = 30;
 
     /// `last_alive` is 0 until a page has sent its first heartbeat.
-    pub fn tick(&mut self, connected: bool, last_alive: u64) -> bool {
-        if !connected || last_alive == 0 || last_alive != self.last_alive {
+    pub fn tick(&mut self, page: GamePage, last_alive: u64) -> bool {
+        if page == GamePage::NotShown || last_alive == 0 || last_alive != self.last_alive {
+            self.fresh = page == GamePage::NotShown;
             self.last_alive = last_alive;
+            self.page = page;
             self.missed = 0;
             return false;
         }
+        if page != self.page {
+            self.page = page;
+            self.missed = 0;
+        }
         self.missed += 1;
-        if self.missed < Self::LIMIT {
+        let limit = match (self.fresh, page) {
+            (false, _) => Self::LIMIT,
+            (true, GamePage::Missing) => Self::LOADING_LIMIT,
+            (true, _) => Self::FRESH_LIMIT,
+        };
+        if self.missed < limit {
             return false;
         }
-        self.missed = -Self::FRESH_PAGE;
+        self.missed = 0;
+        self.fresh = true;
         true
     }
 }
@@ -59,26 +88,49 @@ mod tests {
 
     #[test]
     fn stuck_page_is_found_by_missed_heartbeats_and_not_by_the_clock() {
+        use GamePage::{Here, NotShown};
         let mut w = StuckPageWatch::default();
-        assert!((0..50).all(|_| !w.tick(true, 0)), "no page yet");
+        assert!((0..50).all(|_| !w.tick(Here, 0)), "no page yet");
         // The clock jumps by an hour while the page keeps answering.
         for t in [1_000, 3_000, 3_605_000, 3_607_000, 9_000] {
-            assert!(!w.tick(true, t));
+            assert!(!w.tick(Here, t));
         }
         // It stops: found after 12 seconds, and the new page gets 16 before the next try.
-        let fired: Vec<i32> = (1..=14).filter(|_| w.tick(true, 9_000)).collect();
+        let fired: Vec<i32> = (1..=14).filter(|_| w.tick(Here, 9_000)).collect();
         assert_eq!(fired, [6, 14]);
         // Closing the page, or a heartbeat, starts the count again.
         let mut w = StuckPageWatch::default();
-        w.tick(true, 5);
+        w.tick(Here, 5);
         for _ in 0..5 {
-            assert!(!w.tick(true, 5));
+            assert!(!w.tick(Here, 5));
         }
-        assert!(!w.tick(true, 6));
-        assert!((0..5).all(|_| !w.tick(true, 6)));
-        assert!(!w.tick(false, 6));
-        assert!((0..5).all(|_| !w.tick(true, 6)));
-        assert!(w.tick(true, 6));
+        assert!(!w.tick(Here, 6));
+        assert!((0..5).all(|_| !w.tick(Here, 6)));
+        assert!(!w.tick(NotShown, 6));
+        assert!((0..7).all(|_| !w.tick(Here, 6)));
+        assert!(w.tick(Here, 6));
+    }
+
+    #[test]
+    fn a_crashed_page_is_opened_again_but_keeper_and_slow_loading_are_left_alone() {
+        use GamePage::{Here, Missing, NotShown};
+        let fires = |w: &mut StuckPageWatch, page, alive, ticks| -> Vec<u32> {
+            (1..=ticks).filter(|_| w.tick(page, alive)).collect()
+        };
+        // The page crashes while the game runs: opened again after 12 seconds.
+        let mut w = StuckPageWatch::default();
+        assert!(!w.tick(Here, 5));
+        assert_eq!(fires(&mut w, Missing, 5, 6), [6]);
+        // The new one gets a minute to load, and then its usual time to answer.
+        assert!(fires(&mut w, Missing, 5, 29).is_empty());
+        assert!(fires(&mut w, Here, 5, 7).is_empty());
+        assert!(!w.tick(Here, 6));
+        // It crashes again.
+        assert_eq!(fires(&mut w, Missing, 6, 6), [6]);
+        // The player stays in Keeper as long as they like, and the way back may be slow.
+        assert!(!w.tick(Here, 7));
+        assert!(fires(&mut w, NotShown, 7, 500).is_empty());
+        assert_eq!(fires(&mut w, Missing, 7, 30), [30]);
     }
 
     #[test]

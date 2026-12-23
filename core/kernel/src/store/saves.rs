@@ -54,8 +54,10 @@ impl Store {
         let mut existing = Vec::new();
         io::collect_files_recursive(target_dir, target_dir, &mut existing, true)?;
         for rel in existing {
+            // A file that cannot be read was never recorded, so it is not deleted either.
             if !tree.contains_key(&rel)
                 && let Ok(full) = resolve_under_root_no_symlinks(target_dir, &rel)
+                && fs::File::open(&full).is_ok()
             {
                 let _ = fs::remove_file(full);
             }
@@ -183,16 +185,25 @@ impl Store {
     }
 
     pub fn snapshot_dir_to_tree(&self, dir: &Path) -> Result<BTreeMap<String, String>, String> {
-        self.snapshot_dir_to_tree_opts(dir, false)
+        let (tree, unread) = self.snapshot(dir, false)?;
+        match unread.first() {
+            Some(rel) => Err(format!("read {rel} failed")),
+            None => Ok(tree),
+        }
     }
 
-    /// With `keep_going` (hand edits), links and names Evolutio cannot store are left out;
-    /// without it (what a mind wrote) they are an error.
-    pub fn snapshot_dir_to_tree_opts(
+    /// What the player has in `genome/` right now. Links and names Evolutio cannot store are left
+    /// out. The second part lists files that could not be read; they are not in the first.
+    pub fn snapshot_hand_edits(&self) -> Result<(BTreeMap<String, String>, Vec<String>), String> {
+        self.snapshot(&self.genome_dir(), true)
+    }
+
+    fn snapshot(
         &self,
         dir: &Path,
         keep_going: bool,
-    ) -> Result<BTreeMap<String, String>, String> {
+    ) -> Result<(BTreeMap<String, String>, Vec<String>), String> {
+        let mut unread = Vec::new();
         let mut files = Vec::new();
         io::collect_files_recursive(dir, dir, &mut files, keep_going)?;
         let mut tree = BTreeMap::new();
@@ -208,11 +219,15 @@ impl Store {
                 Err(e) => return Err(e.to_string()),
             };
             let full = resolve_under_root_no_symlinks(dir, &norm).map_err(|e| e.to_string())?;
-            let bytes = fs::read(&full).map_err(|e| format!("read {norm}: {e}"))?;
+            let Ok(bytes) = fs::read(&full) else {
+                tracing::warn!("Could not read {norm}");
+                unread.push(norm);
+                continue;
+            };
             let sha = self.put_object(&bytes)?;
             tree.insert(norm, sha);
         }
-        Ok(tree)
+        Ok((tree, unread))
     }
 
     /// Returns true if any world save exists anywhere in the store (used for `/api/status` `fresh`).

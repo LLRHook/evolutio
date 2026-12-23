@@ -74,7 +74,7 @@ async function runNativeCase({ name, disp, beforeOpen, setupGenome, afterBoot })
     if (setupGenome) {
       await setupGenome({ dataDir, homeDir, logs: () => logs, bwPort });
     }
-    const result = await afterBoot({ dataDir, homeDir, openedFile, logs: () => logs, bwPort });
+    const result = await afterBoot({ dataDir, homeDir, openedFile, logs: () => logs, bwPort, app });
     return { result, logs };
   } finally {
     app.kill("SIGKILL");
@@ -230,6 +230,25 @@ if (!evo.trial) {
       throw new Error(`${what} FAILED: the player was thrown back to the game`);
     }
   }
+  // Every process below the app, to find the one that draws the page.
+  const below = (pid) =>
+    (spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).stdout || "")
+      .split("\n").filter(Boolean).flatMap((c) => [Number(c), ...below(c)]);
+  const crashed = runNativeCase({
+    name: "crash",
+    disp: 91,
+    afterBoot: async ({ logs, app }) => {
+      const pages = below(app.pid).filter((p) => {
+        try { return fs.readFileSync(`/proc/${p}/cmdline`, "utf8").includes("WebKitWebProcess"); } catch { return false; }
+      });
+      if (!pages.length) throw new Error("no page process found");
+      for (const p of pages) process.kill(p, "SIGKILL");
+      await sleep(1500);
+      const before = beats(logs);
+      await waitFor("the game is back after its page crashed", () => beats(logs) > before, 40000);
+      console.log("PASS native: a game whose page crashed is opened again");
+    },
+  });
   const recovery = runNativeCase({
     name: "b17",
     disp: 86,
@@ -270,7 +289,7 @@ if (!evo.trial) setTimeout(() => evo.openKeeper("minds"), 4000);
       console.log("PASS native Keeper opened from the game stays open while the player types");
     },
   });
-  await Promise.all([recovery, fromGame]);
+  await Promise.all([crashed, recovery, fromGame]);
 
   // Finding 22: Native startup error dialog renders on the private Broadway display (never on real desktop)
   // when opening a data folder written by a newer version of Evolutio, and exits non-zero cleanly.
@@ -650,7 +669,7 @@ ${targetId ? `if (!evo.trial) setTimeout(() => evo.goTo(${JSON.stringify(targetI
     }
   }
 
-  console.log("L1_NATIVE_ADAPTED PASSED (8/8).");
+  console.log("L1_NATIVE_ADAPTED PASSED (9/9).");
 } finally {
   sink.srv.close();
 }
