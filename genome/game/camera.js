@@ -1,5 +1,6 @@
-// Microscope camera: pan, zoom, follow a creature, and stay inside the water.
-// Safe to change: zoom limits, damping speed, or initial framing.
+// Microscope camera: close default lens (70-110 px creatures, 25-60 in view), slow autonomous
+// drift toward lively water until the player takes control, pan/zoom/follow, and dish clamping.
+// Safe to change: default zoom scale, drift speed, or zoom bounds.
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
@@ -12,7 +13,7 @@ export class Camera {
 
     this.x = worldWidth * 0.5;
     this.y = worldHeight * 0.5;
-    this.zoom = 1;
+    this.zoom = 2.6;
 
     this.tx = this.x;
     this.ty = this.y;
@@ -20,6 +21,9 @@ export class Camera {
 
     this.followId = null;
     this.reducedMotion = false;
+    this.userControlled = false;
+    this._driftTarget = null;
+    this._driftRefreshMs = 0;
   }
 
   resize(vw, vh) {
@@ -29,32 +33,24 @@ export class Camera {
     this.clampCurrent();
   }
 
+  // Allows zooming all the way out to see the whole water.
   minZoom() {
-    // Fit the whole dish inside the viewport with a slight margin so the edges stay visible.
     const zx = this.viewportWidth / this.worldWidth;
     const zy = this.viewportHeight / this.worldHeight;
-    return Math.max(0.35, Math.min(zx, zy) * 0.96);
+    return Math.max(0.35, Math.min(zx, zy) * 0.92);
   }
 
-  fitZoom() {
-    const zx = this.viewportWidth / this.worldWidth;
-    const zy = this.viewportHeight / this.worldHeight;
-    // Intimate microscope framing so creature organelles, rims, and anatomy shine immediately.
-    return Math.max(Math.min(zx, zy) * 1.48, Math.sqrt(zx * zy) * 1.32);
+  // Intimate microscope lens: typical evolved creature ~70-110px at 1400x860, ~25-60 in view.
+  defaultZoom() {
+    const scaleRef = Math.min(this.viewportWidth / 1400, this.viewportHeight / 860);
+    const target = 3.25 * clamp(0.68 + scaleRef * 0.32, 0.72, 1.15);
+    return clamp(target, this.minZoom() * 1.4, 3.85);
   }
 
   maxZoom() {
     return 9.5;
   }
 
-  setWorldSize(w, h) {
-    this.worldWidth = Math.max(320, w);
-    this.worldHeight = Math.max(240, h);
-    this.clampTargets();
-    this.clampCurrent();
-  }
-
-  // Frame the single founding cell large and clear in the centre for first light.
   focusFirstCell(cx, cy, radius, instant = true) {
     const minDim = Math.min(this.viewportWidth, this.viewportHeight);
     const targetPx = clamp(minDim * 0.056, 34, 52);
@@ -69,12 +65,51 @@ export class Camera {
     }
   }
 
-  // Frame the living dish comfortably after first light or on reset.
-  frameWorld(instant = false) {
+  // Finds a lively sunlit cluster of multi-segment creatures so the opening view is never empty.
+  findLivelyPoint(world) {
+    const count = world.creatures.count;
+    if (!count) return { x: this.worldWidth * 0.5, y: this.worldHeight * 0.5 };
+    if (count <= 6) {
+      let sx = 0, sy = 0;
+      for (let i = 0; i < count; i++) {
+        sx += world.creatures.x[i];
+        sy += world.creatures.y[i];
+      }
+      return { x: sx / count, y: sy / count };
+    }
+
+    const cols = 5, rows = 4;
+    const scores = new Float32Array(cols * rows);
+    const sumX = new Float32Array(cols * rows);
+    const sumY = new Float32Array(cols * rows);
+    const cxs = world.creatures.x;
+    const cys = world.creatures.y;
+    const segs = world.creatures.segmentCount;
+
+    for (let i = 0; i < count; i++) {
+      const gx = clamp(Math.floor((cxs[i] / this.worldWidth) * cols), 0, cols - 1);
+      const gy = clamp(Math.floor((cys[i] / this.worldHeight) * rows), 0, rows - 1);
+      const idx = gy * cols + gx;
+      const weight = 1 + Math.min(8, segs[i] || 1) * 0.45;
+      scores[idx] += weight;
+      sumX[idx] += cxs[i] * weight;
+      sumY[idx] += cys[i] * weight;
+    }
+
+    let best = 0;
+    for (let i = 1; i < scores.length; i++) {
+      if (scores[i] > scores[best]) best = i;
+    }
+    if (scores[best] <= 0) return { x: this.worldWidth * 0.5, y: this.worldHeight * 0.5 };
+    return { x: sumX[best] / scores[best], y: sumY[best] / scores[best] };
+  }
+
+  frameWorld(instant = false, world = null) {
     this.followId = null;
-    this.tx = this.worldWidth * 0.5;
-    this.ty = this.worldHeight * 0.5;
-    this.tzoom = clamp(this.fitZoom(), this.minZoom(), 2.2);
+    const pt = world ? this.findLivelyPoint(world) : { x: this.worldWidth * 0.5, y: this.worldHeight * 0.5 };
+    this.tx = pt.x;
+    this.ty = pt.y;
+    this.tzoom = this.defaultZoom();
     this.clampTargets();
     if (instant || this.reducedMotion) {
       this.x = this.tx;
@@ -84,16 +119,13 @@ export class Camera {
   }
 
   follow(creatureId, wx, wy, radius = 8) {
+    this.userControlled = true;
     this.followId = creatureId;
     this.tx = wx;
     this.ty = wy;
-    const desired = clamp(2.8, this.minZoom(), this.maxZoom());
-    if (this.tzoom < desired) {
-      this.tzoom = desired;
-    }
-    if (radius > 16) {
-      this.tzoom = Math.min(this.tzoom, 2.2);
-    }
+    const desired = clamp(3.1, this.minZoom(), this.maxZoom());
+    if (this.tzoom < desired) this.tzoom = desired;
+    if (radius > 16) this.tzoom = Math.min(this.tzoom, 2.4);
     this.clampTargets();
   }
 
@@ -102,6 +134,7 @@ export class Camera {
   }
 
   panByScreen(dx, dy) {
+    this.userControlled = true;
     this.followId = null;
     this.tx -= dx / this.zoom;
     this.ty -= dy / this.zoom;
@@ -113,17 +146,15 @@ export class Camera {
   }
 
   zoomAtScreen(factor, sx, sy) {
+    this.userControlled = true;
     const before = this.screenToWorld(sx, sy);
     this.tzoom = clamp(this.tzoom * factor, this.minZoom(), this.maxZoom());
-    if (this.reducedMotion) {
-      this.zoom = this.tzoom;
-    }
-    const nextZoom = this.tzoom;
+    if (this.reducedMotion) this.zoom = this.tzoom;
     const ox = sx - this.viewportWidth * 0.5;
     const oy = sy - this.viewportHeight * 0.5;
     if (!this.followId) {
-      this.tx = before.x - ox / nextZoom;
-      this.ty = before.y - oy / nextZoom;
+      this.tx = before.x - ox / this.tzoom;
+      this.ty = before.y - oy / this.tzoom;
     }
     this.clampTargets();
     if (this.reducedMotion) {
@@ -132,42 +163,63 @@ export class Camera {
     }
   }
 
+  // Gentle autonomous drift toward lively water or notable events until the player takes control.
+  updateAutoDrift(world, events, nowMs, dtSec) {
+    if (this.userControlled || this.followId || this.reducedMotion) return;
+    if (world.creatures.count < 2) return;
+
+    for (const ev of events) {
+      if (ev && (ev.type === "new_species" || ev.type === "kill") && Number.isFinite(ev.x) && Number.isFinite(ev.y)) {
+        this._driftTarget = { x: ev.x, y: ev.y };
+        this._driftRefreshMs = nowMs;
+        break;
+      }
+    }
+
+    if (!this._driftTarget || nowMs - this._driftRefreshMs > 5000) {
+      this._driftTarget = this.findLivelyPoint(world);
+      this._driftRefreshMs = nowMs;
+    }
+
+    const dx = this._driftTarget.x - this.tx;
+    const dy = this._driftTarget.y - this.ty;
+    const dist = Math.hypot(dx, dy);
+    if (dist > 14) {
+      const maxStep = Math.min(dist, 16 * Math.min(dtSec, 0.1));
+      this.tx += (dx / dist) * maxStep;
+      this.ty += (dy / dist) * maxStep;
+      this.clampTargets();
+    }
+  }
+
   clampTargets() {
     this.tzoom = clamp(this.tzoom, this.minZoom(), this.maxZoom());
     const halfW = this.viewportWidth / (2 * this.tzoom);
     const halfH = this.viewportHeight / (2 * this.tzoom);
-    const padX = Math.min(this.worldWidth * 0.14, 120);
-    const padY = Math.min(this.worldHeight * 0.14, 90);
+    const padX = Math.min(this.worldWidth * 0.08, 70);
+    const padY = Math.min(this.worldHeight * 0.08, 55);
 
-    if (halfW * 2 >= this.worldWidth + padX * 2) {
-      this.tx = this.worldWidth * 0.5;
-    } else {
-      this.tx = clamp(this.tx, halfW - padX, this.worldWidth - halfW + padX);
-    }
-
-    if (halfH * 2 >= this.worldHeight + padY * 2) {
-      this.ty = this.worldHeight * 0.5;
-    } else {
-      this.ty = clamp(this.ty, halfH - padY, this.worldHeight - halfH + padY);
-    }
+    this.tx = halfW * 2 >= this.worldWidth + padX * 2
+      ? this.worldWidth * 0.5
+      : clamp(this.tx, halfW - padX, this.worldWidth - halfW + padX);
+    this.ty = halfH * 2 >= this.worldHeight + padY * 2
+      ? this.worldHeight * 0.5
+      : clamp(this.ty, halfH - padY, this.worldHeight - halfH + padY);
   }
 
   clampCurrent() {
     this.zoom = clamp(this.zoom, this.minZoom(), this.maxZoom());
     const halfW = this.viewportWidth / (2 * this.zoom);
     const halfH = this.viewportHeight / (2 * this.zoom);
-    const padX = Math.min(this.worldWidth * 0.14, 120);
-    const padY = Math.min(this.worldHeight * 0.14, 90);
-    if (halfW * 2 >= this.worldWidth + padX * 2) {
-      this.x = this.worldWidth * 0.5;
-    } else {
-      this.x = clamp(this.x, halfW - padX, this.worldWidth - halfW + padX);
-    }
-    if (halfH * 2 >= this.worldHeight + padY * 2) {
-      this.y = this.worldHeight * 0.5;
-    } else {
-      this.y = clamp(this.y, halfH - padY, this.worldHeight - halfH + padY);
-    }
+    const padX = Math.min(this.worldWidth * 0.08, 70);
+    const padY = Math.min(this.worldHeight * 0.08, 55);
+
+    this.x = halfW * 2 >= this.worldWidth + padX * 2
+      ? this.worldWidth * 0.5
+      : clamp(this.x, halfW - padX, this.worldWidth - halfW + padX);
+    this.y = halfH * 2 >= this.worldHeight + padY * 2
+      ? this.worldHeight * 0.5
+      : clamp(this.y, halfH - padY, this.worldHeight - halfH + padY);
   }
 
   update(dtSec, followPos = null) {
@@ -176,7 +228,7 @@ export class Camera {
       this.ty = followPos.y;
       this.clampTargets();
     }
-    const alpha = this.reducedMotion ? 1 : 1 - Math.exp(-Math.min(dtSec, 0.1) * 9.5);
+    const alpha = this.reducedMotion ? 1 : 1 - Math.exp(-Math.min(dtSec, 0.1) * 8.5);
     this.x += (this.tx - this.x) * alpha;
     this.y += (this.ty - this.y) * alpha;
     this.zoom += (this.tzoom - this.zoom) * alpha;
@@ -208,19 +260,20 @@ export class Camera {
   }
 
   serialize() {
-    return { x: this.tx, y: this.ty, zoom: this.tzoom };
+    return { x: this.tx, y: this.ty, zoom: this.tzoom, userControlled: this.userControlled };
   }
 
   restore(saved) {
-    if (!saved || typeof saved !== "object") return;
-    if (Number.isFinite(saved.x) && Number.isFinite(saved.y) && Number.isFinite(saved.zoom)) {
-      this.tx = saved.x;
-      this.ty = saved.y;
-      this.tzoom = saved.zoom;
-      this.clampTargets();
-      this.x = this.tx;
-      this.y = this.ty;
-      this.zoom = this.tzoom;
-    }
+    if (!saved || typeof saved !== "object") return false;
+    if (!Number.isFinite(saved.x) || !Number.isFinite(saved.y) || !Number.isFinite(saved.zoom)) return false;
+    this.tx = saved.x;
+    this.ty = saved.y;
+    this.tzoom = saved.zoom;
+    this.userControlled = Boolean(saved.userControlled);
+    this.clampTargets();
+    this.x = this.tx;
+    this.y = this.ty;
+    this.zoom = this.tzoom;
+    return true;
   }
 }

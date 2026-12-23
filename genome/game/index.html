@@ -19,10 +19,7 @@
       --specimen: #17302F;
     }
 
-    * {
-      box-sizing: border-box;
-      margin: 0;
-    }
+    * { box-sizing: border-box; margin: 0; }
 
     html, body {
       width: 100%;
@@ -44,82 +41,101 @@
       cursor: grab;
     }
 
-    #field:active {
-      cursor: grabbing;
-    }
+    #field:active { cursor: grabbing; }
 
-    #creature-note {
+    /* Soft feathered darkening & calm optical blur behind text (>= 4.5:1 even over bright rims, no box). */
+    .floating-note {
       position: fixed;
-      top: clamp(14px, 2.6vh, 30px);
-      left: clamp(14px, 2.4vw, 32px);
-      max-width: min(410px, calc(100vw - 28px));
-      padding: 22px 34px 26px 24px;
       color: var(--specimen);
       pointer-events: none;
       opacity: 0;
       transition: opacity 280ms ease-out;
       z-index: 5;
-      background: radial-gradient(ellipse 68% 66% at 36% 44%, color-mix(in srgb, var(--field-edge) 74%, transparent) 0%, color-mix(in srgb, var(--field-edge) 30%, transparent) 52%, transparent 78%);
+      isolation: isolate;
     }
 
-    #creature-note.visible {
-      opacity: 1;
+    .floating-note.visible { opacity: 1; }
+
+    .floating-note::before {
+      content: "";
+      position: absolute;
+      inset: -38px -64px -44px -42px;
+      z-index: -1;
+      pointer-events: none;
+      background: radial-gradient(
+        ellipse 70% 68% at 44% 50%,
+        color-mix(in srgb, var(--field-edge) 74%, black) 0%,
+        color-mix(in srgb, var(--field-edge) 74%, black) 52%,
+        color-mix(in srgb, var(--field-edge) 54%, transparent) 72%,
+        transparent 92%
+      );
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      -webkit-mask-image: radial-gradient(ellipse 70% 66% at 44% 50%, #000 38%, transparent 78%);
+      mask-image: radial-gradient(ellipse 70% 66% at 44% 50%, #000 38%, transparent 78%);
+    }
+
+    #creature-note {
+      top: clamp(20px, 3vh, 36px);
+      left: clamp(20px, 3vw, 40px);
+      max-width: min(370px, calc(100vw - 40px));
     }
 
     #creature-name {
-      font-size: clamp(1.15rem, 2.2vw, 1.45rem);
+      font-size: clamp(1.18rem, 2.1vw, 1.48rem);
       font-weight: 600;
       line-height: 1.25;
-      margin-bottom: 4px;
+      margin-bottom: 5px;
     }
 
     #creature-body {
-      font-size: clamp(0.95rem, 1.5vw, 1.06rem);
+      font-size: clamp(0.98rem, 1.5vw, 1.08rem);
       font-weight: 400;
-      line-height: 1.45;
+      line-height: 1.46;
       text-wrap: pretty;
     }
 
     #creature-close {
-      margin-top: 8px;
+      margin-top: 10px;
       padding: 4px 0;
       border: 0;
       background: none;
       color: inherit;
       font: inherit;
-      font-size: 0.9rem;
-      opacity: 0.78;
+      font-size: 0.94rem;
+      opacity: 0.88;
       cursor: pointer;
       pointer-events: auto;
       text-decoration: underline;
       text-underline-offset: 4px;
     }
 
-    #creature-close:hover {
-      opacity: 1;
+    #creature-close:hover { opacity: 1; }
+    #creature-close:focus-visible { outline: 2px solid var(--specimen); outline-offset: 4px; border-radius: 4px; opacity: 1; }
+
+    #hud {
+      top: clamp(20px, 3vh, 36px);
+      right: clamp(20px, 3vw, 40px);
+      max-width: min(320px, calc(100vw - 40px));
+      text-align: right;
     }
 
-    #creature-close:focus-visible {
-      outline: 2px solid var(--specimen);
-      outline-offset: 4px;
-      border-radius: 4px;
-      opacity: 1;
-    }
+    .hud-title { font-size: clamp(1.05rem, 1.8vw, 1.3rem); font-weight: 600; }
+    .hud-detail { font-size: 0.95rem; opacity: 0.9; margin-top: 3px; }
 
     @media (prefers-reduced-motion: reduce) {
-      #creature-note {
-        transition: opacity 120ms linear;
-      }
+      .floating-note { transition: opacity 120ms linear; }
     }
   </style>
 </head>
 <body>
   <canvas id="field" aria-label="Living water microscope view"></canvas>
-  <aside id="creature-note" aria-live="polite" aria-hidden="true">
+  <aside id="creature-note" class="floating-note" aria-live="polite" aria-hidden="true">
     <p id="creature-name"></p>
     <p id="creature-body"></p>
     <button id="creature-close" type="button">Stop following</button>
   </aside>
+  <aside id="hud" class="floating-note" aria-live="polite"></aside>
   <script type="module" src="./main.js"></script>
 </body>
 </html>

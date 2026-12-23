@@ -59,3 +59,39 @@ export function decodeWorldSave(rawBytes) {
 
   return null;
 }
+
+export async function loadLaws() {
+  try {
+    const res = await fetch("./laws.json", { cache: "no-store" });
+    if (res.ok) return await res.json();
+  } catch {}
+  return {};
+}
+
+export async function createOrRestoreWorld(Vita, evo, laws, params) {
+  let world = null;
+  let savedMeta = null;
+  try {
+    const savedBytes = await evo.load();
+    if (savedBytes && savedBytes.byteLength > 0) {
+      const decoded = decodeWorldSave(savedBytes);
+      if (decoded && decoded.snapshot) {
+        world = await Vita.restore(decoded.snapshot, laws);
+        savedMeta = decoded.meta || {};
+      }
+    }
+  } catch {
+    world = null;
+  }
+
+  const seedParam = Number(params.get("seed"));
+  const seed = Number.isFinite(seedParam) && seedParam > 0 ? seedParam : 1;
+  if (!world) world = await Vita.create({ seed, laws });
+
+  const ffSteps = Math.max(0, Math.min(250_000, Math.trunc(Number(params.get("fastForward")) || 0)));
+  if (ffSteps > 0) {
+    world.step(ffSteps);
+    world.events();
+  }
+  return { world, savedMeta, ffSteps };
+}
