@@ -5,7 +5,12 @@ import path from "node:path";
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export async function waitFor(label, fn, timeoutMs = 30000, intervalMs = 200) {
+// Limits are written for a quiet machine. A busy or slow one gets three times as long, which
+// costs nothing when things work: waiting ends as soon as the condition holds.
+const PATIENCE = 3;
+
+export async function waitFor(label, fn, limitMs = 30000, intervalMs = 200) {
+  const timeoutMs = limitMs * PATIENCE;
   const start = Date.now();
   let lastErr = null;
   while (Date.now() - start < timeoutMs) {

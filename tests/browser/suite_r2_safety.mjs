@@ -287,14 +287,20 @@ try {
     path.join(h.dataDir, "genome/game/rules/late_crash.js"),
     `let hits = 0;\nexport default { name: "late-crash", every: 1, apply() { if (!location.pathname.startsWith("/at/") && ++hits > 20) throw new Error("boom"); } };\n`,
   );
+  const s1Start = Date.now();
   await waitFor(
     "S1 failing rule loaded and then paused without freezing world",
-    () => tab2.eval(`(() => {
-      const g = document.getElementById("game-frame")?.contentWindow?.__evolutioGame;
-      return g && g.disabledRules.includes("late-crash");
-    })()`),
+    async () => {
+      const g = await tab2.eval(`(() => {
+        const g = document.getElementById("game-frame")?.contentWindow?.__evolutioGame;
+        return g ? { active: g.activeRules, paused: g.disabledRules, time: g.time, creatures: g.creatures } : { game: "not loaded" };
+      })()`);
+      if (g.paused?.includes("late-crash")) return true;
+      throw new Error(`last seen ${JSON.stringify(g)}`);
+    },
     20000,
   );
+  console.log(`S1 took ${((Date.now() - s1Start) / 1000).toFixed(1)} s`);
   const tBefore = await tab2.eval(`document.getElementById("game-frame").contentWindow.__evolutioGame.time`);
   await sleep(400);
   const tAfter = await tab2.eval(`document.getElementById("game-frame").contentWindow.__evolutioGame.time`);
