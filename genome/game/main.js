@@ -270,21 +270,22 @@ async function boot() {
     smoothFrameMs = smoothFrameMs * 0.9 + dtMs * 0.1;
     if (evo.probeTrial && ++trialFrameNum > 3 && trialFrameNum % 6 !== 0) return;
 
-    adaptiveScale = smoothFrameMs > 42 ? Math.max(0.35, adaptiveScale * 0.96)
-      : smoothFrameMs < 30 ? Math.min(1.0, adaptiveScale * 1.02) : adaptiveScale;
+    adaptiveScale = smoothFrameMs > 24 ? Math.max(0.14, adaptiveScale * 0.94)
+      : smoothFrameMs < 19 ? Math.min(1.0, adaptiveScale * 1.02) : adaptiveScale;
 
     if (lamp && lamp.active) { lampStrength = Math.min(1, lampStrength + dtMs * 0.005); world.feed(lamp.x, lamp.y, 0.06); }
     else lampStrength = Math.max(0, lampStrength - dtMs * 0.006);
 
     let stepsToRun = 0;
     if (holdView === "blank" || holdView === "first" || !firstLight.divisionStarted) stepsToRun = 0;
-    else if (!firstLight.done) stepsToRun = Math.min(6, Math.max(1, Math.round((Math.min(dtMs, 50) / 16.67) * 4)));
+    else if (!firstLight.done) stepsToRun = Math.min(5, Math.max(1, Math.round((Math.min(dtMs, 34) / 16.67) * 4)));
     else if (evo.probeTrial) stepsToRun = 1;
     else {
-      // Time-based stepping: ~150 steps/sec at normal speed (speedLevel=2.5) on any refresh rate.
-      const clampedDtSec = Math.min(dtMs, 50) * 0.001;
+      // Time-based stepping: ~150 steps/sec at normal speed (speedLevel=2.5) on 30/60/144 Hz,
+      // capped at 34 ms/frame and scaled smoothly under heavy creature loads.
+      const clampedDtSec = Math.min(dtMs, 34) * 0.001;
       stepAccumulator += clampedDtSec * (speedLevel * 60) * adaptiveScale;
-      stepsToRun = Math.min(8, Math.floor(stepAccumulator));
+      stepsToRun = Math.min(5, Math.floor(stepAccumulator));
       stepAccumulator -= stepsToRun;
     }
 

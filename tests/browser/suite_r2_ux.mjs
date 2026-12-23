@@ -115,9 +115,9 @@ try {
       let acc = 0, total = 0;
       const dtMs = 1000 / hz;
       for (let i = 0; i < hz; i++) {
-        const clamped = Math.min(dtMs, 50) * 0.001;
+        const clamped = Math.min(dtMs, 34) * 0.001;
         acc += clamped * (2.5 * 60);
-        const run = Math.min(8, Math.floor(acc));
+        const run = Math.min(5, Math.floor(acc));
         acc -= run;
         total += run;
       }

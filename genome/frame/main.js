@@ -181,7 +181,11 @@ async function boot() {
     if (!stage.active || ev.source !== stage.active.contentWindow) return;
     if (ev.data.type === "evo:stage") coil.setStage(ev.data.stage);
     else if (ev.data.type === "evo:game-ready") {
-      coil.setStage(ev.data.lifeStage);
+      if (coil.stage === "lit" && ev.data.lifeStage === "blank") {
+        stage.sendToGame({ type: "evo:first-light" });
+      } else {
+        coil.setStage(ev.data.lifeStage);
+      }
       publishFrameSpace();
     } else if (ev.data.type === "evo:prefs-sync") {
       if (typeof ev.data.muted === "boolean") soundMuted = ev.data.muted;
@@ -252,9 +256,9 @@ async function boot() {
     hideWindowLockForTest() { windowLock.hideOverlay(); },
   };
 
+  await windowLock.start();
   await stage.loadLaws();
   await flow.recoverAfterBoot();
-  await windowLock.start();
 
   const sendHeartbeat = () =>
     fetch("/api/alive", {
