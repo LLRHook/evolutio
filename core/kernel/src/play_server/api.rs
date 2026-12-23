@@ -225,12 +225,75 @@ pub async fn api_portrait(
     };
     match res {
         Ok(Some((bytes, mime))) => (
-            [(header::CONTENT_TYPE, HeaderValue::from_static(mime))],
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            ],
             bytes,
         )
             .into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, "No portrait.").into_response(),
         Err(_) => (StatusCode::BAD_REQUEST, "Invalid life id.").into_response(),
+    }
+}
+
+/// Uploads a live portrait (WebP or PNG, up to 512 KiB) for a known life id,
+/// refusing trial candidate iframes (`/at/`).
+pub async fn api_portrait_put(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<SaveQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(referer) = headers.get(header::REFERER).and_then(|v| v.to_str().ok())
+        && referer.contains("/at/")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            "Trial candidates cannot overwrite live portraits.",
+        )
+            .into_response();
+    }
+
+    let Some(life_id) = q.life.filter(|s| !s.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Portrait requests must specify ?life=<id>.",
+        )
+            .into_response();
+    };
+
+    if body.is_empty() || body.len() > 512 * 1024 {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Portrait must be non-empty and under 512 KiB.",
+        )
+            .into_response();
+    }
+
+    let ext = if body.len() >= 12 && &body[0..4] == b"RIFF" && &body[8..12] == b"WEBP" {
+        "webp"
+    } else if body.len() >= 8 && &body[0..8] == b"\x89PNG\r\n\x1a\n" {
+        "png"
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Portrait must be a valid WebP or PNG image.",
+        )
+            .into_response();
+    };
+
+    let res = {
+        let store = state.store.lock().unwrap();
+        if !store.has_life(&life_id) {
+            return (StatusCode::BAD_REQUEST, "Unknown life id.").into_response();
+        }
+        store.save_portrait(&life_id, &body, ext)
+    };
+
+    match res {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
@@ -258,10 +321,13 @@ pub async fn api_save_get(
     };
     match res {
         Ok(Some(bytes)) => (
-            [(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
-            )],
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                ),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            ],
             bytes,
         )
             .into_response(),

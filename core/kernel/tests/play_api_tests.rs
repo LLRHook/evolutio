@@ -139,3 +139,81 @@ async fn adding_mind_in_keeper_emits_status_event_with_mind_name() {
 
     srv.shutdown.cancel();
 }
+
+#[tokio::test]
+async fn portrait_put_stores_png_for_known_life_and_rejects_trial_and_bad_bytes() {
+    let dir = TempDir::new().unwrap();
+    let srv = start_servers(test_config(&dir), Arc::new(ServeWindowController))
+        .await
+        .expect("start servers");
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let cookie = play_cookie(&client, &srv.play_url).await;
+    let base = format!("http://127.0.0.1:{}", srv.play_addr.port());
+    let life_id = srv
+        .state
+        .store
+        .lock()
+        .unwrap()
+        .current_life_id()
+        .to_string();
+
+    // Minimal PNG header + IEND stub (passes signature check).
+    let png_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0, b'I', b'E', b'N', b'D',
+    ];
+
+    // Rejects trial referer.
+    let from_trial = client
+        .put(format!("{base}/api/portrait?life={life_id}"))
+        .header(COOKIE, &cookie)
+        .header(ORIGIN, &base)
+        .header("referer", format!("{base}/at/cand-1/game/"))
+        .body(png_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(from_trial.status(), 403);
+
+    // Rejects invalid image bytes.
+    let bad = client
+        .put(format!("{base}/api/portrait?life={life_id}"))
+        .header(COOKIE, &cookie)
+        .header(ORIGIN, &base)
+        .body("not-an-image")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+
+    // Stores valid PNG and serves it back with Cache-Control: no-store.
+    let ok = client
+        .put(format!("{base}/api/portrait?life={life_id}"))
+        .header(COOKIE, &cookie)
+        .header(ORIGIN, &base)
+        .body(png_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 204);
+
+    let got = client
+        .get(format!("{base}/api/portrait/{life_id}"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(got.status(), 200);
+    assert_eq!(
+        got.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(got.bytes().await.unwrap().as_ref(), png_bytes.as_slice());
+
+    srv.shutdown.cancel();
+}
