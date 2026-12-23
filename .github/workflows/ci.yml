@@ -1,0 +1,156 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Format & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Linux GTK/WebKit headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Build WebAssembly engine
+        run: cargo xtask wasm
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: Test & Self-Test (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x86_64
+            os: ubuntu-latest
+            bin: target/release/evolutio
+          - label: Windows x86_64
+            os: windows-latest
+            bin: target/release/evolutio.exe
+          - label: macOS Apple Silicon
+            os: macos-14
+            bin: target/release/evolutio
+          - label: macOS Intel
+            os: macos-15-intel
+            bin: target/release/evolutio
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Linux GTK/WebKit headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+
+      - name: Build WebAssembly engine
+        run: cargo xtask wasm
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build -p evolutio --release
+
+      - name: Check version and native self-test
+        shell: bash
+        run: |
+          "./${{ matrix.bin }}" --version
+          "./${{ matrix.bin }}" --self-test
+
+  browser:
+    name: Browser & Native Suites (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Linux GTK/WebKit/Broadway dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-bin \
+            python3
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+
+      - name: Build engine and evolutio
+        run: |
+          cargo xtask wasm
+          cargo build -p evolutio
+
+      - name: Run browser suites
+        env:
+          CHROME_BIN: /usr/bin/google-chrome
+          BROWSER_SUITE_CONCURRENCY: "2"
+        run: |
+          if [[ ! -x /usr/bin/chromium ]]; then
+            CHROME_PATH="$(command -v google-chrome || command -v google-chrome-stable || true)"
+            if [[ -n "$CHROME_PATH" ]]; then
+              sudo ln -sf "$CHROME_PATH" /usr/bin/chromium
+            fi
+          fi
+          mkdir -p "${RUNNER_TEMP}/evolutio-browser"
+          node tests/browser/run_all.mjs "$PWD/target/debug/evolutio" "${RUNNER_TEMP}/evolutio-browser"
+
+      - name: Run native window suite (Broadway)
+        run: |
+          mkdir -p "${RUNNER_TEMP}/evolutio-native"
+          node tests/browser/l1_native.mjs "$PWD/target/debug/evolutio" "${RUNNER_TEMP}/evolutio-native"

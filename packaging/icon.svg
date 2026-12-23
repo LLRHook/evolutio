@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="field" cx="46%" cy="42%" r="58%">
+      <stop offset="0%" stop-color="#6E1640"/>
+      <stop offset="68%" stop-color="#5B1033"/>
+      <stop offset="100%" stop-color="#3C0820"/>
+    </radialGradient>
+    <radialGradient id="rim" cx="38%" cy="32%" r="65%">
+      <stop offset="0%" stop-color="#B9F3DA" stop-opacity="0.22"/>
+      <stop offset="72%" stop-color="#B9F3DA" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#B9F3DA" stop-opacity="0.32"/>
+    </radialGradient>
+  </defs>
+  <circle cx="256" cy="256" r="236" fill="url(#field)"/>
+  <circle cx="256" cy="256" r="232" fill="none" stroke="url(#rim)" stroke-width="6"/>
+  <path
+    d="M 262.0 274.2
+       C 271.5 270.4, 275.8 258.8, 270.0 248.4
+       C 262.8 235.6, 244.6 232.0, 232.0 241.0
+       C 214.2 253.8, 211.6 280.4, 226.4 297.2
+       C 246.4 319.8, 282.8 320.4, 304.4 298.8
+       C 333.2 270.0, 331.4 221.2, 301.0 193.6
+       C 263.4 159.4, 202.8 164.0, 171.6 204.0
+       C 133.4 252.8, 143.6 326.2, 195.8 360.8
+       C 242.6 391.8, 304.2 390.6, 358.0 374.0"
+    fill="none"
+    stroke="#B9F3DA"
+    stroke-width="24"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <circle cx="260" cy="272" r="10" fill="#B9F3DA" fill-opacity="0.9"/>
+</svg>

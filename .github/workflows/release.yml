@@ -1,0 +1,225 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Read & Verify Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Extract version from Cargo.toml
+        id: read
+        shell: bash
+        run: |
+          VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          if [[ -z "$VERSION" ]]; then
+            echo "Could not read workspace version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "v${VERSION}" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${VERSION}" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  package-linux:
+    name: Package Linux (AppImage & .deb)
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Linux packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            binutils \
+            file
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+
+      - name: Build release binary
+        run: cargo xtask build --release
+
+      - name: Verify built binary
+        run: |
+          ./target/release/evolutio --version
+          ./target/release/evolutio --self-test
+
+      - name: Download appimagetool
+        run: |
+          curl -fsSL -o "${RUNNER_TEMP}/appimagetool" \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "${RUNNER_TEMP}/appimagetool"
+
+      - name: Build .deb and .AppImage
+        env:
+          APPIMAGETOOL: ${{ runner.temp }}/appimagetool
+        run: |
+          mkdir -p dist
+          bash packaging/linux/build-deb.sh "$PWD/target/release/evolutio" "$PWD/dist" amd64
+          bash packaging/linux/build-appimage.sh "$PWD/target/release/evolutio" "$PWD/dist" x86_64
+
+      - name: Smoke-test unpacked packages
+        run: |
+          DEB="$(ls dist/evolutio_*_amd64.deb)"
+          APPIMAGE="$(ls dist/Evolutio-*-x86_64.AppImage)"
+          WORK="${RUNNER_TEMP}/pkg-check"
+          mkdir -p "$WORK/deb" "$WORK/appimage"
+          (cd "$WORK/deb" && ar x "$PWD/$DEB" && tar -xzf data.tar.gz)
+          "$WORK/deb/usr/bin/evolutio" --self-test
+          (cd "$WORK/appimage" && "$PWD/$APPIMAGE" --appimage-extract >/dev/null)
+          "$WORK/appimage/squashfs-root/AppRun" --self-test
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist-linux
+          path: dist/*
+          if-no-files-found: error
+
+  package-windows:
+    name: Package Windows (Installer & Portable ZIP)
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+
+      - name: Build release binary
+        run: cargo xtask build --release
+
+      - name: Verify built binary
+        shell: pwsh
+        run: |
+          .\target\release\evolutio.exe --version
+          .\target\release\evolutio.exe --self-test
+
+      - name: Build Windows installer and portable zip
+        shell: pwsh
+        run: |
+          .\packaging\windows\build-windows.ps1 `
+            -BinPath "$PWD\target\release\evolutio.exe" `
+            -OutDir "$PWD\dist" `
+            -Arch "x86_64"
+          Get-ChildItem dist
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist-windows
+          path: dist/*
+          if-no-files-found: error
+
+  package-macos:
+    name: Package macOS (${{ matrix.arch }})
+    needs: version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+
+      - name: Build release binary
+        run: cargo xtask build --release
+
+      - name: Verify built binary
+        run: |
+          ./target/release/evolutio --version
+          ./target/release/evolutio --self-test
+
+      - name: Build macOS .app.zip and .dmg
+        run: |
+          mkdir -p dist
+          bash packaging/macos/build-macos.sh "$PWD/target/release/evolutio" "$PWD/dist" "${{ matrix.arch }}"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist-macos-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Checksums, Provenance & Release
+    needs: [version, package-linux, package-windows, package-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd release-files
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: "release-files/*"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-files/*

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Evolutio
+GenericName=Evolving Artificial Life Game
+Comment=A game about evolution that rebuilds itself from your wishes
+Exec=evolutio
+Icon=evolutio
+Terminal=false
+Categories=Game;Simulation;
+StartupWMClass=evolutio
