@@ -35,20 +35,22 @@ This document records the modular structure, contracts, and safe edit points of 
 - `input.js`: tap to feed, slow drag to pan, fast drag / Shift-drag to stir, press-and-hold condenser light, tap creature to follow, wheel/pinch zoom, keyboard pan/zoom/`Ctrl+E`.
 - `hud.js`: on-screen goals/scores slot (`#hud`) and creature-meeting note display.
 - `creature-info.js`: plain-language creature descriptions from real genome, senses, and ancestry.
-- `first-light.js`: first-light transition controller and live portrait uploader (`PUT /api/portrait?life=<id>`).
-- `turning-points.js`: rare, non-repeating wish suggestions driven by real simulation milestones.
-- `sound.js`: procedural WebAudio water bed and pitched drops (off until gesture, disabled during `evo.trial`).
-- `rules.js`, `rules/spore_return.js` & `rules/gentle_tide.js`: auto-loader for `game/rules/*.js`, the default life-never-ends-for-good spore arrival rule (silent before/during first light; disable if a player wishes extinction to stay final), plus one switched-off example.
-- `save.js`: `EVO1` metadata + Vita binary snapshot envelope (also reads raw `VITA` snapshots).
-- `palette.js`: Rheinberg filter lookup, contrast helpers, and `evo.filter` sync (skipped inside litter dish previews).
+- `hints.js`: quiet first-ten-minutes discovery hints near the coil (only after stillness, permanently retired once done, max once/minute after first light, silent in trials).
+- `first-light.js`: first-light transition controller and life-locked portrait uploader (`PUT /api/portrait?life=<id>`).
+- `turning-points.js`: queued, non-repeating milestone wish suggestions driven by real simulation events.
+- `sound.js`: procedural WebAudio water bed and pitched drops (off until gesture, mute persisted across births/restarts, disabled during `evo.trial`).
+- `rules.js`, `rules/spore_return.js` & `rules/gentle_tide.js`: guarded auto-loader for `game/rules/*.js` (pauses a throwing rule, tells the player, and offers a wish to mend it; hands per-step `events` to rules), the default life-never-ends-for-good spore arrival rule, plus one switched-off example.
+- `save.js`: `EVO1` metadata + Vita binary snapshot envelope with `evo.keep`/`evo.kept` extras, previous-save fallback, cannot-open stop screen, strict `laws.json` parsing, and random first seed.
+- `palette.js`: Rheinberg filter lookup (primary filter once in `laws.json`'s `filter`, alternates in `filters`), contrast helpers, and `evo.filter` sync.
 
 ### `genome/frame/`
 
 - `index.html`: dual-iframe stage (`#game-frame` + `#game-staging`), coil, live region, lineage, litter, silent trial host.
 - `style-base.css`, `style-coil.css`, `style-overlays.css`: focused stylesheets using Familjen Grotesk, Rheinberg CSS variables, feathered high-contrast optical veils (`>= 4.5:1`), constant `>= 14px` lineage labels, wrapping wish textarea, narrow-screen layouts, and `prefers-reduced-motion`.
 - `main.js`: short table-of-contents coordinator wiring stage, coil, lineage, litter, trials, wish flow, heartbeats, and shortcuts.
-- `transitions.js`: smooth dual-iframe cross-birth swap and filter sync.
-- `wish-flow.js`: wish submission, pending no-mind wish persistence/auto-flush, SSE event routing, reload recovery.
+- `window-lock.js`: Web Locks + BroadcastChannel single-active-window guard with smooth takeover overlay.
+- `transitions.js`: queued dual-iframe cross-birth swap, WCAG >= 4.5:1 contrast-guarded filter sync, and capture-phase `Ctrl/Cmd+E` & `Escape` forwarding for any game.
+- `wish-flow.js`: wish submission, kernel `/api/held-wish` persistence, `save-held` birth resolution, kernel `fresh` first-light check, SSE event routing, and reload recovery.
 - `coil.js` & `coil-templates.js`: 2px fern-tip coil across all 10 states with auto-growing wrapping `<textarea id="wish-input">`, compact bottom suggestion strip, and live `evo.frameSpace.bottom` / `--evo-frame-bottom` clearance published to the game iframe.
 - `lineage-layout.js` & `lineage.js`: upward-growing tree of life with constant `>= 14px` screen-space labels, importance-based collision hiding, real round portraits, pan/zoom, and resize refit.
 - `litter.js`: three live round touchable dishes (row on desktop, 2-over-1 triangle on narrow screens) with expand-on-choose and reload recovery.
