@@ -1,5 +1,6 @@
 // Real turning points watched from simulation events and population shifts.
-// Offers two or three fitting wishes rarely, and never twice for the same milestone.
+// Queues milestone invitations so none are lost during initial quiet time or cooldowns,
+// and never offers the same milestone twice.
 // Safe to change: cooldown timing, turning-point triggers, or wish wording.
 
 import { evo } from "/bridge/evo.js";
@@ -48,52 +49,65 @@ const WISH_SETS = {
 };
 
 export class TurningPoints {
-  constructor(seen = []) {
-    this.seen = new Set(Array.isArray(seen) ? seen : []);
+  constructor(saved = null) {
+    const seenList = Array.isArray(saved) ? saved : Array.isArray(saved?.seen) ? saved.seen : [];
+    const queueList = Array.isArray(saved?.queue) ? saved.queue : [];
+    this.seen = new Set(seenList);
+    this.queue = queueList.filter((k) => WISH_SETS[k] && !this.seen.has(k));
     this.peakPopulation = 1;
+    this.litSinceMs = 0;
     this.lastOfferTime = 0;
+    this.initialDelayMs = 20_000;
     this.cooldownMs = 45_000;
+  }
+
+  exportState() {
+    return { seen: Array.from(this.seen), queue: [...this.queue] };
   }
 
   exportSeen() {
     return Array.from(this.seen);
   }
 
+  _enqueue(key) {
+    if (!WISH_SETS[key] || this.seen.has(key) || this.queue.includes(key)) return;
+    this.queue.push(key);
+  }
+
   observe(events, world, nowMs, firstLightDone) {
     if (evo.trial || !firstLightDone) return;
+    if (!this.litSinceMs) this.litSinceMs = nowMs;
 
     const pop = world.creatures.count;
     if (pop > this.peakPopulation) this.peakPopulation = pop;
 
-    const canOffer = nowMs - this.lastOfferTime >= this.cooldownMs;
-    if (!canOffer) return;
-
-    // Prioritize real simulation milestone events.
+    // Always capture earned milestones into the queue so none are dropped during cooldowns.
     for (const ev of events) {
-      if (ev && ev.type === "milestone" && ev.kind && WISH_SETS[ev.kind] && !this.seen.has(ev.kind)) {
-        this._offer(ev.kind, nowMs);
-        return;
+      if (ev && ev.type === "milestone" && ev.kind && WISH_SETS[ev.kind]) {
+        this._enqueue(ev.kind);
       }
     }
 
-    // Population crash after an established bloom.
-    if (this.peakPopulation >= 55 && pop <= this.peakPopulation * 0.45 && !this.seen.has("crash")) {
-      this._offer("crash", nowMs);
-      return;
+    if (this.peakPopulation >= 55 && pop <= this.peakPopulation * 0.45) {
+      this._enqueue("crash");
     }
 
-    // Rich ecosystem diversity.
-    if (pop >= 60 && !this.seen.has("diversity")) {
+    if (pop >= 60 && !this.seen.has("diversity") && !this.queue.includes("diversity")) {
       const livingSpecies = world.species().filter((s) => s.population > 0).length;
-      if (livingSpecies >= 6) {
-        this._offer("diversity", nowMs);
-      }
+      if (livingSpecies >= 6) this._enqueue("diversity");
     }
-  }
 
-  _offer(key, nowMs) {
-    this.seen.add(key);
+    if (this.queue.length === 0) return;
+    const ready =
+      this.lastOfferTime === 0
+        ? nowMs - this.litSinceMs >= this.initialDelayMs
+        : nowMs - this.lastOfferTime >= this.cooldownMs;
+    if (!ready) return;
+
+    const nextKey = this.queue.shift();
+    if (!nextKey || this.seen.has(nextKey)) return;
+    this.seen.add(nextKey);
     this.lastOfferTime = nowMs;
-    evo.suggest(WISH_SETS[key]);
+    evo.suggest(WISH_SETS[nextKey]);
   }
 }

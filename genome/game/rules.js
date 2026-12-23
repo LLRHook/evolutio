@@ -48,9 +48,19 @@ export function stepRules(rules, world, context) {
   if (!rules || rules.length === 0) return;
   const step = world.time;
   for (const rule of rules) {
+    if (rule.disabled) continue;
     if (rule.lastStep < 0 || step - rule.lastStep >= rule.every) {
       rule.lastStep = step;
-      rule.apply(world, context);
+      try {
+        rule.apply(world, context);
+      } catch (err) {
+        if (context && context.isTrial) throw err;
+        rule.disabled = true;
+        console.warn(`Rule "${rule.name}" paused after error:`, err);
+        if (context && typeof context.onRuleError === "function") {
+          context.onRuleError(rule.name, err);
+        }
+      }
     }
   }
 }

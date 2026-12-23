@@ -12,13 +12,6 @@
   },
   "filters": [
     {
-      "name": "wine",
-      "field": "#5B1033",
-      "fieldCenter": "#6E1640",
-      "fieldEdge": "#3C0820",
-      "specimen": "#B9F3DA"
-    },
-    {
       "name": "abyss",
       "field": "#0B3F5E",
       "fieldCenter": "#115075",

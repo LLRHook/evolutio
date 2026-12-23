@@ -1,4 +1,4 @@
-// On-screen text, goals, scores, and the creature-meeting note.
+// On-screen text, goals, scores, creature-meeting note, and cannot-open recovery screen.
 // This is the obvious small place for wishes that add goals, scores, timers, or captions.
 // Safe to change: add counters, progress lines, or custom overlay text inside `#hud`.
 
@@ -9,12 +9,13 @@ export class GameHud {
     this.noteNameEl = document.getElementById("creature-name");
     this.noteBodyEl = document.getElementById("creature-body");
     this.noteCloseBtn = document.getElementById("creature-close");
+    this.cannotOpenEl = document.getElementById("cannot-open");
+    this.cannotOpenMsgEl = document.getElementById("cannot-open-msg");
+    this.hideCreature();
   }
 
   onClearFollow(handler) {
-    if (this.noteCloseBtn) {
-      this.noteCloseBtn.addEventListener("click", handler);
-    }
+    if (this.noteCloseBtn) this.noteCloseBtn.addEventListener("click", handler);
   }
 
   showCreature(desc) {
@@ -23,12 +24,31 @@ export class GameHud {
     this.noteBodyEl.textContent = desc.body;
     this.noteEl.classList.add("visible");
     this.noteEl.setAttribute("aria-hidden", "false");
+    if (this.noteCloseBtn) {
+      this.noteCloseBtn.hidden = false;
+      this.noteCloseBtn.tabIndex = 0;
+    }
   }
 
   hideCreature() {
     if (!this.noteEl) return;
     this.noteEl.classList.remove("visible");
     this.noteEl.setAttribute("aria-hidden", "true");
+    if (this.noteCloseBtn) {
+      this.noteCloseBtn.hidden = true;
+      this.noteCloseBtn.tabIndex = -1;
+    }
+  }
+
+  showCannotOpen(reason, { onRetry, onRecovery } = {}) {
+    if (!this.cannotOpenEl || !this.cannotOpenMsgEl) return;
+    this.cannotOpenMsgEl.textContent =
+      reason || "Your saved world could not be opened. Nothing has been overwritten.";
+    this.cannotOpenEl.hidden = false;
+    const retryBtn = document.getElementById("cannot-open-retry");
+    const recBtn = document.getElementById("cannot-open-recovery");
+    if (retryBtn && onRetry) retryBtn.onclick = onRetry;
+    if (recBtn && onRecovery) recBtn.onclick = onRecovery;
   }
 
   // Optional goal / score slot for wishes that introduce objectives or counters.

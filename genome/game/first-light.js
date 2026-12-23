@@ -11,8 +11,9 @@ function easeOutCubic(t) {
 }
 
 export class FirstLightController {
-  constructor({ initiallyLit, holdView }) {
+  constructor({ initiallyLit, holdView, lifeId = "" }) {
     this.holdView = holdView || "";
+    this.lifeId = lifeId || "";
     this.done = Boolean(initiallyLit);
     this.divisionStarted = this.done;
     this.startMs = this.done ? -10000 : 0;
@@ -80,18 +81,18 @@ export class FirstLightController {
 
     this.lastPortraitMs = nowMs;
     this.portraitSentCount++;
-    void uploadLivePortrait(renderer);
+    void uploadLivePortrait(renderer, this.lifeId);
   }
 }
 
-export async function uploadLivePortrait(renderer) {
+export async function uploadLivePortrait(renderer, lockedLifeId = "") {
   if (evo.trial) return;
   try {
-    const st = await evo.status();
-    if (!st || !st.life) return;
+    const targetLife = lockedLifeId || evo.lifeId || (await evo.ensureLifeId());
+    if (!targetLife) return;
     const blob = await renderer.capturePortraitBlob();
     if (!blob || blob.size === 0) return;
-    await fetch(`/api/portrait?life=${encodeURIComponent(st.life)}`, {
+    await fetch(`/api/portrait?life=${encodeURIComponent(targetLife)}`, {
       method: "PUT",
       credentials: "same-origin",
       headers: { "content-type": blob.type || "image/webp" },

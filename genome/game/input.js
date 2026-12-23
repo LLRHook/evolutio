@@ -1,43 +1,50 @@
 // Water and creature touch/pointer/wheel/keyboard interactions.
 // Tap water to feed, drag slowly to pan, drag quickly to stir, press and hold for light,
 // tap a creature to follow and meet it, wheel or pinch to zoom.
+// Keyboard: Enter/Space begins first light; F/Space feeds; M meets nearest creature;
+// L gathers light; arrows pan; +/-/0 zoom; Escape unfollows.
 // Safe to change: drag thresholds, feeding amounts, or stir strength.
 
-export function bindWorldInput(canvas, { camera, onFirstTouch, onFeed, onStir, onLamp, onPick, onClearFollow, onGesture }) {
+export function bindWorldInput(
+  canvas,
+  { camera, onFirstTouch, onFeed, onStir, onLamp, onPick, onPickNearest, onClearFollow, isFollowing, onGesture, onActivity },
+) {
   const pointers = new Map();
   let primaryId = null;
-  let downX = 0;
-  let downY = 0;
-  let lastX = 0;
-  let lastY = 0;
-  let lastTime = 0;
-  let movedDist = 0;
+  let lastX = 0, lastY = 0, lastTime = 0, movedDist = 0;
   let mode = "idle"; // idle | pan | stir | lamp | pinch
   let holdTimer = null;
+  let keyLampTimer = null;
   let pinchDist = 0;
 
-  function cancelHold() {
-    if (holdTimer) {
-      clearTimeout(holdTimer);
-      holdTimer = null;
-    }
-  }
+  const cancelHold = () => { if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; } };
+  const noteAct = () => { if (onActivity) onActivity(); };
 
   function pointerDistance() {
     const pts = Array.from(pointers.values());
-    if (pts.length < 2) return 0;
-    return Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+    return pts.length < 2 ? 0 : Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
   }
 
   function pointerMidpoint() {
     const pts = Array.from(pointers.values());
-    if (pts.length < 2) return { x: 0, y: 0 };
-    return { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
+    return pts.length < 2 ? { x: 0, y: 0 } : { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
   }
+
+  function clearActiveInteractions() {
+    cancelHold();
+    if (keyLampTimer) { clearTimeout(keyLampTimer); keyLampTimer = null; }
+    pointers.clear();
+    primaryId = null;
+    if (mode === "lamp") onLamp(null);
+    mode = "idle";
+  }
+
+  window.addEventListener("blur", clearActiveInteractions);
 
   canvas.addEventListener("pointerdown", (ev) => {
     if (ev.button !== 0 && ev.pointerType === "mouse") return;
     if (onGesture) onGesture();
+    noteAct();
     canvas.setPointerCapture(ev.pointerId);
     const rect = canvas.getBoundingClientRect();
     const sx = ev.clientX - rect.left;
@@ -53,8 +60,7 @@ export function bindWorldInput(canvas, { camera, onFirstTouch, onFeed, onStir, o
     }
 
     primaryId = ev.pointerId;
-    downX = lastX = sx;
-    downY = lastY = sy;
+    lastX = sx; lastY = sy;
     lastTime = performance.now();
     movedDist = 0;
     mode = "idle";
@@ -87,13 +93,10 @@ export function bindWorldInput(canvas, { camera, onFirstTouch, onFeed, onStir, o
     }
 
     if (ev.pointerId !== primaryId) return;
-
     const now = performance.now();
-    const dx = sx - lastX;
-    const dy = sy - lastY;
+    const dx = sx - lastX, dy = sy - lastY;
     const stepDist = Math.hypot(dx, dy);
-    const dt = Math.max(8, now - lastTime);
-    const speedPxPerMs = stepDist / dt;
+    const speedPxPerMs = stepDist / Math.max(8, now - lastTime);
     movedDist += stepDist;
 
     if (mode === "lamp") {
@@ -102,9 +105,7 @@ export function bindWorldInput(canvas, { camera, onFirstTouch, onFeed, onStir, o
     } else {
       if (movedDist > 8) {
         cancelHold();
-        if (mode === "idle") {
-          mode = ev.shiftKey || speedPxPerMs > 0.72 ? "stir" : "pan";
-        }
+        if (mode === "idle") mode = ev.shiftKey || speedPxPerMs > 0.72 ? "stir" : "pan";
       }
       if (mode === "pan") {
         camera.panByScreen(dx, dy);
@@ -113,10 +114,7 @@ export function bindWorldInput(canvas, { camera, onFirstTouch, onFeed, onStir, o
         onStir(w.x, w.y, dx / camera.zoom, dy / camera.zoom);
       }
     }
-
-    lastX = sx;
-    lastY = sy;
-    lastTime = now;
+    lastX = sx; lastY = sy; lastTime = now;
   });
 
   function finishPointer(ev) {
@@ -141,9 +139,7 @@ export function bindWorldInput(canvas, { camera, onFirstTouch, onFeed, onStir, o
       primaryId = null;
       mode = "idle";
     }
-    if (pointers.size < 2 && mode === "pinch") {
-      mode = "idle";
-    }
+    if (pointers.size < 2 && mode === "pinch") mode = "idle";
   }
 
   canvas.addEventListener("pointerup", finishPointer);
@@ -154,42 +150,63 @@ export function bindWorldInput(canvas, { camera, onFirstTouch, onFeed, onStir, o
     (ev) => {
       ev.preventDefault();
       if (onGesture) onGesture();
+      noteAct();
       const rect = canvas.getBoundingClientRect();
-      const sx = ev.clientX - rect.left;
-      const sy = ev.clientY - rect.top;
       const delta = Math.max(-140, Math.min(140, ev.deltaY));
-      const factor = Math.exp(-delta * 0.0015);
-      camera.zoomAtScreen(factor, sx, sy);
+      camera.zoomAtScreen(Math.exp(-delta * 0.0015), ev.clientX - rect.left, ev.clientY - rect.top);
     },
     { passive: false },
   );
 
   window.addEventListener("keydown", (ev) => {
-    if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "e") {
-      ev.preventDefault();
-      if (window.parent && window.parent !== window) {
-        window.parent.postMessage({ type: "evo:toggle-coil" }, location.origin);
-      }
-      return;
-    }
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    const tag = ev.target && ev.target.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "BUTTON") return;
+
+    if (onGesture) onGesture();
+    noteAct();
     const step = 46;
-    if (ev.key === "ArrowLeft") {
+    const key = ev.key;
+
+    if (key === "Enter" || key === " ") {
+      if (onFirstTouch && onFirstTouch(camera.x, camera.y)) {
+        ev.preventDefault();
+        return;
+      }
+      if (key === " ") {
+        ev.preventDefault();
+        onFeed(camera.x, camera.y);
+        return;
+      }
+    }
+
+    if (key === "f" || key === "F") {
+      onFeed(camera.x, camera.y);
+    } else if (key === "m" || key === "M") {
+      if (onPickNearest) onPickNearest();
+    } else if (key === "l" || key === "L") {
+      if (keyLampTimer) clearTimeout(keyLampTimer);
+      onLamp({ x: camera.x, y: camera.y, active: true });
+      keyLampTimer = setTimeout(() => { onLamp(null); keyLampTimer = null; }, 1200);
+    } else if (key === "ArrowLeft") {
       camera.panByScreen(step, 0);
-    } else if (ev.key === "ArrowRight") {
+    } else if (key === "ArrowRight") {
       camera.panByScreen(-step, 0);
-    } else if (ev.key === "ArrowUp") {
+    } else if (key === "ArrowUp") {
       camera.panByScreen(0, step);
-    } else if (ev.key === "ArrowDown") {
+    } else if (key === "ArrowDown") {
       camera.panByScreen(0, -step);
-    } else if (ev.key === "+" || ev.key === "=") {
+    } else if (key === "+" || key === "=") {
       camera.zoomAtScreen(1.18, camera.viewportWidth * 0.5, camera.viewportHeight * 0.5);
-    } else if (ev.key === "-") {
+    } else if (key === "-") {
       camera.zoomAtScreen(0.85, camera.viewportWidth * 0.5, camera.viewportHeight * 0.5);
-    } else if (ev.key === "0") {
+    } else if (key === "0") {
       camera.frameWorld(false);
-    } else if (ev.key === "Escape") {
-      onClearFollow();
+    } else if (key === "Escape") {
+      if (isFollowing && isFollowing()) {
+        ev.preventDefault();
+        onClearFollow();
+      }
     }
   });
 }

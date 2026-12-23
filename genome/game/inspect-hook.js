@@ -10,6 +10,9 @@ export function attachGameInspectHook({
   rules,
   firstLight,
   activeFilter,
+  turningPoints,
+  hints,
+  hud,
   getState,
   onFastForwardReveal,
   onFollowIndex,
@@ -23,9 +26,13 @@ export function attachGameInspectHook({
     get zoom() { return camera.zoom; },
     get speed() { return getState().speedLevel; },
     get muted() { return getState().muted; },
+    get seed() { return getState().seed; },
     get rendererInfo() { return renderer.getRendererInfo(); },
     get laws() { return world.laws(); },
-    get activeRules() { return rules.map((r) => r.name); },
+    get activeRules() { return rules.filter((r) => !r.disabled).map((r) => r.name); },
+    get disabledRules() { return rules.filter((r) => r.disabled).map((r) => r.name); },
+    get turningPointsState() { return turningPoints ? turningPoints.exportState() : { seen: [], queue: [] }; },
+    get hintsDone() { return hints ? hints.exportDone() : []; },
     get frameBottomPx() {
       return parseInt(getComputedStyle(document.documentElement).getPropertyValue("--evo-frame-bottom"), 10) || 0;
     },
@@ -35,6 +42,14 @@ export function attachGameInspectHook({
       world.step(1);
       world.events();
       return world.creatures.count;
+    },
+
+    showHintForTest(key, text) {
+      if (hints) hints.showText(key, text);
+    },
+
+    showCannotOpenForTest(reason) {
+      if (hud) hud.showCannotOpen(reason);
     },
 
     visibleCreatureCount() {

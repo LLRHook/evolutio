@@ -57,10 +57,13 @@ export function resolveFilter(laws, filterName = "") {
   const list = Array.isArray(laws && laws.filters) ? laws.filters : [];
   let chosen = (laws && laws.filter) || DEFAULT_FILTER;
   if (filterName) {
-    const match = list.find(
-      (f) => f && String(f.name || "").toLowerCase() === String(filterName).toLowerCase(),
-    );
-    if (match) chosen = match;
+    const target = String(filterName).toLowerCase();
+    if (chosen && String(chosen.name || "").toLowerCase() === target) {
+      // Matches the primary filter in laws.filter.
+    } else {
+      const match = list.find((f) => f && String(f.name || "").toLowerCase() === target);
+      if (match) chosen = match;
+    }
   }
   return {
     name: chosen.name || "wine",

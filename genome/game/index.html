@@ -81,19 +81,8 @@
       max-width: min(370px, calc(100vw - 40px));
     }
 
-    #creature-name {
-      font-size: clamp(1.18rem, 2.1vw, 1.48rem);
-      font-weight: 600;
-      line-height: 1.25;
-      margin-bottom: 5px;
-    }
-
-    #creature-body {
-      font-size: clamp(0.98rem, 1.5vw, 1.08rem);
-      font-weight: 400;
-      line-height: 1.46;
-      text-wrap: pretty;
-    }
+    #creature-name { font-size: clamp(1.18rem, 2.1vw, 1.48rem); font-weight: 600; line-height: 1.25; margin-bottom: 5px; }
+    #creature-body { font-size: clamp(0.98rem, 1.5vw, 1.08rem); font-weight: 400; line-height: 1.46; text-wrap: pretty; }
 
     #creature-close {
       margin-top: 10px;
@@ -116,12 +105,51 @@
     #hud {
       top: clamp(20px, 3vh, 36px);
       right: clamp(20px, 3vw, 40px);
-      max-width: min(320px, calc(100vw - 40px));
+      max-width: min(360px, calc(100vw - 40px));
       text-align: right;
     }
 
-    .hud-title { font-size: clamp(1.05rem, 1.8vw, 1.3rem); font-weight: 600; }
-    .hud-detail { font-size: 0.95rem; opacity: 0.9; margin-top: 3px; }
+    .hud-title { font-size: clamp(1.02rem, 1.7vw, 1.24rem); font-weight: 600; }
+    .hud-detail { font-size: 0.94rem; opacity: 0.92; margin-top: 3px; text-wrap: pretty; }
+
+    /* Quiet discovery hint nestled softly just above the coil's reserved space. */
+    #hint-line {
+      left: 50%;
+      bottom: calc(var(--evo-frame-bottom, 96px) + 6px);
+      transform: translateX(-50%);
+      max-width: min(520px, calc(100vw - 40px));
+      text-align: center;
+      font-size: clamp(0.92rem, 1.4vw, 1.04rem);
+      font-weight: 500;
+      line-height: 1.38;
+      text-wrap: balance;
+    }
+
+    :root[data-stage="blank"] #hint-line::before { display: none; }
+
+    #cannot-open {
+      position: fixed;
+      inset: 0;
+      z-index: 20;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 18px;
+      padding: 28px 24px calc(var(--evo-frame-bottom, 96px) + 24px);
+      text-align: center;
+      background: radial-gradient(ellipse at 50% 46%, var(--field-center) 0%, var(--field-edge) 100%);
+      color: var(--specimen);
+    }
+
+    #cannot-open[hidden] { display: none; }
+    #cannot-open-msg { max-width: 44ch; font-size: clamp(1.12rem, 2vw, 1.42rem); font-weight: 500; line-height: 1.42; text-wrap: balance; }
+    .cannot-open-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 18px; }
+    .cannot-open-btn {
+      border: 0; background: none; color: inherit; font: inherit; font-size: 1rem; font-weight: 500;
+      padding: 6px 10px; cursor: pointer; text-decoration: underline; text-underline-offset: 5px;
+    }
+    .cannot-open-btn:focus-visible { outline: 2px solid var(--specimen); outline-offset: 4px; border-radius: 999px; }
 
     @media (prefers-reduced-motion: reduce) {
       .floating-note { transition: opacity 120ms linear; }
@@ -133,9 +161,17 @@
   <aside id="creature-note" class="floating-note" aria-live="polite" aria-hidden="true">
     <p id="creature-name"></p>
     <p id="creature-body"></p>
-    <button id="creature-close" type="button">Stop following</button>
+    <button id="creature-close" type="button" hidden tabindex="-1">Stop following</button>
   </aside>
   <aside id="hud" class="floating-note" aria-live="polite"></aside>
+  <p id="hint-line" class="floating-note" aria-live="polite"></p>
+  <section id="cannot-open" role="alert" hidden>
+    <p id="cannot-open-msg"></p>
+    <div class="cannot-open-actions">
+      <button type="button" class="cannot-open-btn" id="cannot-open-retry">Try again</button>
+      <button type="button" class="cannot-open-btn" id="cannot-open-recovery">Open recovery</button>
+    </div>
+  </section>
   <script type="module" src="./main.js"></script>
 </body>
 </html>
