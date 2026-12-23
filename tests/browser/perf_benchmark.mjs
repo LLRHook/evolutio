@@ -120,47 +120,34 @@ async function benchChromium(snapBytes, { label, chromeArgs }) {
 
 async function benchNativeWebKit(snapBytes) {
   const work = path.join(OUT_DIR, "L4-perf-native");
-  const dataDir = path.join(work, "data");
   const homeDir = path.join(work, "home");
   fs.rmSync(work, { recursive: true, force: true });
-  fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(homeDir, { recursive: true });
 
-  const disp = 89;
-  const bwPort = 18489;
-  const bw = spawn("broadwayd", ["-a", "127.0.0.1", "-p", String(bwPort), `:${disp}`], { stdio: "ignore" });
-  await sleep(400);
+  // Step 1: birth the bench_1000.js reporter rule in a real Chromium viewport (since GTK Broadway
+  // reports a negative window size that cannot satisfy the strict visible-canvas trial check).
+  const seedHarness = await startHarness({
+    bin: BIN,
+    workDir: work,
+    name: "seed-native",
+    extraChromeArgs: [],
+  });
+  const dataDir = seedHarness.dataDir;
+  try {
+    const curLife = fs.readFileSync(path.join(dataDir, "current"), "utf8").trim();
+    const saveDir = path.join(dataDir, "saves", curLife);
+    fs.mkdirSync(saveDir, { recursive: true });
+    fs.writeFileSync(path.join(saveDir, "latest.bin"), snapBytes);
 
-  const env = {
-    ...process.env,
-    HOME: homeDir,
-    XDG_DATA_HOME: path.join(homeDir, "xdg-data"),
-    XDG_CACHE_HOME: path.join(homeDir, "xdg-cache"),
-    GDK_BACKEND: "broadway",
-    BROADWAY_DISPLAY: `:${disp}`,
-    EVOLUTIO_NO_KEYCHAIN: "1",
-    RUST_LOG: "info",
-    NO_COLOR: "1",
-  };
-  delete env.WAYLAND_DISPLAY;
-  delete env.DISPLAY;
+    const play = await seedHarness.openTab(seedHarness.playUrl);
+    await play.setViewport(1400, 860);
+    await waitFor(
+      "seed world loaded before bench rule",
+      () => play.eval(`(document.getElementById("game-frame")?.contentWindow?.__evolutioGame?.creatures || 0) >= 950`),
+      25000,
+    );
 
-  // Boot once briefly so first life is initialized, then write the 1,000-creature save + reporter rule.
-  let app = spawn(BIN, ["--data", dataDir], { env, stdio: ["ignore", "pipe", "pipe"] });
-  let initLogs = "";
-  app.stdout.on("data", (d) => (initLogs += d.toString()));
-  app.stderr.on("data", (d) => (initLogs += d.toString()));
-  await waitFor("native init heartbeat", () => /frame heartbeat received/.test(initLogs), 18000);
-  app.kill("SIGKILL");
-  await sleep(300);
-
-  const curLife = fs.readFileSync(path.join(dataDir, "current"), "utf8").trim();
-  const saveDir = path.join(dataDir, "saves", curLife);
-  fs.mkdirSync(saveDir, { recursive: true });
-  fs.writeFileSync(path.join(saveDir, "latest.bin"), snapBytes);
-
-  // Drop a temporary auto-loaded rule in game/rules/ that reports 50 rAF frame times & renderer once live.
-  const benchRule = `
+    const benchRule = `
 let started = false;
 export default {
   name: "bench-1000",
@@ -195,9 +182,53 @@ export default {
   }
 };
 `;
-  fs.writeFileSync(path.join(dataDir, "genome/game/rules/bench_1000.js"), benchRule);
+    fs.writeFileSync(path.join(dataDir, "genome/game/rules/bench_1000.js"), benchRule);
 
-  app = spawn(BIN, ["--data", dataDir], { env, stdio: ["ignore", "pipe", "pipe"] });
+    // Wait for the hand-edit trial to pass and birth the life containing bench_1000.js.
+    await waitFor(
+      "bench_1000.js birthed into current life",
+      () => {
+        const nowLife = fs.readFileSync(path.join(dataDir, "current"), "utf8").trim();
+        return nowLife !== curLife;
+      },
+      30000,
+      250,
+    );
+    const birthedLife = fs.readFileSync(path.join(dataDir, "current"), "utf8").trim();
+    // Ensure the birthed life has the exact same 1,000-creature snapshot on disk.
+    const newSaveDir = path.join(dataDir, "saves", birthedLife);
+    fs.mkdirSync(newSaveDir, { recursive: true });
+    fs.writeFileSync(path.join(newSaveDir, "latest.bin"), snapBytes);
+    fs.cpSync(dataDir, path.join(work, "native-data"), {
+      recursive: true,
+      filter: (src) => !path.basename(src).endsWith(".lock"),
+    });
+  } finally {
+    await seedHarness.cleanup();
+  }
+
+  // Step 2: run the native WebKitGTK binary on Broadway against the copied dataDir.
+  const nativeDataDir = path.join(work, "native-data");
+  const disp = 89;
+  const bwPort = 18489;
+  const bw = spawn("broadwayd", ["-a", "127.0.0.1", "-p", String(bwPort), `:${disp}`], { stdio: "ignore" });
+  await sleep(400);
+
+  const env = {
+    ...process.env,
+    HOME: homeDir,
+    XDG_DATA_HOME: path.join(homeDir, "xdg-data"),
+    XDG_CACHE_HOME: path.join(homeDir, "xdg-cache"),
+    GDK_BACKEND: "broadway",
+    BROADWAY_DISPLAY: `:${disp}`,
+    EVOLUTIO_NO_KEYCHAIN: "1",
+    RUST_LOG: "info",
+    NO_COLOR: "1",
+  };
+  delete env.WAYLAND_DISPLAY;
+  delete env.DISPLAY;
+
+  const app = spawn(BIN, ["--data", nativeDataDir], { env, stdio: ["ignore", "pipe", "pipe"] });
   let logs = "";
   app.stdout.on("data", (d) => (logs += d.toString()));
   app.stderr.on("data", (d) => (logs += d.toString()));
@@ -206,8 +237,8 @@ export default {
     const match = await waitFor(
       "native WebKitGTK benchmark report",
       () => logs.match(/BENCH\|(\d+)\|([\d.]+)\|([\d.]+)\|([\d.]+)\|([^\n"]+)/),
-      40000,
-      300,
+      35000,
+      250,
     );
     return {
       creatures: Number(match[1]),
@@ -225,15 +256,21 @@ export default {
 }
 
 const snap = await buildThousandCreatureSnapshot();
-const chromeSoftware = await benchChromium(snap.bytes, { label: "chromium", chromeArgs: [] });
-console.log("CHROMIUM_BENCH:", JSON.stringify(chromeSoftware));
+const chromeGpu = await benchChromium(snap.bytes, {
+  label: "chromium-gpu",
+  chromeArgs: ["--use-gl=angle", "--use-angle=vulkan", "--enable-features=Vulkan", "--ignore-gpu-blocklist"],
+});
+console.log("CHROMIUM_GPU_BENCH:", JSON.stringify(chromeGpu));
+const chromeSoftware = await benchChromium(snap.bytes, { label: "chromium-sw", chromeArgs: [] });
+console.log("CHROMIUM_SW_BENCH:", JSON.stringify(chromeSoftware));
 const nativeStats = await benchNativeWebKit(snap.bytes);
 console.log("WEBKITGTK_BENCH:", JSON.stringify(nativeStats));
 
 const report = {
   snapshot: { creatures: snap.count, segments: snap.segCount },
-  chromium_headless: chromeSoftware,
+  chromium_hardware_gpu: chromeGpu,
+  chromium_software: chromeSoftware,
   webkitgtk_broadway: nativeStats,
-  note: "Headless Chromium ran on ANGLE/SwiftShader (a software renderer that does not represent a player's GPU machine). WebKitGTK masks UNMASKED_RENDERER_WEBGL behind a privacy string ('Apple GPU') even on Linux.",
+  note: "Measured at 1400x860 in Chromium (both hardware AMD RADV Vulkan GPU and software ANGLE/SwiftShader) and in native WebKitGTK on Broadway. WebKitGTK masks UNMASKED_RENDERER_WEBGL behind 'Apple GPU' even on Linux.",
 };
 fs.writeFileSync(path.join(OUT_DIR, "L4-perf-benchmark.json"), JSON.stringify(report, null, 2));
