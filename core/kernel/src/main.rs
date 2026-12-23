@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use evolutio::core_rebuild::{
     ALREADY_OPEN_EXIT_CODE, RELAUNCH_EXIT_CODE, cleanup_stale_startup_dirs, healthy_duration,
-    is_already_open_error, peek_fallback_notice, relaunch_args, run_launcher_if_needed,
-    run_launcher_loop, signal_core_closed, signal_core_healthy, signal_core_ready,
-    write_child_startup_error,
+    is_already_open_error, join_within, peek_fallback_notice, relaunch_args,
+    run_launcher_if_needed, run_launcher_loop, signal_core_closed, signal_core_healthy,
+    signal_core_ready, write_child_startup_error,
 };
 use evolutio::embed::embedded_initial_tree;
 use evolutio::paths::normalize_genome_path;
@@ -315,9 +315,8 @@ fn main() {
     if let Some(tok) = shutdown_slot.lock().unwrap().take() {
         tok.cancel();
     }
-    if let Some(jh) = runtime_handle_slot.lock().unwrap().take() {
-        let _ = jh.join();
-    }
+    let runtime_thread = runtime_handle_slot.lock().unwrap().take();
+    let runtime_ended = runtime_thread.is_none_or(|jh| join_within(jh, Duration::from_secs(5)));
 
     if let Err(e) = res {
         eprintln!("Error: {e}");
@@ -338,6 +337,16 @@ fn main() {
         signal_core_closed();
         if is_child {
             std::process::exit(RELAUNCH_EXIT_CODE);
+        }
+        if !runtime_ended {
+            // Something still holds the world folder and only ends with this process. A fresh
+            // process takes over; the launcher there waits a moment for the lock.
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe)
+                    .args(relaunch_args(&raw_args))
+                    .spawn();
+            }
+            std::process::exit(0);
         }
         // D3 + C: Built-in program switching to a rebuilt core reopens via the launcher without `--recover`.
         let next_args = relaunch_args(&raw_args);

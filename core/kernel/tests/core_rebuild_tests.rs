@@ -1620,3 +1620,76 @@ async fn round3_b1_all_8_rows_b2_fresh_state_d2_staging_c8_window_ready_and_clea
         let _ = fs::remove_file(&locked_lock);
     }
 }
+
+/// Two ways a bad core could keep the launcher busy for good, and a stuck task at closing time.
+#[cfg(unix)]
+#[test]
+fn launcher_never_goes_round_forever_and_closing_never_waits_forever() {
+    use evolutio::core_rebuild::join_within;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = env!("CARGO_BIN_EXE_evolutio");
+    let setup = |script: &str| {
+        let tmp = TempDir::new().unwrap();
+        let p = core_binary_path(tmp.path(), "core-bad");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, script).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        save_core_state(
+            tmp.path(),
+            &CoreState {
+                active: Some("core-bad".into()),
+                ..CoreState::default()
+            },
+        )
+        .unwrap();
+        tmp
+    };
+    // Starts the program and returns how often the bad core ran before the built-in core opened.
+    let runs_until_builtin_opens = |tmp: &TempDir| {
+        let mut child = Command::new(bin)
+            .args(["serve", "--data", tmp.path().to_str().unwrap()])
+            .env_remove("EVOLUTIO_CORE_CHILD")
+            .env("EVOLUTIO_NO_KEYCHAIN", "1")
+            .env("EV_RUNS", tmp.path().join("runs"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let out = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if line.starts_with("Play:") {
+                    let _ = tx.send(());
+                }
+            }
+        });
+        let opened = rx.recv_timeout(Duration::from_secs(20)).is_ok();
+        let _ = child.kill();
+        let _ = child.wait();
+        let runs = fs::read_to_string(tmp.path().join("runs")).unwrap_or_default();
+        (opened, runs.lines().count())
+    };
+
+    // A core that only ever asks to be restarted.
+    let tmp = setup("#!/bin/sh\necho run >> \"$EV_RUNS\"\nexit 75\n");
+    assert_eq!(runs_until_builtin_opens(&tmp), (true, 2));
+
+    // A core that crashes while nothing can be saved in `cores/`, as on a full disk.
+    let tmp = setup("#!/bin/sh\necho run >> \"$EV_RUNS\"\nexit 1\n");
+    let cores = tmp.path().join("cores");
+    fs::set_permissions(&cores, fs::Permissions::from_mode(0o555)).unwrap();
+    let res = runs_until_builtin_opens(&tmp);
+    fs::set_permissions(&cores, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(res, (true, 1));
+
+    // A background task that never ends does not hold up closing; one that ends is waited for.
+    let t0 = Instant::now();
+    let stuck = std::thread::spawn(|| std::thread::sleep(Duration::from_secs(120)));
+    assert!(!join_within(stuck, Duration::from_millis(300)));
+    assert!(t0.elapsed() < Duration::from_secs(30));
+    let quick = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(100)));
+    assert!(join_within(quick, Duration::from_secs(30)));
+}

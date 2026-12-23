@@ -233,6 +233,43 @@ where
     })
 }
 
+/// Switches from a rebuilt core that cannot be used to the previous working one. Returns `false`
+/// when that could not be saved (a full disk, for instance): the caller must then run the
+/// built-in core, because trying again would start the same broken core forever.
+fn fall_back_from(data_dir: &Path, bad_core: &str, keep_for_restore: bool, notice: &str) -> bool {
+    eprintln!("Evolutio: {notice}");
+    let saved = update_launcher_core_state(data_dir, bad_core, |s| {
+        let bad = s.active.take();
+        s.active = s.previous.take();
+        if keep_for_restore {
+            s.last_reverted_core = bad;
+        }
+        s.failures = 0;
+        s.unproven = false;
+        s.fallback_notice = Some(notice.to_string());
+    });
+    if let Err(e) = &saved {
+        tracing::warn!(
+            "Could not save the switch to a working core ({e}); running the built-in core."
+        );
+    }
+    saved.is_ok()
+}
+
+/// Waits for the background thread to end, but never longer than `limit`: a stuck task must not
+/// keep a closed window's process, and with it the world folder's lock, alive.
+pub fn join_within(handle: std::thread::JoinHandle<()>, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = handle.join();
+    true
+}
+
 pub fn save_core_state(data_dir: &Path, state: &CoreState) -> Result<(), String> {
     let dir = cores_dir(data_dir);
     fs::create_dir_all(&dir).map_err(|e| format!("create cores dir: {e}"))?;
@@ -874,23 +911,13 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
             } else {
                 "Your rebuilt core did not finish cleanly twice in a row, so Evolutio switched back to the previous working core. You can switch back in Keeper -> Core.".to_string()
             };
-            let _ = update_launcher_core_state(data_dir, &active_id, |s| {
-                let bad = s.active.take();
-                s.active = s.previous.take();
-                if bin_exists {
-                    s.last_reverted_core = bad;
-                }
-                s.failures = 0;
-                s.unproven = false;
-                if s.fallback_notice.is_none() {
-                    s.fallback_notice = Some(notice.clone());
-                }
-            });
             tracing::warn!(
                 bad_core = %active_id,
                 "Skipping rebuilt core after two unfinished starts (or missing binary) and falling back"
             );
-            eprintln!("Evolutio: {notice}");
+            if !fall_back_from(data_dir, &active_id, bin_exists, &notice) {
+                return None;
+            }
             continue;
         }
 
@@ -924,15 +951,9 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
                 let _ = fs::remove_file(&err_file);
                 let notice = "The rebuilt core could not be started, so Evolutio switched back to the previous working core. You can switch back in Keeper -> Core.".to_string();
                 tracing::warn!("Could not start rebuilt core {active_id}: {e}; reverting.");
-                eprintln!("Evolutio: {notice}");
-                let _ = update_launcher_core_state(data_dir, &active_id, |s| {
-                    let bad = s.active.take();
-                    s.active = s.previous.take();
-                    s.last_reverted_core = bad;
-                    s.failures = 0;
-                    s.unproven = false;
-                    s.fallback_notice = Some(notice.clone());
-                });
+                if !fall_back_from(data_dir, &active_id, true, &notice) {
+                    return None;
+                }
                 continue;
             }
         };
@@ -1090,10 +1111,8 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
         }
 
         if early_exit == Some(RELAUNCH_EXIT_CODE) {
-            let _ = update_launcher_core_state(data_dir, &active_id, |s| {
-                s.failures = 0;
-                s.unproven = false;
-            });
+            // The start still counts as unfinished: a core that only ever asks to be restarted
+            // must not go round forever.
             launch_args = relaunch_args(&launch_args);
             continue;
         }
@@ -1109,30 +1128,18 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
                 "Rebuilt core {active_id} did not become ready within {}s; reverting.",
                 timeout.as_secs()
             );
-            eprintln!("Evolutio: {notice}");
-            let _ = update_launcher_core_state(data_dir, &active_id, |s| {
-                let bad = s.active.take();
-                s.active = s.previous.take();
-                s.last_reverted_core = bad;
-                s.failures = 0;
-                s.unproven = false;
-                s.fallback_notice = Some(notice.clone());
-            });
+            if !fall_back_from(data_dir, &active_id, true, &notice) {
+                return None;
+            }
             continue;
         }
 
         let code = early_exit.unwrap_or(1);
         let notice = "The rebuilt core stopped during startup, so Evolutio switched back to the previous working core. You can switch back in Keeper -> Core.".to_string();
         tracing::warn!("Rebuilt core {active_id} exited before ready (code {code}); reverting.");
-        eprintln!("Evolutio: {notice}");
-        let _ = update_launcher_core_state(data_dir, &active_id, |s| {
-            let bad = s.active.take();
-            s.active = s.previous.take();
-            s.last_reverted_core = bad;
-            s.failures = 0;
-            s.unproven = false;
-            s.fallback_notice = Some(notice.clone());
-        });
+        if !fall_back_from(data_dir, &active_id, true, &notice) {
+            return None;
+        }
     }
 }
 
