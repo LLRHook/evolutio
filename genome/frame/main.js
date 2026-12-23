@@ -140,9 +140,9 @@ async function boot() {
     },
     onOpenKeeper: (page) => void flow.openKeeper(page),
     onLayoutChange: () => requestAnimationFrame(publishFrameSpace),
-    onCoilActiveChange: (isModal) => {
+    onCoilActiveChange: (isModal, isBusy) => {
       stage.setGameInert(isModal || lineage.isOpen || litter.isOpen);
-      stage.sendToGame({ type: "evo:coil-active", active: isModal });
+      stage.sendToGame({ type: "evo:coil-active", active: Boolean(isBusy || isModal) });
     },
   });
 

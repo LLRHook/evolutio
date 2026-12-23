@@ -119,7 +119,8 @@ export class CoilView {
 
     this.render();
     const isModal = nextState === "open" || nextState === "asking" || nextState === "save-held";
-    this.handlers.onCoilActiveChange?.(isModal);
+    const isBusy = nextState !== "resting" && nextState !== "blank";
+    this.handlers.onCoilActiveChange?.(isModal, isBusy);
 
     if (nextState === "working" && this.sayText) this.announce(this.sayText);
     if (nextState === "asking" && this.questionText) this.announce(this.questionText);

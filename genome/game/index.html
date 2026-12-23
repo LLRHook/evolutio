@@ -109,6 +109,19 @@
       text-align: right;
     }
 
+    #hud::before {
+      inset: -34px -44px -38px -64px;
+      background: radial-gradient(
+        ellipse 66% 64% at 58% 48%,
+        color-mix(in srgb, var(--field-edge) 74%, black) 0%,
+        color-mix(in srgb, var(--field-edge) 74%, black) 48%,
+        color-mix(in srgb, var(--field-edge) 52%, transparent) 68%,
+        transparent 88%
+      );
+      -webkit-mask-image: radial-gradient(ellipse 66% 62% at 58% 48%, #000 34%, transparent 74%);
+      mask-image: radial-gradient(ellipse 66% 62% at 58% 48%, #000 34%, transparent 74%);
+    }
+
     .hud-title { font-size: clamp(1.02rem, 1.7vw, 1.24rem); font-weight: 600; }
     .hud-detail { font-size: 0.94rem; opacity: 0.92; margin-top: 3px; text-wrap: pretty; }
 
