@@ -108,6 +108,20 @@ export class CoilView {
     }
   }
 
+  // Suggestions nobody touches go away by themselves, so they never sit over the game.
+  // The count stops while the window is hidden, and starts again when a pointer or focus is on them.
+  _foldWhenIgnored(seconds) {
+    let left = seconds;
+    this.foldTimer = setInterval(() => {
+      if (document.hidden) return;
+      if (this.root.matches(":hover") || this.root.contains(document.activeElement)) left = seconds;
+      else if (--left <= 0) {
+        clearInterval(this.foldTimer);
+        this.handlers.onDismiss?.();
+      }
+    }, 1000);
+  }
+
   setState(nextState, data = {}) {
     this.state = nextState;
     if (data.sayText !== undefined) this.sayText = data.sayText;
@@ -119,6 +133,8 @@ export class CoilView {
     if (data.draft !== undefined) this.draft = data.draft;
 
     this.render();
+    clearInterval(this.foldTimer);
+    if (nextState === "stirring") this._foldWhenIgnored(data.foldAfterSeconds || 25);
     const isModal = nextState === "open" || nextState === "asking" || nextState === "save-held";
     const isBusy = nextState !== "resting" && nextState !== "blank";
     this.handlers.onCoilActiveChange?.(isModal, isBusy);

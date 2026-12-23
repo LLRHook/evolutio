@@ -320,6 +320,17 @@ try {
   await sleep(600);
   console.log("PASS S11 plug-in rules receive non-empty per-step ctx.events without stealing from game");
 
+  // --- Suggestions nobody touches fold away by themselves; a pointer on them keeps them ---
+  await tab.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 5, y: 5 });
+  await tab.eval(`document.activeElement?.blur(); window.__evolutioFrame.setCoilStateForTest("stirring", { suggestions: ["Let it rain"], foldAfterSeconds: 3 })`);
+  const spot = JSON.parse(await tab.eval(`(() => { const r = document.querySelector(".coil-suggestion-btn").getBoundingClientRect(); return JSON.stringify({ x: r.x + r.width / 2, y: r.y + r.height / 2 }); })()`));
+  await tab.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...spot });
+  await sleep(5000);
+  if ((await tab.eval(`window.__evolutioFrame.coilState`)) !== "stirring") throw new Error("Suggestions folded away under the pointer");
+  await tab.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 5, y: 5 });
+  await waitFor("ignored suggestions folded away", () => tab.eval(`window.__evolutioFrame.coilState === "resting"`), 8000);
+  console.log("PASS ignored suggestions fold away and stay while a pointer is on them");
+
   // --- Held key: a key held while the coil takes the keyboard is released in the game ---
   // The rule tracks keys the way a mind usually writes it, with keydown and keyup only.
   fs.writeFileSync(
@@ -424,7 +435,7 @@ try {
   }
   console.log(`PASS S3 (2/2) 1,000-creature world slowed gracefully without spiral: ${JSON.stringify(heavyStats)}`);
 
-  console.log("SUITE_R2_UX PASSED (13/13).");
+  console.log("SUITE_R2_UX PASSED (14/14).");
 } finally {
   await h.cleanup();
 }

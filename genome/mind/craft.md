@@ -26,3 +26,9 @@ Evolutio is seen through a microscope lit by coloured filters. Every world wears
 - When adding new keys to `game/laws.json` or saved state, always provide sensible defaults so older saves load without errors.
 - Avoid throwing if optional assets are absent, and always draw continuously with `requestAnimationFrame` so the trial probe sees live frames.
 - Every wish must also work in a very young world with only 1 to 5 creatures, not only in a crowded dish.
+
+## Games a newcomer can enjoy
+
+- You cannot play what you write, so work it out in numbers. At Normal speed the world runs about 150 steps a second, and up to 330 at the fastest. When a wish gives the player a body, a goal or a danger, find what they lose and gain per step and say to yourself how many seconds that is.
+- Make the first life easy: a player who does nothing should last at least 45 seconds, and one who tries should last several minutes. Start them away from danger, drain slowly, let the first prey be easy to catch, and let one bite be a warning, not the end. Then let it grow harder with time.
+- Starting again takes one touch, and the end says plainly what happened.
