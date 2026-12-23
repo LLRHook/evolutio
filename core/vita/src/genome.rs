@@ -65,10 +65,10 @@ impl SegmentKind {
         match self {
             Self::Body => 0.85,
             Self::Leaf => 0.98,
-            Self::Mouth => 1.08,
+            Self::Mouth => 1.38,
             Self::Spike => 0.55,
             Self::Tail => 0.20,
-            Self::Eye => 0.40,
+            Self::Eye => 1.18,
             Self::Shell => 0.78,
             Self::Store => 0.30,
         }
@@ -86,6 +86,19 @@ impl SegmentKind {
             Self::Shell => 1.60,
             Self::Store => 1.10,
         }
+    }
+}
+
+/// Allowed radial arm counts (never 4, to prevent four-armed chiral cross silhouettes).
+pub const RADIAL_COUNTS: [u8; 5] = [3, 5, 6, 7, 8];
+
+/// Clamp a radial symmetry count to `{1, 3, 5, 6, 7, 8}` (4 maps to 5).
+pub fn sanitize_radial(v: u8) -> u8 {
+    match v {
+        0..=2 => 1,
+        4 => 5,
+        3 | 5 | 6 | 7 | 8 => v,
+        _ => 8,
     }
 }
 
@@ -136,11 +149,7 @@ impl SegmentGene {
         } else {
             self.parent = (self.parent as usize).min(index - 1) as u8;
             self.angle = wrap_angle(sanitize_f32(self.angle, 0.0, -PI, PI));
-            self.radial = if self.radial >= 3 {
-                self.radial.clamp(3, 8)
-            } else {
-                1
-            };
+            self.radial = sanitize_radial(self.radial);
         }
         self.radius = sanitize_f32(self.radius, 6.0, 2.2, 20.0);
         self.spacing = sanitize_f32(self.spacing, 0.78, 0.52, 0.98);
@@ -420,6 +429,7 @@ impl Genome {
         // For each gene: list of (plan_index, mirror_sign: +1 or -1)
         let mut gene_nodes: Vec<Vec<(usize, i8)>> = Vec::with_capacity(self.segments.len());
 
+        #[allow(clippy::too_many_arguments)]
         let push_chain = |out: &mut Vec<BodyPlanSegment>,
                           nodes: &mut Vec<(usize, i8)>,
                           parent_idx: i16,
@@ -427,15 +437,14 @@ impl Genome {
                           start_angle: f32,
                           g: &SegmentGene,
                           sign: i8,
+                          bend_override: Option<f32>,
+                          gain_sign: f32,
+                          channel_offset: usize,
                           hue_shift: f32| {
             let mut cur_parent = parent_idx;
             let mut cur_r = base_r.clamp(1.6, 20.0);
             let reps = g.repeat.clamp(1, 8) as usize;
-            let base_gain = if sign < 0 {
-                g.muscle_gain * (g.mirror_phase as f32)
-            } else {
-                g.muscle_gain
-            };
+            let base_gain = g.muscle_gain * gain_sign;
 
             for k in 0..reps {
                 if out.len() >= cap {
@@ -454,10 +463,11 @@ impl Genome {
                 let ang = if k == 0 {
                     start_angle
                 } else {
-                    wrap_angle(g.bend * (sign as f32))
+                    let b = bend_override.unwrap_or(g.bend * (sign as f32));
+                    wrap_angle(b)
                 };
                 // Phase-shift muscle channel along a repeated chain so traveling waves emerge naturally.
-                let ch = ((g.muscle_channel as usize + k) % BRAIN_OUTPUTS) as u8;
+                let ch = ((g.muscle_channel as usize + channel_offset + k) % BRAIN_OUTPUTS) as u8;
                 let idx = out.len();
                 out.push(BodyPlanSegment {
                     parent: cur_parent,
@@ -583,14 +593,21 @@ impl Genome {
                 };
                 let eff_r = g.radius * r_scale;
 
-                if g.radial >= 3 && !parent_has_mirror && !g.repeat_on {
-                    // Radial symmetry (rosettes, blooms, spiny urchins, starfish)
-                    let m = g.radial as usize;
-                    for j in 0..m {
+                let m_rad = sanitize_radial(g.radial) as usize;
+                if m_rad >= 3 && !parent_has_mirror && !g.repeat_on {
+                    // Radial symmetry (rosettes, blooms, spiny urchins, starfish).
+                    // Never 4 arms, and handedness is broken: even counts (6, 8) alternate
+                    // opposite bends and opposite muscle signs on neighboring arms; odd counts
+                    // (3, 5, 7) have zero resting bend and alternating/phase-shifted muscles.
+                    let even = m_rad.is_multiple_of(2);
+                    for j in 0..m_rad {
                         if out.len() >= cap {
                             break;
                         }
-                        let a = wrap_angle(g.angle + (j as f32) * (TAU / m as f32));
+                        let a = wrap_angle(g.angle + (j as f32) * (TAU / m_rad as f32));
+                        let arm_sign: i8 = if j.is_multiple_of(2) { 1 } else { -1 };
+                        let bend_override = if even { None } else { Some(0.0) };
+                        let ch_off = if even { 0 } else { j };
                         push_chain(
                             &mut out,
                             &mut nodes,
@@ -598,7 +615,10 @@ impl Genome {
                             eff_r,
                             a,
                             g,
-                            1,
+                            arm_sign,
+                            bend_override,
+                            arm_sign as f32,
+                            ch_off,
                             self.hue_shift,
                         );
                     }
@@ -616,6 +636,9 @@ impl Genome {
                         g.angle,
                         g,
                         1,
+                        None,
+                        1.0,
+                        0,
                         self.hue_shift,
                     );
                     push_chain(
@@ -626,10 +649,18 @@ impl Genome {
                         -g.angle,
                         g,
                         -1,
+                        None,
+                        g.mirror_phase as f32,
+                        0,
                         self.hue_shift,
                     );
                 } else {
                     let a = wrap_angle(g.angle * (p_sign as f32));
+                    let gs = if p_sign < 0 {
+                        g.mirror_phase as f32
+                    } else {
+                        1.0
+                    };
                     push_chain(
                         &mut out,
                         &mut nodes,
@@ -638,6 +669,9 @@ impl Genome {
                         a,
                         g,
                         p_sign,
+                        None,
+                        gs,
+                        0,
                         self.hue_shift,
                     );
                 }
@@ -756,9 +790,9 @@ impl Genome {
                         let sc = rng.range_f32(0.72, 0.90);
                         (a, false, rep, sc, 1, false)
                     } else if motif < 0.72 {
-                        // Radial symmetry (rosette bloom, sea-anemone, spiny urchin)
-                        let rad = (3 + rng.usize_below(5)) as u8; // 3..=7
-                        let rep = if rad <= 4 && rng.chance(0.35) { 2 } else { 1 };
+                        // Radial symmetry (rosettes, blooms, spiny urchins: 3, 5, 6, 7, or 8 — never 4)
+                        let rad = RADIAL_COUNTS[rng.usize_below(RADIAL_COUNTS.len())];
+                        let rep = if rad <= 5 && rng.chance(0.35) { 2 } else { 1 };
                         (
                             rng.range_f32(-PI, PI),
                             false,
@@ -794,6 +828,7 @@ impl Genome {
                     SegmentKind::Tail => rng.range_f32(0.55, 0.82),
                     SegmentKind::Eye => rng.range_f32(0.38, 0.62),
                     SegmentKind::Spike => rng.range_f32(0.42, 0.72),
+                    SegmentKind::Mouth => rng.range_f32(0.46, 0.80),
                     _ => rng.range_f32(0.58, 1.08),
                 };
                 let radius = (parent_r * taper).clamp(2.2, 18.0);
@@ -832,12 +867,20 @@ impl Genome {
                     }
                 } else if droll < 0.82 && idx > 0 {
                     if g.radial == 1 {
-                        g.radial = (3 + rng.usize_below(5)) as u8;
+                        g.radial = RADIAL_COUNTS[rng.usize_below(RADIAL_COUNTS.len())];
                     } else if rng.chance(0.45) {
                         g.radial = 1;
                     } else {
-                        g.radial = (g.radial as i32 + if rng.chance(0.5) { 1 } else { -1 })
-                            .clamp(3, 8) as u8;
+                        let cur_pos = RADIAL_COUNTS
+                            .iter()
+                            .position(|&c| c == sanitize_radial(g.radial))
+                            .unwrap_or(0);
+                        let next_pos = if rng.chance(0.5) {
+                            (cur_pos + 1).min(RADIAL_COUNTS.len() - 1)
+                        } else {
+                            cur_pos.saturating_sub(1)
+                        };
+                        g.radial = RADIAL_COUNTS[next_pos];
                     }
                 } else if idx > 0 {
                     g.repeat_on = !g.repeat_on;
@@ -1087,5 +1130,184 @@ mod tests {
             assert!(!plan.is_empty());
             assert!(plan.len() <= active_laws.max_segments as usize);
         }
+    }
+
+    #[test]
+    fn radial_never_grows_four_arms_or_chiral_pinwheels() {
+        // 1) sanitize_radial never emits 4 for any u8 input
+        for v in 0..=255u8 {
+            let s = sanitize_radial(v);
+            assert!(
+                matches!(s, 1 | 3 | 5 | 6 | 7 | 8),
+                "sanitize_radial({v}) = {s} must never be 4"
+            );
+        }
+        assert_eq!(sanitize_radial(4), 5);
+
+        // 2) JSON deserialization with radial: 4 sanitizes to 5 with zero resting bend
+        let mut g4 = Genome::first_cell();
+        g4.segments.push(SegmentGene {
+            parent: 0,
+            kind: SegmentKind::Leaf,
+            radius: 5.0,
+            angle: 0.0,
+            spacing: 0.8,
+            stiffness: 1.0,
+            muscle_channel: 0,
+            muscle_gain: 0.8,
+            mirror: false,
+            mirror_phase: 1,
+            repeat: 3,
+            scale: 0.85,
+            bend: 0.42,
+            radial: 4,
+            repeat_on: false,
+        });
+        let raw_json = serde_json::to_string(&g4).unwrap();
+        let parsed = Genome::from_json_lenient(&raw_json, 24).unwrap();
+        assert_eq!(parsed.segments[1].radial, 5);
+        let plan4 = parsed.develop(24);
+        // 1 root + 5 arms * 3 segments = 16 segments (NOT 1 + 4*3 = 13)
+        assert_eq!(plan4.len(), 16);
+        // Odd radial count (5): every repeated arm link (k >= 1) has zero resting bend
+        for seg in plan4.iter().skip(1) {
+            if seg.depth >= 2 {
+                assert!(
+                    seg.rest_angle.abs() < 1e-6,
+                    "odd radial arm must have zero resting bend, got {}",
+                    seg.rest_angle
+                );
+            }
+        }
+        // Muscles on arms must not all have the same sign
+        let root_children: Vec<&BodyPlanSegment> = plan4.iter().filter(|s| s.parent == 0).collect();
+        assert_eq!(root_children.len(), 5);
+        let has_pos = root_children.iter().any(|s| s.muscle_gain > 0.0);
+        let has_neg = root_children.iter().any(|s| s.muscle_gain < 0.0);
+        assert!(
+            has_pos && has_neg,
+            "radial arm muscles must break handedness"
+        );
+
+        // 3) Even radial count (6): neighboring arms alternate bend & muscle sign
+        let mut g6 = Genome::first_cell();
+        g6.segments.push(SegmentGene {
+            parent: 0,
+            kind: SegmentKind::Leaf,
+            radius: 4.5,
+            angle: 0.2,
+            spacing: 0.8,
+            stiffness: 1.0,
+            muscle_channel: 1,
+            muscle_gain: 0.7,
+            mirror: false,
+            mirror_phase: 1,
+            repeat: 3,
+            scale: 0.85,
+            bend: 0.35,
+            radial: 6,
+            repeat_on: false,
+        });
+        let plan6 = g6.develop(24);
+        let arms6: Vec<usize> = plan6
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.parent == 0)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(arms6.len(), 6);
+        for j in 0..6 {
+            let next = (j + 1) % 6;
+            let g_a = plan6[arms6[j]].muscle_gain;
+            let g_b = plan6[arms6[next]].muscle_gain;
+            assert!(
+                g_a * g_b <= 0.0,
+                "neighboring even radial arms must have opposing muscle sign"
+            );
+            // Child link (k=1) of each arm must have opposing resting bend
+            let child_a = plan6.iter().find(|s| s.parent == arms6[j] as i16).unwrap();
+            let child_b = plan6
+                .iter()
+                .find(|s| s.parent == arms6[next] as i16)
+                .unwrap();
+            assert!(
+                child_a.rest_angle * child_b.rest_angle <= 0.0,
+                "neighboring even radial arms must bend in opposite directions"
+            );
+        }
+
+        // 4) Fuzz hundreds of random & heavily mutated genomes across many seeds
+        let laws = Laws {
+            mutation_rate: 0.9,
+            structural_mutation_rate: 0.9,
+            max_segments: 24,
+            ..Laws::default()
+        };
+        let mut radial_seen = 0_usize;
+        for seed in 1..=200u64 {
+            let mut rng = Rng::new(seed * 7919 + 13);
+            let mut g = Genome::first_cell();
+            for _ in 0..25 {
+                g = g.mutate(&mut rng, &laws);
+                for seg in &g.segments {
+                    assert_ne!(seg.radial, 4, "mutated genome produced radial == 4");
+                }
+                let plan = g.develop(laws.max_segments as usize);
+                // Check every node: never 4 roughly equal-spaced arms bending in the same direction
+                let has_radial = g.segments.iter().skip(1).any(|s| s.radial >= 3);
+                if has_radial {
+                    radial_seen += 1;
+                }
+                for p_idx in 0..plan.len() {
+                    let direct: Vec<usize> = plan
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| s.parent == p_idx as i16)
+                        .map(|(i, _)| i)
+                        .collect();
+                    if direct.len() == 4 {
+                        // Check if the 4 direct children are roughly 90 deg apart (a 4-arm cross)
+                        let mut angs: Vec<f32> =
+                            direct.iter().map(|&i| plan[i].rest_angle).collect();
+                        angs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                        let mut equal_cross = true;
+                        for j in 0..4 {
+                            let gap = if j < 3 {
+                                angs[j + 1] - angs[j]
+                            } else {
+                                (angs[0] + TAU) - angs[3]
+                            };
+                            if (gap - PI * 0.5).abs() > 0.35 {
+                                equal_cross = false;
+                                break;
+                            }
+                        }
+                        if equal_cross {
+                            let arm_bends: Vec<f32> = direct
+                                .iter()
+                                .filter_map(|&ai| {
+                                    plan.iter()
+                                        .find(|s| s.parent == ai as i16)
+                                        .map(|c| c.rest_angle)
+                                })
+                                .collect();
+                            if arm_bends.len() == 4 {
+                                let all_pos = arm_bends.iter().all(|&b| b > 0.05 && b < PI - 0.1);
+                                let all_neg =
+                                    arm_bends.iter().all(|&b| b < -0.05 && b > -(PI - 0.1));
+                                assert!(
+                                    !(all_pos || all_neg),
+                                    "seed {seed}: 4 equal-spaced arms on parent {p_idx} all bent same way: {arm_bends:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            radial_seen > 50,
+            "expected many radial genomes during fuzzing, saw {radial_seen}"
+        );
     }
 }

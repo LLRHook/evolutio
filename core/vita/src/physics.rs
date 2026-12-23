@@ -548,9 +548,9 @@ pub fn resolve_collisions_and_combat(
                             };
                             let (sa, ca_ang) = sincos_f32(a_angle);
                             let facing = (ca_ang * ux + sa * uy).clamp(0.3, 1.0);
-                            let size_ratio = (ar / br.max(1.0)).clamp(0.55, 1.25);
+                            let size_ratio = (ar / br.max(1.0)).clamp(0.65, 1.15);
                             let bite = laws.mouth_bite_rate
-                                * ((ar * ar) / 36.0)
+                                * (ar / 6.0)
                                 * size_ratio
                                 * facing
                                 * (1.0 - armor)
@@ -601,9 +601,9 @@ pub fn resolve_collisions_and_combat(
                             };
                             let (sb, cb_ang) = sincos_f32(b_angle);
                             let facing = (cb_ang * (-ux) + sb * (-uy)).clamp(0.3, 1.0);
-                            let size_ratio = (br / ar.max(1.0)).clamp(0.55, 1.25);
+                            let size_ratio = (br / ar.max(1.0)).clamp(0.65, 1.15);
                             let bite = laws.mouth_bite_rate
-                                * ((br * br) / 36.0)
+                                * (br / 6.0)
                                 * size_ratio
                                 * facing
                                 * (1.0 - armor)

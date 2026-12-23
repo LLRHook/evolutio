@@ -641,13 +641,28 @@ impl World {
                     }
                     SegmentKind::Mouth => {
                         // 1 unit of nutrient holds 5.0 energy; 72% assimilation obeys 2nd law.
-                        let want = area * self.laws.mouth_detritus_rate * 0.09 * temp;
+                        // Intake scales linearly with mouth gape width rather than area so giant
+                        // balloon-mouths cannot out-scale their metabolic cost.
+                        let gape = s.radius * 0.192;
+                        let want = gape * self.laws.mouth_detritus_rate * 0.09 * temp;
                         let taken = self.fields.consume_nutrient(s.x, s.y, want);
                         income += taken * 3.6;
                     }
                     _ => {}
                 }
-                upkeep += area * self.laws.base_upkeep * s.kind.upkeep_factor();
+                let mut seg_upkeep = area * self.laws.base_upkeep * s.kind.upkeep_factor();
+                match s.kind {
+                    // Superlinear jaw/digestive cost keeps mouths proportional to bodies.
+                    SegmentKind::Mouth => {
+                        seg_upkeep *= 1.0 + 0.12 * s.radius;
+                    }
+                    // Retinal & optic-nerve processing overhead keeps eyes from clustering densely.
+                    SegmentKind::Eye => {
+                        seg_upkeep += 0.0024;
+                    }
+                    _ => {}
+                }
+                upkeep += seg_upkeep;
             }
 
             // Gentle Kleiber allometry normalized at founding cell area (1.57),

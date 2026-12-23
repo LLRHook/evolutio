@@ -168,7 +168,7 @@ fn write_genome(w: &mut Writer, g: &Genome) {
     w.f32_slice(&g.brain.out_bias);
 }
 
-fn read_genome(r: &mut Reader<'_>, max_segments: usize, version: u32) -> Option<Genome> {
+fn read_genome(r: &mut Reader<'_>, max_segments: usize, version: u32) -> Option<(Genome, bool)> {
     let hue = r.f32()?;
     let hue_shift = r.f32()?;
     let child_share = r.f32()?;
@@ -176,8 +176,9 @@ fn read_genome(r: &mut Reader<'_>, max_segments: usize, version: u32) -> Option<
     if n_seg == 0 || n_seg > MAX_SNAPSHOT_SEGMENTS {
         return None;
     }
+    let mut radial_repaired = false;
     let mut segments = Vec::with_capacity(n_seg);
-    for _ in 0..n_seg {
+    for idx in 0..n_seg {
         let parent = r.u8()?;
         let kind = SegmentKind::from_u8(r.u8()?);
         let radius = r.f32()?;
@@ -193,6 +194,9 @@ fn read_genome(r: &mut Reader<'_>, max_segments: usize, version: u32) -> Option<
         } else {
             (1, 0.85, 0.0, 1, false)
         };
+        if idx > 0 && radial == 4 {
+            radial_repaired = true;
+        }
         segments.push(SegmentGene {
             parent,
             kind,
@@ -238,7 +242,7 @@ fn read_genome(r: &mut Reader<'_>, max_segments: usize, version: u32) -> Option<
         child_share,
     };
     g.sanitize(max_segments);
-    Some(g)
+    Some((g, radial_repaired))
 }
 
 /// Encode the entire world into a versioned, checksummed binary snapshot.
@@ -456,7 +460,7 @@ pub fn decode_snapshot(bytes: &[u8], laws_patch: Option<&str>) -> Option<World> 
         let peak_population = r.u32()?;
         let name_bytes = r.bytes_bounded(64)?;
         let name = core::str::from_utf8(name_bytes).ok()?.to_string();
-        let founder = read_genome(&mut r, laws.max_segments as usize, version)?;
+        let (founder, _) = read_genome(&mut r, laws.max_segments as usize, version)?;
         species.push(SpeciesRecord {
             id,
             name,
@@ -496,7 +500,7 @@ pub fn decode_snapshot(bytes: &[u8], laws_patch: Option<&str>) -> Option<World> 
             1 => Some((r.u32()?, r.u32()?, r.u64()?)),
             _ => return None,
         };
-        let genome = read_genome(&mut r, laws.max_segments as usize, version)?;
+        let (genome, radial_repaired) = read_genome(&mut r, laws.max_segments as usize, version)?;
         let hidden = r.f32_vec_exact(genome.brain.hidden as usize)?;
         let mut senses = [0.0_f32; BRAIN_INPUTS];
         for v in &mut senses {
@@ -570,35 +574,78 @@ pub fn decode_snapshot(bytes: &[u8], laws_patch: Option<&str>) -> Option<World> 
             seg.recompute_mass(growth);
             segs.push(seg);
         }
-        let mut c = Creature {
-            id,
-            species: sp,
-            generation,
-            age,
-            repro_cooldown,
-            growth,
-            energy,
-            max_energy: 30.0,
-            repro_threshold: 24.0,
-            total_mass: 1.0,
-            cx,
-            cy,
-            vx,
-            vy,
-            alive: true,
-            has_eye,
-            has_shell,
-            has_weapon,
-            has_tail,
-            touch_other,
-            touch_kin,
-            bend_sense,
-            last_attacker,
-            genome,
-            segs,
-            hidden,
-            senses,
-            motor,
+        let has_radial = genome.segments.iter().skip(1).any(|g| g.radial >= 3);
+        let mut c = if radial_repaired {
+            let root_angle = segs[0].angle;
+            let mut rebuilt = Creature::from_genome(
+                id,
+                sp,
+                generation,
+                genome,
+                cx,
+                cy,
+                root_angle,
+                growth,
+                Some(energy),
+                &laws,
+            );
+            rebuilt.age = age;
+            rebuilt.repro_cooldown = repro_cooldown;
+            rebuilt.vx = vx;
+            rebuilt.vy = vy;
+            rebuilt.touch_other = touch_other;
+            rebuilt.touch_kin = touch_kin;
+            rebuilt.bend_sense = bend_sense;
+            rebuilt.last_attacker = last_attacker;
+            rebuilt.hidden = hidden;
+            rebuilt.senses = senses;
+            rebuilt.motor = motor;
+            rebuilt
+        } else {
+            if has_radial {
+                let plan = genome.develop(laws.max_segments as usize);
+                if plan.len() == segs.len() {
+                    for (seg, bp) in segs.iter_mut().zip(plan.iter()) {
+                        if (seg.rest_angle - bp.rest_angle).abs() > 1e-4 {
+                            seg.rest_angle = bp.rest_angle;
+                        }
+                        if (seg.muscle_gain - bp.muscle_gain).abs() > 1e-4 {
+                            seg.muscle_gain = bp.muscle_gain;
+                        }
+                        seg.muscle_channel = bp.muscle_channel;
+                    }
+                }
+            }
+            Creature {
+                id,
+                species: sp,
+                generation,
+                age,
+                repro_cooldown,
+                growth,
+                energy,
+                max_energy: 30.0,
+                repro_threshold: 24.0,
+                total_mass: 1.0,
+                cx,
+                cy,
+                vx,
+                vy,
+                alive: true,
+                has_eye,
+                has_shell,
+                has_weapon,
+                has_tail,
+                touch_other,
+                touch_kin,
+                bend_sense,
+                last_attacker,
+                genome,
+                segs,
+                hidden,
+                senses,
+                motor,
+            }
         };
         c.recompute_stats(&laws);
         c.energy = c.energy.min(c.max_energy);

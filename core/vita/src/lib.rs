@@ -425,4 +425,45 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn spawn_json_and_snapshot_restore_never_keep_four_arm_radial() {
+        let mut w = World::new(11, Laws::default());
+        let mut g4 = genome::Genome::first_cell();
+        g4.segments.push(genome::SegmentGene {
+            parent: 0,
+            kind: genome::SegmentKind::Leaf,
+            radius: 5.0,
+            angle: 0.0,
+            spacing: 0.8,
+            stiffness: 1.0,
+            muscle_channel: 0,
+            muscle_gain: 0.6,
+            mirror: false,
+            mirror_phase: 1,
+            repeat: 2,
+            scale: 0.85,
+            bend: 0.35,
+            radial: 4,
+            repeat_on: false,
+        });
+        let json = serde_json::to_string(&g4).unwrap();
+        let raw_idx = w.spawn_json(&json, 500.0, 450.0);
+        assert!(raw_idx >= 0, "spawn ok");
+        let idx = raw_idx as usize;
+        assert_eq!(w.creatures[idx].genome.segments[1].radial, 5);
+        assert_eq!(w.creatures[idx].segs.len(), 1 + 5 * 2);
+
+        // Force radial = 4 in memory and snapshot it (simulating a legacy v2 snapshot)
+        w.creatures[idx].genome.segments[1].radial = 4;
+        let bytes = encode_snapshot(&w);
+        let restored = decode_snapshot(&bytes, None).expect("restore ok");
+        assert_eq!(restored.creatures[idx].genome.segments[1].radial, 5);
+        let arms: usize = restored.creatures[idx]
+            .segs
+            .iter()
+            .filter(|s| s.parent == 0)
+            .count();
+        assert_eq!(arms, 5, "snapshot restore must repair radial=4 to 5 arms");
+    }
 }
