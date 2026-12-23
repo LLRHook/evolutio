@@ -556,9 +556,11 @@ pub fn grow_seed_into_store(
         tree: tree.clone(),
         fate: Fate::Born,
         litter: None,
+        core_modified: false,
+        custom_core_id: None,
     };
 
-    store.append_life(life)?;
+    store.append_life(life.clone())?;
 
     if let Some(world_bytes) = parsed.world_bin {
         store.save_world_state(&new_life_id, &world_bytes)?;
@@ -572,7 +574,7 @@ pub fn grow_seed_into_store(
 
     // Never compile or execute foreign core code on import; ensure built-in core runs if
     // the player was previously running a rebuilt core for a different tree.
-    let restart_core = sync_core_for_life(store.root(), &tree).unwrap_or(false);
+    let restart_core = sync_core_for_life(store.root(), &life).unwrap_or(false);
 
     Ok(GrowSeedResult {
         life: new_life_id,

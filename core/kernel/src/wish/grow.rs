@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::core_rebuild::{
     CoreBuildArtifact, CoreBuildKind, PendingCoreBuild, PendingCoreBuildInfo,
-    classify_core_changes, plain_core_change_summary, run_core_build,
+    classify_core_changes, detect_build_capabilities, plain_core_change_summary, run_core_build,
 };
 use crate::minds::{
     ChatMessage, MessageRole, MindError, MindEvent, MindRequest, StreamLimits, StreamOutcome,
@@ -137,7 +137,7 @@ pub(super) async fn grow_candidate(
     resume_attempt: Option<FailedAttempt>,
     cancel: CancellationToken,
 ) -> Result<CandidateOutcome, GrowFailure> {
-    let candidate_dir = {
+    let (candidate_dir, parent_tree) = {
         let store = state.store.lock().unwrap();
         if let Some(ref attempt) = resume_attempt {
             let dir = store
@@ -147,11 +147,15 @@ pub(super) async fn grow_candidate(
             store
                 .materialize_tree_to_dir(&attempt.tree, &dir)
                 .map_err(|e| GrowFailure::non_resumable(plain_disk_error(&e)))?;
-            dir
+            (dir, parent_tree)
         } else {
-            store
+            let dir = store
                 .create_candidate_from_current(&candidate_id)
-                .map_err(|e| GrowFailure::non_resumable(plain_disk_error(&e)))?
+                .map_err(|e| GrowFailure::non_resumable(plain_disk_error(&e)))?;
+            let baseline = store
+                .snapshot_dir_to_tree(&dir)
+                .unwrap_or_else(|_| parent_tree.clone());
+            (dir, baseline)
         }
     };
 
@@ -396,6 +400,13 @@ pub(super) async fn grow_candidate(
                             );
                         }
                         Some((kind, files)) => {
+                            let caps = detect_build_capabilities(&data_dir);
+                            if kind == CoreBuildKind::Kernel && !caps.can_build_kernel {
+                                any_action_failed = true;
+                                results
+                                    .push(format!("<build unavailable> {}", caps.player_summary));
+                                continue;
+                            }
                             let info = PendingCoreBuildInfo {
                                 id: format!("build-{}", random_hex(5)),
                                 wish: wish.id.clone(),

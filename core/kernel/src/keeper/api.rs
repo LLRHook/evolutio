@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 use crate::core_rebuild::{
-    detect_toolchain, install_private_toolchain, load_core_state, revert_to_builtin_core,
-    sync_core_for_life,
+    detect_build_capabilities, detect_toolchain, dismiss_upgrade_notice, install_private_toolchain,
+    load_core_state, revert_to_builtin_core, sync_core_for_life,
 };
 use crate::minds::{
     ChatMessage, MessageRole, MindRequest, discover_minds, list_models, stream_mind_with_limits,
@@ -586,9 +586,9 @@ pub async fn api_recovery_return(
         let mut store = state.store.lock().unwrap();
         store.clear_pending_watchdog();
         store.set_current_life(&req.life, true).map(|()| {
-            let tree = store.current_life().tree.clone();
+            let life = store.current_life().clone();
             let root = store.root().to_path_buf();
-            sync_core_for_life(&root, &tree).unwrap_or(false)
+            sync_core_for_life(&root, &life).unwrap_or(false)
         })
     };
     match res {
@@ -668,6 +668,7 @@ pub async fn api_core_status(State(state): State<Arc<AppState>>) -> Json<serde_j
     };
     let core_state = load_core_state(&data_dir);
     let toolchain = detect_toolchain(&data_dir);
+    let capabilities = detect_build_capabilities(&data_dir);
     let pending = {
         let slot = state.pending_core_build.lock().await;
         slot.as_ref().map(|p| p.info.clone())
@@ -677,7 +678,9 @@ pub async fn api_core_status(State(state): State<Arc<AppState>>) -> Json<serde_j
         "previousCore": core_state.previous,
         "unproven": core_state.unproven,
         "failures": core_state.failures,
+        "upgradeNotice": core_state.upgrade_notice,
         "toolchain": toolchain,
+        "capabilities": capabilities,
         "pendingBuild": pending
     }))
 }
@@ -748,6 +751,21 @@ pub async fn api_core_revert(State(state): State<Arc<AppState>>) -> Response {
         });
     }
     Json(serde_json::json!({"ok": true, "relaunching": had_rebuilt})).into_response()
+}
+
+pub async fn api_core_dismiss_upgrade(State(state): State<Arc<AppState>>) -> Response {
+    let data_dir = {
+        let store = state.store.lock().unwrap();
+        store.root().to_path_buf()
+    };
+    match dismiss_upgrade_notice(&data_dir) {
+        Ok(_) => Json(serde_json::json!({"ok": true})).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e})),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn api_seeds_info(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {

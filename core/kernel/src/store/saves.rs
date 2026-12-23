@@ -58,8 +58,25 @@ impl Store {
         if dir.exists() {
             let _ = fs::remove_dir_all(&dir);
         }
-        let tree = self.current_life().tree.clone();
-        self.materialize_tree_to_dir(&tree, &dir)?;
+        let cur = self.current_life().clone();
+        self.materialize_tree_to_dir(&cur.tree, &dir)?;
+        // If this version never changed core/, refresh core/ from the installed release's embedded
+        // tree so an upgrade to a newer Evolutio never makes a future wish edit an old core.
+        if !cur.core_modified
+            && cur.custom_core_id.is_none()
+            && let Ok(embedded) = crate::embed::embedded_initial_tree()
+        {
+            for (rel, bytes) in embedded {
+                if rel.starts_with("core/")
+                    && let Ok(dest) = resolve_under_root_no_symlinks(&dir, &rel)
+                {
+                    if let Some(p) = dest.parent() {
+                        let _ = fs::create_dir_all(p);
+                    }
+                    let _ = atomic_write(&dest, &bytes);
+                }
+            }
+        }
         Ok(dir)
     }
 

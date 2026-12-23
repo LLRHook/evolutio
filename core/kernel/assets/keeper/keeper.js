@@ -1211,12 +1211,17 @@
   }
 
   function initCore() {
+    const upgradeSection = document.getElementById("core-upgrade-section");
+    const upgradeText = document.getElementById("core-upgrade-text");
+    const upgradeSwitchBtn = document.getElementById("core-upgrade-switch-btn");
+    const upgradeKeepBtn = document.getElementById("core-upgrade-keep-btn");
     const pendingSection = document.getElementById("core-pending-section");
     const pendingBox = document.getElementById("core-pending-box");
     const allowBtn = document.getElementById("core-allow-btn");
     const declineBtn = document.getElementById("core-decline-btn");
     const activeNote = document.getElementById("core-active-note");
     const revertBtn = document.getElementById("core-revert-btn");
+    const capsNote = document.getElementById("core-caps-note");
     const tcNote = document.getElementById("core-toolchain-note");
     const installTcBtn = document.getElementById("core-install-tc-btn");
 
@@ -1225,12 +1230,25 @@
     async function refresh() {
       const data = await api("/api/core");
 
+      if (data.upgradeNotice && upgradeSection) {
+        const nv = data.upgradeNotice.newVersion || "the new release";
+        upgradeText.textContent = `Evolutio ${nv} is installed with its own core updates. Your custom core is still running so your changes are kept. You can switch to Evolutio ${nv}'s core now, or keep your custom core.`;
+        upgradeSwitchBtn.textContent = `Switch to Evolutio ${nv}'s core`;
+        upgradeSection.classList.remove("hidden");
+      } else if (upgradeSection) {
+        upgradeSection.classList.add("hidden");
+      }
+
       if (data.activeCore) {
         activeNote.textContent = `Running a rebuilt core (${data.activeCore}). The original built-in core is untouched and ready if you ever want to switch back.`;
         revertBtn.classList.remove("hidden");
       } else {
-        activeNote.textContent = "Running the original built-in core.";
+        activeNote.textContent = "Running the installed built-in core.";
         revertBtn.classList.add("hidden");
+      }
+
+      if (capsNote && data.capabilities && data.capabilities.playerSummary) {
+        capsNote.textContent = data.capabilities.playerSummary;
       }
 
       const tc = data.toolchain || {};
@@ -1333,6 +1351,24 @@
         revertBtn.disabled = false;
       }
     });
+
+    if (upgradeSwitchBtn) {
+      upgradeSwitchBtn.addEventListener("click", () => revertBtn.click());
+    }
+    if (upgradeKeepBtn) {
+      upgradeKeepBtn.addEventListener("click", async () => {
+        upgradeKeepBtn.disabled = true;
+        try {
+          await api("/api/core/dismiss-upgrade", { method: "POST", body: "{}" });
+          setStatus("Keeping your custom core. You can switch to the built-in core here any time.");
+          await refresh();
+        } catch (err) {
+          setStatus(err.message, true);
+        } finally {
+          upgradeKeepBtn.disabled = false;
+        }
+      });
+    }
 
     refresh().catch((err) => setStatus(err.message, true));
   }

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use base64::Engine;
 
 use crate::AppState;
+use crate::core_rebuild::detect_build_capabilities;
 use crate::paths::{
     is_ignored_worktree_name, normalize_genome_path, resolve_under_root_no_symlinks,
 };
@@ -60,6 +61,14 @@ pub(crate) fn build_prompts(
         user.push_str(
             "- core/ (Rust simulation and kernel — use <list path=\"core\"/> only when changing the engine or core)\n",
         );
+        let data_root = {
+            let store = state.store.lock().unwrap();
+            store.root().to_path_buf()
+        };
+        let caps = detect_build_capabilities(&data_root);
+        user.push_str("- ");
+        user.push_str(&caps.mind_summary);
+        user.push('\n');
     }
     user.push('\n');
 

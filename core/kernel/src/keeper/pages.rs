@@ -353,6 +353,15 @@ pub async fn page_core() -> Html<String> {
         r#"<h1>Core rebuilds</h1>
 <p class="lead">Rebuilding the Rust simulation engine or kernel runs native code on your computer, so Evolutio always asks for your permission here first. The built-in core is never overwritten.</p>
 
+<section id="core-upgrade-section" class="guide-block hidden">
+  <h2 style="margin-top:0">New release core available</h2>
+  <p id="core-upgrade-text"></p>
+  <div class="inline-actions">
+    <button type="button" id="core-upgrade-switch-btn" class="primary">Switch to the new release core</button>
+    <button type="button" id="core-upgrade-keep-btn" class="quiet">Keep my custom core</button>
+  </div>
+</section>
+
 <section id="core-pending-section" class="hidden">
   <h2>Waiting for your permission</h2>
   <div id="core-pending-box" class="guide-block"></div>
@@ -365,6 +374,9 @@ pub async fn page_core() -> Html<String> {
 <h2>Active core</h2>
 <p id="core-active-note" class="note"></p>
 <p><button type="button" id="core-revert-btn" class="hidden">Switch back to built-in core</button></p>
+
+<h2>What this computer can rebuild</h2>
+<p id="core-caps-note" class="note"></p>
 
 <h2>Rust compiler</h2>
 <p id="core-toolchain-note" class="note"></p>

@@ -82,6 +82,8 @@ fn store_objects_lives_branching_saves_previous_and_folder_lock() {
             tree: tree2,
             fate: Fate::Born,
             litter: None,
+            core_modified: false,
+            custom_core_id: None,
         })
         .unwrap();
     store.set_current_life("life-child-a", true).unwrap();
@@ -140,6 +142,8 @@ fn store_skips_damaged_middle_line_keeps_later_lives_and_files_before_current() 
                 tree: tree.clone(),
                 fate: Fate::Born,
                 litter: None,
+                core_modified: false,
+                custom_core_id: None,
             })
             .unwrap();
         // Inject a damaged middle line (simulating a torn write followed by later valid appends).
@@ -162,6 +166,8 @@ fn store_skips_damaged_middle_line_keeps_later_lives_and_files_before_current() 
                 tree,
                 fate: Fate::Born,
                 litter: None,
+                core_modified: false,
+                custom_core_id: None,
             })
             .unwrap();
         store.set_current_life(&l3, true).unwrap();
@@ -250,6 +256,8 @@ async fn save_api_binds_to_life_refuses_candidates_and_accepts_large_saves() {
                 tree,
                 fate: Fate::Born,
                 litter: None,
+                core_modified: false,
+                custom_core_id: None,
             })
             .unwrap();
         store.set_current_life(&life_b, false).unwrap();

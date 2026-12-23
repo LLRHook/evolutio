@@ -17,9 +17,64 @@ pub use self::io::{
     plain_disk_error, sha256_hex, touches_frame_or_bridge,
 };
 pub use self::types::{
-    Fate, HeldBirth, HeldCandidate, HeldWish, Life, LifeSummary, Limits, MindConfig, MindKind,
-    MindsFile, PendingWatchdog, SaveLoadError, SaveWhich, WorldMoment,
+    CURRENT_STORE_FORMAT_VERSION, Fate, HeldBirth, HeldCandidate, HeldWish, Life, LifeSummary,
+    Limits, MindConfig, MindKind, MindsFile, PendingWatchdog, SaveLoadError, SaveWhich, StoreMeta,
+    WorldMoment,
 };
+
+/// Parses a `MAJOR.MINOR.PATCH` semver string (ignoring any `-prerelease`/`+build` suffix).
+pub fn parse_semver_tuple(v: &str) -> Option<(u64, u64, u64)> {
+    let core = v.trim().split(['-', '+']).next()?.trim();
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Refuses to open a data folder created or updated by a newer version of Evolutio BEFORE
+/// touching or modifying a single file on disk.
+pub fn check_data_dir_compatibility(root: &Path) -> Result<(), String> {
+    let meta_path = root.join("store.json");
+    if !meta_path.exists() {
+        return Ok(());
+    }
+    let raw = fs::read(&meta_path).map_err(|_| {
+        "Could not read Evolutio's data version file. Nothing was changed.".to_string()
+    })?;
+    let meta: StoreMeta = serde_json::from_slice(&raw).map_err(|_| {
+        "This world folder's version information could not be understood by this version of Evolutio. Nothing was changed. Please open it with a newer version of Evolutio."
+            .to_string()
+    })?;
+
+    let newer_label = if meta.app_version.trim().is_empty() {
+        format!("format {}", meta.format_version)
+    } else {
+        format!("Evolutio {}", meta.app_version.trim())
+    };
+
+    if meta.format_version > CURRENT_STORE_FORMAT_VERSION {
+        return Err(format!(
+            "This world folder was written by a newer version ({newer_label}). Nothing was changed. Please install {newer_label} or newer to open it."
+        ));
+    }
+
+    // Allow a compatible custom core launched as EVOLUTIO_CORE_CHILD=1 by a matching-format launcher,
+    // while refusing direct downgrade launches of an older binary against newer data.
+    let is_launched_child = std::env::var_os("EVOLUTIO_CORE_CHILD").is_some();
+    if !is_launched_child
+        && let (Some(disk_v), Some(bin_v)) = (
+            parse_semver_tuple(&meta.app_version),
+            parse_semver_tuple(env!("CARGO_PKG_VERSION")),
+        )
+        && disk_v > bin_v
+    {
+        return Err(format!(
+            "This world folder was written by a newer version ({newer_label}). Nothing was changed. Please install {newer_label} or newer to open it."
+        ));
+    }
+    Ok(())
+}
 
 pub const DEFAULT_MOMENTS_MAX_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -41,6 +96,10 @@ impl Store {
     }
 
     pub fn open(root: PathBuf) -> Result<Self, String> {
+        // Check version compatibility BEFORE touching, creating, or locking anything on disk
+        // so an older program opening newer data leaves every byte untouched.
+        check_data_dir_compatibility(&root)?;
+
         let already_initialized = root.join("lives.jsonl").is_file();
 
         if !already_initialized {
@@ -117,12 +176,15 @@ impl Store {
                 tree,
                 fate: Fate::Born,
                 litter: None,
+                core_modified: false,
+                custom_core_id: None,
             };
             let first_id = first_life.id.clone();
             store.append_life(first_life)?;
             store.set_current_life(&first_id, true)?;
             let _ = store.save_limits(&Limits::default());
             let _ = store.save_minds(&MindsFile::default());
+            store.record_store_meta_best_effort();
         } else {
             // Starting an existing store requires NO disk write to succeed (B8 full-disk rule).
             let cur_path = store.root.join("current");
@@ -155,9 +217,37 @@ impl Store {
             if genome_empty {
                 let _ = store.materialize_life(&chosen);
             }
+            store.record_store_meta_best_effort();
         }
 
         Ok(store)
+    }
+
+    fn record_store_meta_best_effort(&self) {
+        let meta_path = self.root.join("store.json");
+        let cur_ver = env!("CARGO_PKG_VERSION");
+        if let Ok(raw) = fs::read(&meta_path)
+            && let Ok(existing) = serde_json::from_slice::<StoreMeta>(&raw)
+        {
+            let same_fmt = existing.format_version >= CURRENT_STORE_FORMAT_VERSION;
+            let existing_newer_or_equal = match (
+                parse_semver_tuple(&existing.app_version),
+                parse_semver_tuple(cur_ver),
+            ) {
+                (Some(e), Some(c)) => e >= c,
+                _ => existing.app_version == cur_ver,
+            };
+            if same_fmt && existing_newer_or_equal {
+                return;
+            }
+        }
+        let meta = StoreMeta {
+            format_version: CURRENT_STORE_FORMAT_VERSION,
+            app_version: cur_ver.to_string(),
+        };
+        if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
+            let _ = atomic_write(&meta_path, &bytes);
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -348,6 +438,10 @@ impl Store {
             return Ok(None);
         }
         let parent_id = self.current.clone();
+        let (parent_core_mod, parent_custom_core) = {
+            let cur = self.current_life();
+            (cur.core_modified, cur.custom_core_id.clone())
+        };
         let kept_id = format!("life-{}", random_hex(6));
         let kept = Life {
             id: kept_id.clone(),
@@ -360,6 +454,8 @@ impl Store {
             tree: live_tree,
             fate: Fate::Kept,
             litter: None,
+            core_modified: parent_core_mod,
+            custom_core_id: parent_custom_core,
         };
         self.append_life(kept)?;
         Ok(Some(kept_id))

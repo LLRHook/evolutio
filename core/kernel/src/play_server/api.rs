@@ -207,9 +207,9 @@ pub async fn api_return(
         let mut store = state.store.lock().unwrap();
         store.clear_pending_watchdog();
         store.set_current_life(&body.life, true).map(|()| {
-            let tree = store.current_life().tree.clone();
+            let life = store.current_life().clone();
             let root = store.root().to_path_buf();
-            sync_core_for_life(&root, &tree).unwrap_or(false)
+            sync_core_for_life(&root, &life).unwrap_or(false)
         })
     };
     match res {

@@ -44,6 +44,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(api::api_core_install_toolchain),
         )
         .route("/core/revert", post(api::api_core_revert))
+        .route("/core/dismiss-upgrade", post(api::api_core_dismiss_upgrade))
         .route("/seeds/info", get(api::api_seeds_info))
         .route("/seeds/export", post(api::api_seeds_export))
         .route(

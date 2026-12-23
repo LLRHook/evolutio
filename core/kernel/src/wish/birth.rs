@@ -396,8 +396,22 @@ async fn commit_birth_now(
             let _ = store.record_birth_moment(parent_id, &existing);
         }
 
+        let (parent_core_modified, parent_custom_core, parent_tree_for_diff) = store
+            .get_life(parent_id)
+            .map(|l| (l.core_modified, l.custom_core_id.clone(), l.tree.clone()))
+            .unwrap_or_default();
+
         for sib in &siblings {
             let sib_id = format!("life-{}", random_hex(6));
+            let sib_core_mod = parent_core_modified
+                || sib.built_core_id.is_some()
+                || changed_prefixes(&parent_tree_for_diff, &sib.tree)
+                    .iter()
+                    .any(|p| p.starts_with("core/"));
+            let sib_custom_core = sib
+                .built_core_id
+                .clone()
+                .or_else(|| parent_custom_core.clone());
             let sib_life = Life {
                 id: sib_id.clone(),
                 parent: Some(parent_id.to_string()),
@@ -409,6 +423,8 @@ async fn commit_birth_now(
                 tree: sib.tree.clone(),
                 fate: Fate::Sibling,
                 litter: litter_tag.clone(),
+                core_modified: sib_core_mod,
+                custom_core_id: sib_custom_core,
             };
             if store.append_life(sib_life).is_ok() {
                 if let Some((ref bytes, ext)) = sib.portrait {
@@ -419,6 +435,28 @@ async fn commit_birth_now(
             store.remove_candidate(&sib.candidate_id);
         }
 
+        let winner_core_mod = parent_core_modified
+            || winner.built_core_id.is_some()
+            || (parent_core_modified
+                && changed_prefixes(&parent_tree_for_diff, &winner.tree)
+                    .iter()
+                    .any(|p| p.starts_with("core/")))
+            || (!parent_core_modified
+                && crate::embed::embedded_initial_tree()
+                    .ok()
+                    .is_some_and(|emb| {
+                        winner.tree.iter().any(|(k, sha)| {
+                            k.starts_with("core/")
+                                && emb
+                                    .get(k)
+                                    .map(|b| crate::store::sha256_hex(b) != *sha)
+                                    .unwrap_or(true)
+                        })
+                    }));
+        let winner_custom_core = winner
+            .built_core_id
+            .clone()
+            .or_else(|| parent_custom_core.clone());
         let born_life = Life {
             id: new_life_id.clone(),
             parent: Some(parent_id.to_string()),
@@ -430,6 +468,8 @@ async fn commit_birth_now(
             tree: winner.tree.clone(),
             fate: Fate::Born,
             litter: litter_tag,
+            core_modified: winner_core_mod,
+            custom_core_id: winner_custom_core,
         };
         if let Err(e) = store.append_life(born_life) {
             tracing::error!("Failed recording life: {e}");
@@ -525,6 +565,8 @@ pub(super) fn record_stillborn(
         tree,
         fate: Fate::Stillborn,
         litter: None,
+        core_modified: false,
+        custom_core_id: None,
     };
     let _ = store.append_life(life);
     drop(store);
@@ -627,6 +669,10 @@ impl AppState {
                     let ok = {
                         let mut store = self.store.lock().unwrap();
                         let cur_parent = store.current_life_id().to_string();
+                        let (parent_core_mod, parent_custom_core) = {
+                            let cur = store.current_life();
+                            (cur.core_modified, cur.custom_core_id.clone())
+                        };
                         let life = Life {
                             id: life_id.clone(),
                             parent: Some(cur_parent.clone()),
@@ -638,6 +684,8 @@ impl AppState {
                             tree: edited_tree,
                             fate: Fate::Born,
                             litter: None,
+                            core_modified: parent_core_mod,
+                            custom_core_id: parent_custom_core,
                         };
                         let appended = store.append_life(life).is_ok();
                         if appended {

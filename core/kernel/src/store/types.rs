@@ -2,6 +2,19 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub const CURRENT_STORE_FORMAT_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreMeta {
+    pub format_version: u32,
+    pub app_version: String,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Fate {
@@ -24,6 +37,13 @@ pub struct Life {
     pub fate: Fate,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub litter: Option<String>,
+    /// True if the player or their mind modified any `core/` file on this lineage.
+    /// Versions with `core_modified == false` always run on the installed program's core.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub core_modified: bool,
+    /// Player-built kernel core id for this lineage, if the kernel itself was rebuilt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_core_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +58,13 @@ pub struct LifeSummary {
     pub fate: Fate,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub litter: Option<String>,
+    /// True if the player or their mind modified any `core/` file on this lineage.
+    /// Versions with `core_modified == false` always run on the installed program's core.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub core_modified: bool,
+    /// Player-built kernel core id for this lineage, if the kernel itself was rebuilt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_core_id: Option<String>,
 }
 
 impl From<&Life> for LifeSummary {
@@ -52,6 +79,8 @@ impl From<&Life> for LifeSummary {
             at: l.at.clone(),
             fate: l.fate,
             litter: l.litter.clone(),
+            core_modified: l.core_modified,
+            custom_core_id: l.custom_core_id.clone(),
         }
     }
 }

@@ -60,6 +60,8 @@ fn export_respects_world_and_never_includes_player_memory_unless_asked() {
             tree,
             fate: Fate::Born,
             litter: None,
+            core_modified: false,
+            custom_core_id: None,
         })
         .unwrap();
     store.set_current_life(&life_id, true).unwrap();

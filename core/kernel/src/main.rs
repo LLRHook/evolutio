@@ -14,7 +14,7 @@ use evolutio::core_rebuild::{
 use evolutio::embed::embedded_initial_tree;
 use evolutio::paths::normalize_genome_path;
 use evolutio::protocol::{ProtocolEvent, ProtocolParser};
-use evolutio::store::{Store, now_epoch_ms};
+use evolutio::store::{Store, check_data_dir_compatibility, now_epoch_ms};
 use evolutio::window::{NativeBootInfo, run_native_window};
 use evolutio::wish::request_save_before_transition;
 use evolutio::{RunMode, ServeWindowController, ServerConfig, start_servers};
@@ -134,6 +134,11 @@ fn main() {
     let data_dir = args.data_dir.unwrap_or_else(Store::default_data_dir);
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let is_child = std::env::var_os("EVOLUTIO_CORE_CHILD").is_some();
+
+    if let Err(msg) = check_data_dir_compatibility(&data_dir) {
+        eprintln!("{msg}");
+        std::process::exit(1);
+    }
 
     if let Some(exit_code) = run_launcher_if_needed(&data_dir, &raw_args) {
         std::process::exit(exit_code);

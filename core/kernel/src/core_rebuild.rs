@@ -14,7 +14,7 @@ use crate::embed::embedded_initial_tree;
 use crate::minds::find_on_path;
 use crate::paths::{is_ignored_worktree_name, resolve_under_root_no_symlinks};
 use crate::security::random_hex;
-use crate::store::{atomic_write, changed_prefixes, sha256_hex};
+use crate::store::{Life, atomic_write, changed_prefixes, sha256_hex};
 
 /// Exit code emitted by a running kernel when a newly built core is ready to take over.
 pub const RELAUNCH_EXIT_CODE: i32 = 75;
@@ -22,6 +22,22 @@ pub const RELAUNCH_EXIT_CODE: i32 = 75;
 pub const DEFAULT_ALIVE_TIMEOUT_SECS: u64 = 20;
 const MAX_COMPILER_DIAG_BYTES: usize = 8 * 1024;
 const RUST_TOOLCHAIN_VERSION: &str = "1.92.0";
+const RUSTUP_VERSION: &str = "1.29.4";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreOrigin {
+    pub base_core_hash: String,
+    pub base_app_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreUpgradeNotice {
+    pub new_version: String,
+    pub new_core_hash: String,
+    pub previous_version: String,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CoreState {
@@ -34,6 +50,20 @@ pub struct CoreState {
     /// Maps a life's `core/` content hash to the rebuilt `core_id` binary built from it.
     #[serde(default)]
     pub by_core_hash: BTreeMap<String, String>,
+    /// The installed release's built-in core hash & version last seen by the launcher.
+    #[serde(default)]
+    pub installed_core_hash: Option<String>,
+    #[serde(default)]
+    pub installed_app_version: Option<String>,
+    /// Records which built-in release each custom `core_id` was built from.
+    #[serde(default)]
+    pub core_origins: BTreeMap<String, CoreOrigin>,
+    /// Shown once in Keeper -> Core when both the player and a newly installed release changed the core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_notice: Option<CoreUpgradeNotice>,
+    /// Release core hashes for which the upgrade notice has already been raised once.
+    #[serde(default)]
+    pub noticed_release_hashes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +96,19 @@ pub struct ToolchainInfo {
     pub private_dir: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildCapabilities {
+    pub can_build_engine: bool,
+    pub can_build_kernel: bool,
+    pub missing_engine: Vec<String>,
+    pub missing_kernel: Vec<String>,
+    pub kernel_install_size: String,
+    pub kernel_install_hint: String,
+    pub player_summary: String,
+    pub mind_summary: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreBuildArtifact {
     EngineOnly,
@@ -94,6 +137,11 @@ pub fn load_core_state(data_dir: &Path) -> CoreState {
                 failures: 0,
                 unproven: false,
                 by_core_hash: BTreeMap::new(),
+                installed_core_hash: None,
+                installed_app_version: None,
+                core_origins: BTreeMap::new(),
+                upgrade_notice: None,
+                noticed_release_hashes: Vec::new(),
             };
         }
     }
@@ -174,40 +222,73 @@ pub fn activate_rebuilt_core_for_tree(
         cur.by_core_hash
             .insert(hash.to_string(), core_id.to_string());
     }
+    let base_hash = cur
+        .installed_core_hash
+        .clone()
+        .or_else(builtin_core_hash)
+        .unwrap_or_default();
+    let base_ver = cur
+        .installed_app_version
+        .clone()
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    cur.core_origins.insert(
+        core_id.to_string(),
+        CoreOrigin {
+            base_core_hash: base_hash.clone(),
+            base_app_version: base_ver.clone(),
+        },
+    );
     let next = CoreState {
         active: Some(core_id.to_string()),
         previous: cur.active,
         failures: 0,
         unproven: true,
         by_core_hash: cur.by_core_hash,
+        installed_core_hash: cur.installed_core_hash.or(Some(base_hash)),
+        installed_app_version: cur.installed_app_version.or(Some(base_ver)),
+        core_origins: cur.core_origins,
+        upgrade_notice: None,
+        noticed_release_hashes: cur.noticed_release_hashes,
     };
     save_core_state(data_dir, &next)?;
     Ok(next)
 }
 
-/// Switches `cores/current` to match `target_tree`'s `core/` content hash when returning to
-/// another life (either built-in or a previously built core for that version).
+/// Switches `cores/current` to match `target_life`'s ownership:
+/// - Any version whose core was never changed by the player (`!core_modified && custom_core_id.is_none()`)
+///   ALWAYS runs on the installed program's built-in core (`None`), even after upgrading Evolutio.
+/// - Only a core the player (or their mind) built (`custom_core_id`) is theirs and switches back on return.
+///
 /// Returns `Ok(true)` if the active core changed and a relaunch is required.
-pub fn sync_core_for_life(
-    data_dir: &Path,
-    target_tree: &BTreeMap<String, String>,
-) -> Result<bool, String> {
+pub fn sync_core_for_life(data_dir: &Path, target_life: &Life) -> Result<bool, String> {
     let mut cur = load_core_state(data_dir);
-    let target_hash = core_tree_hash(target_tree);
-    let desired: Option<Option<String>> =
-        if builtin_core_hash().as_deref() == Some(target_hash.as_str()) {
-            Some(None)
-        } else if let Some(core_id) = cur.by_core_hash.get(&target_hash).cloned()
-            && core_binary_path(data_dir, &core_id).is_file()
-        {
-            Some(Some(core_id))
-        } else {
-            None
-        };
 
-    let Some(desired_active) = desired else {
-        return Ok(false);
+    let desired_active: Option<String> = if let Some(ref cid) = target_life.custom_core_id {
+        if core_binary_path(data_dir, cid).is_file() {
+            Some(cid.clone())
+        } else {
+            let target_hash = core_tree_hash(&target_life.tree);
+            cur.by_core_hash
+                .get(&target_hash)
+                .filter(|id| core_binary_path(data_dir, id).is_file())
+                .cloned()
+        }
+    } else if !target_life.core_modified {
+        // Player never changed this version's core: always run on the installed release's core.
+        None
+    } else {
+        // Player modified `core/` (e.g. engine-only `core/vita` change or legacy life without `custom_core_id`).
+        let target_hash = core_tree_hash(&target_life.tree);
+        if builtin_core_hash().as_deref() == Some(target_hash.as_str()) {
+            None
+        } else {
+            cur.by_core_hash
+                .get(&target_hash)
+                .filter(|id| core_binary_path(data_dir, id).is_file())
+                .cloned()
+        }
     };
+
     if desired_active == cur.active {
         return Ok(false);
     }
@@ -216,6 +297,9 @@ pub fn sync_core_for_life(
     cur.active = desired_active.clone();
     cur.failures = 0;
     cur.unproven = desired_active.is_some();
+    if desired_active.is_none() {
+        cur.upgrade_notice = None;
+    }
     save_core_state(data_dir, &cur)?;
     Ok(true)
 }
@@ -228,9 +312,28 @@ pub fn revert_to_builtin_core(data_dir: &Path) -> Result<CoreState, String> {
         failures: 0,
         unproven: false,
         by_core_hash: cur.by_core_hash,
+        installed_core_hash: builtin_core_hash().or(cur.installed_core_hash),
+        installed_app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        core_origins: cur.core_origins,
+        upgrade_notice: None,
+        noticed_release_hashes: cur.noticed_release_hashes,
     };
     save_core_state(data_dir, &next)?;
     Ok(next)
+}
+
+/// Dismisses the one-time release-upgrade notice in Keeper -> Core while keeping the player's custom core running.
+pub fn dismiss_upgrade_notice(data_dir: &Path) -> Result<CoreState, String> {
+    let mut cur = load_core_state(data_dir);
+    if let Some(ref notice) = cur.upgrade_notice
+        && !cur.noticed_release_hashes.contains(&notice.new_core_hash)
+    {
+        cur.noticed_release_hashes
+            .push(notice.new_core_hash.clone());
+    }
+    cur.upgrade_notice = None;
+    save_core_state(data_dir, &cur)?;
+    Ok(cur)
 }
 
 /// Signals to the launcher (if we were launched as a child) that servers are bound and alive.
@@ -265,8 +368,60 @@ pub fn run_launcher_if_needed(data_dir: &Path, raw_args: &[String]) -> Option<i3
         return None;
     }
 
-    let initial = load_core_state(data_dir);
-    initial.active.as_ref()?;
+    let mut initial = load_core_state(data_dir);
+    let my_hash = builtin_core_hash();
+    let my_ver = env!("CARGO_PKG_VERSION").to_string();
+
+    let Some(active_id) = initial.active.clone() else {
+        // Running built-in core directly: record the installed release hash/version best-effort
+        // when the data folder already exists (never creating files in a fresh/empty dir prematurely).
+        if data_dir.join("lives.jsonl").is_file() {
+            let changed = initial.installed_core_hash != my_hash
+                || initial.installed_app_version.as_deref() != Some(my_ver.as_str())
+                || initial.upgrade_notice.is_some();
+            if changed {
+                initial.installed_core_hash = my_hash;
+                initial.installed_app_version = Some(my_ver);
+                initial.upgrade_notice = None;
+                let _ = save_core_state(data_dir, &initial);
+            }
+        }
+        return None;
+    };
+
+    // Both the player (custom active core) and a newly installed release may have changed the core.
+    // Keep the player's custom core running and record a one-time notice for Keeper -> Core.
+    if let Some(ref new_hash) = my_hash {
+        let origin = initial.core_origins.get(&active_id).cloned();
+        let prev_hash = origin
+            .as_ref()
+            .map(|o| o.base_core_hash.as_str())
+            .or(initial.installed_core_hash.as_deref());
+        let prev_ver = origin
+            .as_ref()
+            .map(|o| o.base_app_version.clone())
+            .or_else(|| initial.installed_app_version.clone())
+            .unwrap_or_else(|| "an earlier version".to_string());
+
+        let release_core_changed = prev_hash.is_some_and(|h| !h.is_empty() && h != new_hash);
+        if release_core_changed && !initial.noticed_release_hashes.contains(new_hash) {
+            initial.upgrade_notice = Some(CoreUpgradeNotice {
+                new_version: my_ver.clone(),
+                new_core_hash: new_hash.clone(),
+                previous_version: prev_ver,
+            });
+            initial.noticed_release_hashes.push(new_hash.clone());
+            initial.installed_core_hash = Some(new_hash.clone());
+            initial.installed_app_version = Some(my_ver);
+            let _ = save_core_state(data_dir, &initial);
+        } else if initial.installed_core_hash.as_deref() != Some(new_hash.as_str())
+            || initial.installed_app_version.as_deref() != Some(my_ver.as_str())
+        {
+            initial.installed_core_hash = Some(new_hash.clone());
+            initial.installed_app_version = Some(my_ver);
+            let _ = save_core_state(data_dir, &initial);
+        }
+    }
 
     run_launcher_loop(data_dir, raw_args)
 }
@@ -499,6 +654,192 @@ pub fn detect_toolchain(data_dir: &Path) -> ToolchainInfo {
     }
 }
 
+/// Checks everything required for engine-only (`core/vita`) and full kernel (`core/kernel`)
+/// rebuilds BEFORE starting any build, producing plain-language guidance for both the player
+/// and the AI mind.
+pub fn detect_build_capabilities(data_dir: &Path) -> BuildCapabilities {
+    let tc = detect_toolchain(data_dir);
+    let mut missing_engine = Vec::new();
+    if !tc.available {
+        missing_engine
+            .push("Rust compiler (about 200 MB private download in Keeper -> Core)".to_string());
+    } else if !tc.has_wasm_target {
+        missing_engine.push("Rust WebAssembly target (wasm32-unknown-unknown)".to_string());
+    }
+    let can_build_engine = missing_engine.is_empty();
+
+    let (mut missing_kernel, kernel_install_size, kernel_install_hint) =
+        detect_platform_kernel_prereqs();
+    if !tc.available {
+        missing_kernel.insert(0, "Rust compiler".to_string());
+    }
+    let can_build_kernel = missing_kernel.is_empty();
+
+    let player_summary = if can_build_engine && can_build_kernel {
+        "This computer has everything needed to rebuild both the simulation engine and Evolutio's core."
+            .to_string()
+    } else if can_build_engine && !can_build_kernel {
+        let missing_list = missing_kernel.join(", ");
+        format!(
+            "Simulation engine rebuilds work now (they need only Rust), and normal wishes always work. Rebuilding Evolutio's own core needs extra system build tools that are missing here: {missing_list} ({kernel_install_size}). {kernel_install_hint}"
+        )
+    } else if !can_build_engine && can_build_kernel {
+        "Normal wishes always work without Rust. To rebuild the simulation engine or core, download Evolutio's private Rust toolchain below (about 200 MB); your system build tools are already ready."
+            .to_string()
+    } else {
+        let missing_list = missing_kernel.join(", ");
+        format!(
+            "Normal wishes always work without extra tools. Engine-only simulation rebuilds need only Evolutio's private Rust toolchain (about 200 MB below). Full core rebuilds also need system build tools ({missing_list}; {kernel_install_size}). {kernel_install_hint}"
+        )
+    };
+
+    let mind_summary = if can_build_engine && can_build_kernel {
+        "Core rebuild capabilities: both simulation engine (core/vita) and full kernel (core/kernel) rebuilds are available on this computer (with player permission in Keeper -> Core).".to_string()
+    } else if can_build_engine && !can_build_kernel {
+        let missing_list = missing_kernel.join(", ");
+        format!(
+            "Core rebuild capabilities: simulation engine rebuilds (core/vita) ARE available (with player permission). Full kernel rebuilds (core/kernel) are NOT available on this computer because {missing_list} is not installed ({kernel_install_size}). Do not edit core/kernel or promise kernel changes; fulfill wishes using game/ files or core/vita instead."
+        )
+    } else if !can_build_engine && !can_build_kernel {
+        let missing_list = missing_kernel.join(", ");
+        format!(
+            "Core rebuild capabilities: Rust is not installed yet (the player can download a private ~200 MB toolchain in Keeper -> Core for core/vita engine changes). Full kernel rebuilds (core/kernel) are NOT available on this computer because {missing_list} is not installed ({kernel_install_size}). Do not promise core/kernel rebuilds; prefer game/ files."
+        )
+    } else {
+        "Core rebuild capabilities: Rust is not installed yet (the player can download a private ~200 MB toolchain in Keeper -> Core if a wish truly needs core/vita or core/kernel). Prefer game/ files unless a core change is genuinely needed.".to_string()
+    };
+
+    BuildCapabilities {
+        can_build_engine,
+        can_build_kernel,
+        missing_engine,
+        missing_kernel,
+        kernel_install_size,
+        kernel_install_hint,
+        player_summary,
+        mind_summary,
+    }
+}
+
+fn detect_platform_kernel_prereqs() -> (Vec<String>, String, String) {
+    let force_missing = std::env::var("EVOLUTIO_FORCE_MISSING_KERNEL_TOOLS")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut missing = Vec::new();
+        let has_cc = !force_missing
+            && (find_on_path("cc").is_some()
+                || find_on_path("gcc").is_some()
+                || find_on_path("clang").is_some());
+        if !has_cc {
+            missing.push("C compiler and linker (cc/gcc/clang)".to_string());
+        }
+        let has_pkg_config = !force_missing && find_on_path("pkg-config").is_some();
+        if !has_pkg_config {
+            missing.push("pkg-config".to_string());
+            missing.push("GTK 3 development headers (gtk+-3.0)".to_string());
+            missing.push("WebKitGTK 4.1 development headers (webkit2gtk-4.1)".to_string());
+        } else {
+            let has_gtk = Command::new("pkg-config")
+                .args(["--exists", "gtk+-3.0"])
+                .status()
+                .is_ok_and(|s| s.success());
+            if !has_gtk {
+                missing.push("GTK 3 development headers (gtk+-3.0)".to_string());
+            }
+            let has_webkit = Command::new("pkg-config")
+                .args(["--exists", "webkit2gtk-4.1"])
+                .status()
+                .is_ok_and(|s| s.success());
+            if !has_webkit {
+                missing.push("WebKitGTK 4.1 development headers (webkit2gtk-4.1)".to_string());
+            }
+        }
+        (
+            missing,
+            "about 150-250 MB".to_string(),
+            "Install on Debian/Ubuntu: sudo apt install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev (Fedora: gcc pkgconf-pkg-config gtk3-devel webkit2gtk4.1-devel; Arch: base-devel gtk3 webkit2gtk-4.1).".to_string(),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut missing = Vec::new();
+        let has_clt = !force_missing
+            && Command::new("xcode-select")
+                .arg("-p")
+                .status()
+                .is_ok_and(|s| s.success())
+            && Command::new("xcrun")
+                .args(["--find", "clang"])
+                .status()
+                .is_ok_and(|s| s.success());
+        if !has_clt {
+            missing.push("Apple Command Line Tools (clang and macOS SDK)".to_string());
+        }
+        (
+            missing,
+            "about 700 MB".to_string(),
+            "Install by running: xcode-select --install".to_string(),
+        )
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut missing = Vec::new();
+        let has_msvc = !force_missing && detect_windows_msvc_linker();
+        if !has_msvc {
+            missing.push("Microsoft C++ Build Tools (link.exe and Windows SDK)".to_string());
+        }
+        (
+            missing,
+            "about 3-6 GB".to_string(),
+            "Install Visual Studio Build Tools with the \"Desktop development with C++\" workload."
+                .to_string(),
+        )
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = force_missing;
+        (
+            vec!["system C compiler and native window headers".to_string()],
+            "varies by platform".to_string(),
+            "Install your system C compiler and native window development packages.".to_string(),
+        )
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn detect_windows_msvc_linker() -> bool {
+    if find_on_path("link").is_some() {
+        return true;
+    }
+    let vswhere =
+        PathBuf::from(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
+    if vswhere.is_file() {
+        if let Ok(out) = Command::new(vswhere)
+            .args([
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property",
+                "installationPath",
+            ])
+            .output()
+        {
+            if out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn find_system_cargo() -> Option<PathBuf> {
     if let Ok(env_cargo) = std::env::var("CARGO") {
         let p = PathBuf::from(env_cargo.trim());
@@ -543,11 +884,13 @@ fn check_wasm_target_installed(
     let mut cmd = Command::new(&rustc);
     cmd.args(["--print", "sysroot"]);
     if let Some(rh) = rustup_home {
-        cmd.env("RUSTUP_HOME", rh);
+        cmd.env("RUSTUP_HOME", rh)
+            .env("RUSTUP_TOOLCHAIN", RUST_TOOLCHAIN_VERSION);
     }
     if let Some(ch) = cargo_home {
         cmd.env("CARGO_HOME", ch);
     }
+    cmd.env_remove("RUSTC");
     let Ok(out) = cmd.output() else {
         return false;
     };
@@ -562,14 +905,15 @@ fn check_wasm_target_installed(
         .is_dir()
 }
 
-/// Privately downloads `rustup-init` and installs Rust + `wasm32-unknown-unknown` solely
-/// inside `<data>/toolchain/`, without modifying the user's shell or global PATH.
+/// Privately downloads pinned `rustup-init` (`RUSTUP_VERSION`), verifies its SHA-256 checksum
+/// before executing it, and installs Rust + `wasm32-unknown-unknown` solely inside
+/// `<data>/toolchain/`, without modifying the user's shell or global PATH.
 pub async fn install_private_toolchain(
     client: &reqwest::Client,
     data_dir: &Path,
     cancel: CancellationToken,
 ) -> Result<ToolchainInfo, String> {
-    let triple = host_rustup_triple().ok_or_else(|| {
+    let (triple, expected_sha256) = host_rustup_spec().ok_or_else(|| {
         "Automatic toolchain download is not available for this system.".to_string()
     })?;
     let bin_name = if cfg!(windows) {
@@ -577,7 +921,14 @@ pub async fn install_private_toolchain(
     } else {
         "rustup-init"
     };
-    let url = format!("https://static.rust-lang.org/rustup/dist/{triple}/{bin_name}");
+    let base_url = std::env::var("EVOLUTIO_RUSTUP_ARCHIVE_BASE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://static.rust-lang.org/rustup/archive".to_string());
+    let url = format!(
+        "{}/{RUSTUP_VERSION}/{triple}/{bin_name}",
+        base_url.trim_end_matches('/')
+    );
     let private_root = data_dir.join("toolchain");
     let rustup_home = private_root.join("rustup");
     let cargo_home = private_root.join("cargo");
@@ -600,6 +951,15 @@ pub async fn install_private_toolchain(
         .bytes()
         .await
         .map_err(|_| "Download of the Rust toolchain installer was interrupted.".to_string())?;
+
+    let actual_sha256 = sha256_hex(&bytes);
+    if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+        return Err(
+            "The downloaded Rust toolchain installer failed its SHA-256 checksum check and was not run."
+                .to_string(),
+        );
+    }
+
     atomic_write(&init_path, &bytes)?;
 
     #[cfg(unix)]
@@ -622,6 +982,9 @@ pub async fn install_private_toolchain(
     ])
     .env("RUSTUP_HOME", &rustup_home)
     .env("CARGO_HOME", &cargo_home)
+    .env_remove("RUSTUP_TOOLCHAIN")
+    .env_remove("RUSTC")
+    .env_remove("CARGO")
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .kill_on_drop(true);
@@ -641,14 +1004,33 @@ pub async fn install_private_toolchain(
     Ok(detect_toolchain(data_dir))
 }
 
-fn host_rustup_triple() -> Option<&'static str> {
+/// Pinned `rustup` 1.29.4 host triples and their official SHA-256 digests from static.rust-lang.org.
+pub fn host_rustup_spec() -> Option<(&'static str, &'static str)> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => Some("x86_64-unknown-linux-gnu"),
-        ("linux", "aarch64") => Some("aarch64-unknown-linux-gnu"),
-        ("macos", "aarch64") => Some("aarch64-apple-darwin"),
-        ("macos", "x86_64") => Some("x86_64-apple-darwin"),
-        ("windows", "x86_64") => Some("x86_64-pc-windows-msvc"),
-        ("windows", "aarch64") => Some("aarch64-pc-windows-msvc"),
+        ("linux", "x86_64") => Some((
+            "x86_64-unknown-linux-gnu",
+            "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13",
+        )),
+        ("linux", "aarch64") => Some((
+            "aarch64-unknown-linux-gnu",
+            "62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125",
+        )),
+        ("macos", "aarch64") => Some((
+            "aarch64-apple-darwin",
+            "217d1f3386b158fa54c14e234bf59b060abfb955d511e2603e94ace0467796f8",
+        )),
+        ("macos", "x86_64") => Some((
+            "x86_64-apple-darwin",
+            "f97e49b1b02ec47930267463c8f1167971e1cef8b664ef98eabb891cdd420d40",
+        )),
+        ("windows", "x86_64") => Some((
+            "x86_64-pc-windows-msvc",
+            "0dc87b5146cae6cc2f7dd73ba0c44d5937cdbb50b3937d6a5bb3b9a8f303876b",
+        )),
+        ("windows", "aarch64") => Some((
+            "aarch64-pc-windows-msvc",
+            "0d1c9c7694cc96d5d578fbc014b0dad3ee9672759a8647e2db36198ba9fa8297",
+        )),
         _ => None,
     }
 }
@@ -662,9 +1044,10 @@ pub async fn run_core_build(
     cancel: CancellationToken,
 ) -> Result<CoreBuildArtifact, String> {
     let tc = detect_toolchain(data_dir);
+    let caps = detect_build_capabilities(data_dir);
     if !tc.available {
         return Err(
-            "No Rust compiler was found on this computer. Open Keeper -> Core to install a private toolchain."
+            "No Rust compiler was found on this computer. Normal wishes still work, and you can download a private Rust toolchain (~200 MB) in Keeper -> Core for simulation engine rebuilds."
                 .to_string(),
         );
     }
@@ -675,6 +1058,10 @@ pub async fn run_core_build(
             "The Rust toolchain is missing the WebAssembly target (wasm32-unknown-unknown). Open Keeper -> Core to install a private toolchain."
                 .to_string(),
         );
+    }
+
+    if kind == CoreBuildKind::Kernel && !caps.can_build_kernel {
+        return Err(caps.player_summary);
     }
 
     let staging = cores_dir(data_dir).join(format!("build-{}", random_hex(5)));
@@ -887,8 +1274,19 @@ async fn run_cargo(
         .kill_on_drop(true);
     if tc.source == "private" {
         let root = data_dir.join("toolchain");
-        cmd.env("RUSTUP_HOME", root.join("rustup"));
-        cmd.env("CARGO_HOME", root.join("cargo"));
+        let bin_dir = root.join("cargo").join("bin");
+        let mut paths = vec![bin_dir];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+        cmd.env("RUSTUP_HOME", root.join("rustup"))
+            .env("CARGO_HOME", root.join("cargo"))
+            .env("RUSTUP_TOOLCHAIN", RUST_TOOLCHAIN_VERSION)
+            .env_remove("RUSTC")
+            .env_remove("CARGO");
     }
 
     let output = tokio::select! {
