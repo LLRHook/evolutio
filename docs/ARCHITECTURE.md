@@ -62,6 +62,19 @@ Writes survive a crash or a full disk at any point: write to a temporary file, f
 
 A save belongs to the version that made it. Every save names its life, saves from candidates are refused, only ids of known lives are accepted, and the previous save is kept. Saves may be up to 64 MiB.
 
+#### A world is never lost
+
+Minds write the code that saves and loads, and they will get it wrong. So the promise is kept in layers, and no single mistake can end a world.
+
+- **Loading tells the truth.** `evo.load()` gives `null` only when no save exists. If a save exists but cannot be fetched, it throws. `evo.load({ which: "previous" })` gives the one before.
+- **A game never starts a new world while a save exists.** If the latest save does not open, it tries the previous one. If that fails too, it stops, says so in one sentence, and saves nothing. The bridge refuses `evo.save` until `evo.load()` has succeeded or returned `null`, and after the game calls `evo.cannotOpen(reason)`, which also makes a trial fail.
+- **There is one save, with room for extras.** `evo.onSave` takes one handler; a second one is an error that a trial catches. Anything a rule or a score wants to remember goes through `evo.keep(name, value)` and `evo.kept(name)`: small JSON values, 256 KiB together, stored inside the same save and carried to the next version. Older saves without extras still open.
+- **A birth waits for its save.** The running game answers a save request with the save, with "nothing to save", or with a failure. On failure, or after 10 seconds of silence, the birth is held: status `phase: "save-held"` with a plain reason. The player chooses `POST /api/birth {"action":"retry"}` or `{"action":"proceed"}`. The new version never opens on an older world without that choice.
+- **The kernel keeps earlier moments.** Besides `latest` and `previous`, it keeps the save from each birth, and spaced checkpoints (about ten minutes, an hour, a day and a week old). Recovery in the keeper lists them with their age and can bring one back; the moment being replaced is kept as well. Old ones make room for new ones within a fixed size.
+- **One window plays.** If a second window opens the same game, only one runs and saves. The other says so and offers to take over.
+
+The frame learns from the kernel, not from the game, whether this is first light: `/api/status` has `fresh`, true only while there is one life and no save. A game that never says anything to the frame still gets the resting coil. A wish made with no mind connected is held by the kernel (`GET`, `PUT`, `DELETE /api/held-wish`), since the native window keeps no browser storage.
+
 `genome/` is never written over while it holds something unrecorded. Whatever is there is first kept as a version (`fate: kept` when it did not pass its trial).
 
 Hand edits: a watcher on `genome/` waits 400 ms after the last change, tries the result exactly as for a wish, then records it with `by: hand`. If it fails, the files are left as the person wrote them, the running game does not change, and the reason is shown. Changes made while the game was closed are found at start. If the current life moved during a hand trial, the edit is applied on top of the new life and tried again. Dotfiles, editor backups and system files are ignored.
@@ -72,9 +85,9 @@ Hand edits: a watcher on `genome/` waits 400 ms after the last change, tries the
 2. The kernel makes a candidate per litter member in `nursery/` from the current life. Litter members grow at the same time; their trials take turns.
 3. It builds the prompt from `mind/*.md`, `memory/player.md`, the file list, laws, world summary, recent lineage and the wish, and calls the mind.
 4. It reads the reply as a stream, carries out the actions in order, and answers with their results as the next message. If any action in a reply failed, a `<done>` or `<try/>` in the same reply is ignored and the results go back. This repeats until `<done>`, a limit, or stop.
-5. **Trial.** On `<try/>` and always at `<done>`, the frame loads the candidate in an off-screen iframe at `/at/<candidate>/game/`, with a copy of the current save. The probe reports errors, promise rejections, console errors, anything that failed to load, frames drawn, whether anything is visible, page visibility, and a portrait. A candidate lives if it stays free of errors and shows something for 3 seconds. Failures go back to the mind, at most 4 times. If the window is hidden, the trial waits and the player is told; that is not a failure. A trial that stops the page is a stuck page (above): the wish fails and the mind is not asked again.
+5. **Trial.** On `<try/>` and always at `<done>`, the frame loads the candidate in an off-screen iframe at `/at/<candidate>/game/`, with a copy of the current save. The probe reports errors, promise rejections, console errors, anything that failed to load, frames drawn, whether anything is visible, page visibility, and a portrait. A candidate lives if it shows its first picture within a generous limit, however slow the computer, and then stays free of errors for 3 seconds. Failures go back to the mind, at most 4 times. If the window is hidden, the trial waits and the player is told; that is not a failure. A trial that stops the page is a stuck page (above): the wish fails and the mind is not asked again.
    A candidate that changed `frame/` or `bridge/` also has its frame tried in the same way.
-6. **Birth.** The candidate becomes a life, `current` moves, the running game is asked to save, and the new version loads that save. For a litter, birth waits for the player's choice.
+6. **Birth.** The candidate becomes a life and `current` moves, but first the running game is asked to save, and the birth waits for that save (see "A world is never lost"). The new version loads it. For a litter, birth waits for the player's choice.
 7. After a birth that touched `frame/` or `bridge/`, the frame must report itself alive within 8 seconds, or the kernel returns to the previous life, reloads the window itself, and says so. The unproven version and the one before it are written to disk, so this also holds after a restart.
 
 If no frame is connected, the trial is impossible. The wish fails with a clear message. Never skip a trial silently.
@@ -147,6 +160,9 @@ GET  /api/lives                  [life without tree]
 POST /api/return                 {life}
 GET  /api/portrait/<life>
 GET  /api/save                   latest save for the current life, or its nearest ancestor (bytes)
+GET  /api/save?which=previous    the save before it
+POST /api/birth                  {action: retry|proceed} while a birth is held
+GET/PUT/DELETE /api/held-wish    a wish waiting for a mind
 PUT  /api/save?life=<id>         bytes
 POST /api/ask                    {system?, prompt} -> streamed text (in-game use of the mind)
 POST /api/keeper                 {page: "minds"|"limits"|"recovery"|"seeds"|"core"}
@@ -162,7 +178,8 @@ events: status, say, action, trial, litter, born, stillborn, ask, failed, return
 
 ```js
 evo.wish(text, {litter})      evo.on(event, fn)          evo.lives()   evo.goTo(life)
-evo.save(bytesOrJson)         evo.load()                 evo.onSave(fn)   // called before a birth
+evo.save(bytesOrJson)         evo.load()                 evo.onSave(fn)   // called before a birth; one handler only
+evo.keep(name, value)        evo.kept(name)             evo.cannotOpen(reason)
 evo.ask(prompt, {system})     // async iterator of text, for games that want to talk to the mind
 evo.suggest([wishes])         // the game offers wishes. The coil stirs
 evo.filter({field, specimen}) // tells the frame which colours to wear
