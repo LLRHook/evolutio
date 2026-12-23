@@ -20,6 +20,9 @@ pub const MAX_GENOME_FILE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_WORLD_BIN_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 pub const MAX_PORTRAIT_BYTES: usize = 512 * 1024;
+pub const MAX_PATH_COMPONENT_BYTES: usize = 255;
+pub const MAX_PATH_DEPTH: usize = 32;
+pub const MAX_PATH_TOTAL_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +38,8 @@ pub struct SeedManifest {
     pub exported_at: String,
     #[serde(default)]
     pub includes_world: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_omitted_reason: Option<String>,
     #[serde(default)]
     pub includes_player_memory: bool,
     #[serde(default)]
@@ -65,6 +70,8 @@ pub struct SeedExportInfo {
     pub title: String,
     pub note: String,
     pub has_world_save: bool,
+    pub world_size_bytes: usize,
+    pub world_too_large_for_export: bool,
     pub has_player_memory: bool,
     pub core_changed_files: Vec<String>,
 }
@@ -81,6 +88,8 @@ pub struct SeedInspection {
     pub includes_player_memory: bool,
     pub includes_core_changes: bool,
     pub core_changed_files: Vec<String>,
+    pub includes_mind_guides: bool,
+    pub mind_guide_files: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,16 +108,21 @@ pub struct GrowSeedResult {
     pub includes_world: bool,
     pub core_code_included: bool,
     pub core_code_stripped: bool,
+    pub mind_guides_included: bool,
+    pub mind_guides_stripped: bool,
     pub restart_core: bool,
 }
 
 pub fn current_export_info(store: &Store) -> SeedExportInfo {
     let life = store.current_life();
-    let has_world_save = store
+    let world_size_bytes = store
         .load_world_state(&life.id)
         .ok()
         .flatten()
-        .is_some_and(|b| !b.is_empty());
+        .map(|b| b.len())
+        .unwrap_or(0);
+    let has_world_save = world_size_bytes > 0;
+    let world_too_large_for_export = world_size_bytes > MAX_WORLD_BIN_BYTES;
     let has_player_memory = life
         .tree
         .get("memory/player.md")
@@ -121,6 +135,8 @@ pub fn current_export_info(store: &Store) -> SeedExportInfo {
         title: life.title.clone(),
         note: life.note.clone(),
         has_world_save,
+        world_size_bytes,
+        world_too_large_for_export,
         has_player_memory,
         core_changed_files,
     }
@@ -158,11 +174,22 @@ pub fn export_current_seed(
     let core_changed_files = diff_changed_core_files(store, &life.tree, &embedded);
     let core_changed_set: BTreeSet<&str> = core_changed_files.iter().map(String::as_str).collect();
 
+    let mut world_omitted_reason: Option<String> = None;
     let world_bytes = if opts.include_world {
-        store
+        match store
             .load_world_state(&life.id)
             .map_err(|e| e.to_string())?
-            .filter(|b| !b.is_empty() && b.len() <= MAX_WORLD_BIN_BYTES)
+        {
+            Some(b) if b.len() > MAX_WORLD_BIN_BYTES => {
+                let mb = b.len() / (1024 * 1024);
+                world_omitted_reason = Some(format!(
+                    "The living world save ({mb} MiB) was left out because seeds can include worlds up to 32 MiB."
+                ));
+                None
+            }
+            Some(b) if !b.is_empty() => Some(b),
+            _ => None,
+        }
     } else {
         None
     };
@@ -218,6 +245,7 @@ pub fn export_current_seed(
         note,
         exported_at: now_iso8601(),
         includes_world: world_bytes.is_some(),
+        world_omitted_reason,
         includes_player_memory,
         includes_core_changes: !core_changed_files.is_empty(),
         core_changed_files,
@@ -319,6 +347,7 @@ pub fn parse_untrusted_seed(compressed: &[u8]) -> Result<ParsedSeed, String> {
         .map_err(|_| "This file is not a valid .evolutio seed archive.".to_string())?;
 
     let mut seen_paths = BTreeSet::new();
+    let mut seen_lower_paths = BTreeSet::new();
     let mut entry_count = 0usize;
     let mut total_uncompressed = 0usize;
     let mut manifest_raw: Option<Vec<u8>> = None;
@@ -366,6 +395,28 @@ pub fn parse_untrusted_seed(compressed: &[u8]) -> Result<ParsedSeed, String> {
             let clean = raw_path.trim_start_matches("./").to_string();
             if clean.is_empty() || !seen_paths.insert(clean.clone()) {
                 return Err(format!("Duplicate or empty path in seed: {raw_path}"));
+            }
+            if !seen_lower_paths.insert(clean.to_ascii_lowercase()) {
+                return Err(format!(
+                    "Paths differing only by letter case are not allowed in seeds: {raw_path}"
+                ));
+            }
+            if clean.len() > MAX_PATH_TOTAL_BYTES {
+                return Err(
+                    "This seed contains a path that is too long and was refused.".to_string(),
+                );
+            }
+            let segs: Vec<&str> = clean.split('/').collect();
+            if segs.len() > MAX_PATH_DEPTH {
+                return Err(
+                    "This seed contains folders nested too deeply and was refused.".to_string(),
+                );
+            }
+            if segs.iter().any(|s| s.len() > MAX_PATH_COMPONENT_BYTES) {
+                return Err(
+                    "This seed contains a file or folder name longer than 255 bytes and was refused."
+                        .to_string(),
+                );
             }
             clean
         };
@@ -425,6 +476,21 @@ pub fn parse_untrusted_seed(compressed: &[u8]) -> Result<ParsedSeed, String> {
             if norm.split('/').any(is_ignored_worktree_name) {
                 return Err(format!("Hidden or backup path in seed refused: {norm}"));
             }
+            if let Some(first_seg) = norm.split('/').next() {
+                let lower = first_seg.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "core" | "game" | "frame" | "bridge" | "engine" | "mind" | "memory"
+                ) && first_seg != lower
+                {
+                    return Err(format!(
+                        "Case-colliding folder name in seed refused: {norm}"
+                    ));
+                }
+            }
+            if genome_files.contains_key(&norm) {
+                return Err(format!("Duplicate path in seed: {norm}"));
+            }
             genome_files.insert(norm, buf);
         }
     }
@@ -432,6 +498,11 @@ pub fn parse_untrusted_seed(compressed: &[u8]) -> Result<ParsedSeed, String> {
     if genome_files.is_empty() {
         return Err("This seed contains no game files.".to_string());
     }
+
+    // Validate the whole archive BEFORE accepting it: refuse any file/folder prefix conflicts
+    // or case-insensitive collisions (both within the seed and against baseline embedded paths).
+    let embedded = embedded_initial_tree()?;
+    validate_seed_paths_conflict_free(&genome_files, &embedded)?;
 
     let manifest: Option<SeedManifest> = match manifest_raw {
         Some(raw) => Some(
@@ -449,15 +520,18 @@ pub fn parse_untrusted_seed(compressed: &[u8]) -> Result<ParsedSeed, String> {
         ));
     }
 
-    // Independently check for any foreign `core/` files against the built-in embedded tree.
-    let embedded = embedded_initial_tree()?;
+    // Independently check for any foreign `core/` or `mind/` files against the built-in embedded tree.
     let mut core_changed_files = Vec::new();
+    let mut mind_guide_files = Vec::new();
     for (path, bytes) in &genome_files {
         if path.starts_with("core/") && embedded.get(path) != Some(bytes) {
             core_changed_files.push(path.clone());
+        } else if path.starts_with("mind/") && embedded.get(path) != Some(bytes) {
+            mind_guide_files.push(path.clone());
         }
     }
     core_changed_files.sort();
+    mind_guide_files.sort();
 
     let title = manifest
         .as_ref()
@@ -491,6 +565,8 @@ pub fn parse_untrusted_seed(compressed: &[u8]) -> Result<ParsedSeed, String> {
         includes_player_memory,
         includes_core_changes: !core_changed_files.is_empty(),
         core_changed_files,
+        includes_mind_guides: !mind_guide_files.is_empty(),
+        mind_guide_files,
     };
 
     Ok(ParsedSeed {
@@ -501,23 +577,85 @@ pub fn parse_untrusted_seed(compressed: &[u8]) -> Result<ParsedSeed, String> {
     })
 }
 
+fn validate_seed_paths_conflict_free(
+    seed_files: &BTreeMap<String, Vec<u8>>,
+    embedded: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), String> {
+    let mut all_paths: BTreeMap<String, String> = BTreeMap::new();
+    for k in embedded.keys() {
+        if k.starts_with("core/")
+            || k.starts_with("bridge/")
+            || k.starts_with("frame/")
+            || k.starts_with("engine/")
+            || k.starts_with("mind/")
+            || k == "memory/player.md"
+        {
+            all_paths.insert(k.to_ascii_lowercase(), k.clone());
+        }
+    }
+    let mut seed_lower = BTreeSet::new();
+    for k in seed_files.keys() {
+        let lower = k.to_ascii_lowercase();
+        if !seed_lower.insert(lower.clone()) {
+            return Err(format!(
+                "Paths differing only by letter case are not allowed in seeds: {k}"
+            ));
+        }
+        if let Some(existing) = all_paths.get(&lower)
+            && existing != k
+        {
+            return Err(format!(
+                "Path {k} collides with {existing} when letter case is ignored."
+            ));
+        }
+        all_paths.insert(lower, k.clone());
+    }
+
+    let mut dir_prefixes = BTreeSet::new();
+    for lower_path in all_paths.keys() {
+        let mut cursor = lower_path.as_str();
+        while let Some((dir, _)) = cursor.rsplit_once('/') {
+            dir_prefixes.insert(dir.to_string());
+            cursor = dir;
+        }
+    }
+    for (lower_path, orig) in &all_paths {
+        if dir_prefixes.contains(lower_path) {
+            return Err(format!(
+                "Seed has both a file and a folder named \"{orig}\" and was refused."
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Grows an untrusted seed into a brand-new lineage tree (`parent: None`, `by: "seed"`),
 /// leaving the player's own game, lives, and saves completely untouched.
-/// Foreign `core/` changes are stripped unless `allow_core_code` is explicitly true, and
-/// core code is NEVER compiled or executed automatically on import.
+/// Foreign `core/` changes are stripped unless `allow_core_code` is explicitly true,
+/// foreign `mind/` guides are stripped unless `allow_mind_guides` is explicitly true,
+/// stranger `memory/player.md` is NEVER used, and core code is NEVER compiled on import.
 pub fn grow_seed_into_store(
     store: &mut Store,
     parsed: ParsedSeed,
     allow_core_code: bool,
 ) -> Result<GrowSeedResult, String> {
+    grow_seed_into_store_with_options(store, parsed, allow_core_code, false)
+}
+
+pub fn grow_seed_into_store_with_options(
+    store: &mut Store,
+    parsed: ParsedSeed,
+    allow_core_code: bool,
+    allow_mind_guides: bool,
+) -> Result<GrowSeedResult, String> {
     let embedded = embedded_initial_tree()?;
+    validate_seed_paths_conflict_free(&parsed.genome_files, &embedded)?;
 
     // Start from the safe embedded core & baseline files, then overlay the seed's game files.
-    // Never carry over the current player's personal files or saves into the new seed tree.
+    // Never carry over the current player's personal files or saves into the new seed tree,
+    // and NEVER use a stranger's `memory/player.md`.
     let mut merged_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for (rel, bytes) in embedded {
-        // Keep core/, bridge/, frame/, engine/, mind/, and blank default memory/player.md
-        // as safe defaults if the seed omitted unchanged files.
         if rel.starts_with("core/")
             || rel.starts_with("bridge/")
             || rel.starts_with("frame/")
@@ -530,8 +668,16 @@ pub fn grow_seed_into_store(
     }
 
     let has_foreign_core = parsed.inspection.includes_core_changes;
+    let has_foreign_mind = parsed.inspection.includes_mind_guides;
     for (rel, bytes) in parsed.genome_files {
+        if rel == "memory/player.md" {
+            // Stranger's memory/player.md is never used (Finding 21).
+            continue;
+        }
         if rel.starts_with("core/") && !allow_core_code {
+            continue;
+        }
+        if rel.starts_with("mind/") && !allow_mind_guides {
             continue;
         }
         merged_bytes.insert(rel, bytes);
@@ -544,6 +690,26 @@ pub fn grow_seed_into_store(
         tree.insert(norm, sha);
     }
 
+    // Finding 3: Write files into `genome/` BEFORE recording the version in `lives.jsonl`.
+    // Preserve any unrecorded player hand edits first, suppress the watcher, and if ANY step
+    // fails, restore the previous version's files before returning so the watcher never sees
+    // half-written seed files.
+    let prev_life_id = store.current_life_id().to_string();
+    store.suppress_watch_for_ms(5000);
+    if !prev_life_id.is_empty() {
+        let _ = store.preserve_unrecorded_genome_edits();
+    }
+
+    let genome_dir = store.genome_dir();
+    store.write_switching_marker(&prev_life_id, false);
+    if let Err(e) = store.materialize_tree_to_dir(&tree, &genome_dir) {
+        let _ = store.materialize_life(&prev_life_id);
+        store.clear_switching_marker();
+        store.suppress_watch_for_ms(5000);
+        return Err(e);
+    }
+
+    let core_modified = crate::core_rebuild::tree_differs_from_builtin_core(&tree);
     let new_life_id = format!("life-{}", random_hex(6));
     let life = Life {
         id: new_life_id.clone(),
@@ -556,21 +722,38 @@ pub fn grow_seed_into_store(
         tree: tree.clone(),
         fate: Fate::Born,
         litter: None,
-        core_modified: false,
+        core_modified,
         custom_core_id: None,
     };
 
-    store.append_life(life.clone())?;
+    if let Err(e) = store.append_life(life.clone()) {
+        let _ = store.materialize_life(&prev_life_id);
+        store.clear_switching_marker();
+        store.suppress_watch_for_ms(5000);
+        return Err(e);
+    }
 
-    if let Some(world_bytes) = parsed.world_bin {
-        store.save_world_state(&new_life_id, &world_bytes)?;
+    if let Some(world_bytes) = parsed.world_bin
+        && let Err(e) = store.save_world_state(&new_life_id, &world_bytes)
+    {
+        let _ = store.materialize_life(&prev_life_id);
+        store.clear_switching_marker();
+        store.suppress_watch_for_ms(5000);
+        return Err(e);
     }
     if let Some((portrait_bytes, ext)) = parsed.portrait {
         let _ = store.save_portrait(&new_life_id, &portrait_bytes, ext);
     }
 
     store.clear_pending_watchdog();
-    store.set_current_life(&new_life_id, true)?;
+    if let Err(e) = store.set_current_life(&new_life_id, false) {
+        let _ = store.materialize_life(&prev_life_id);
+        store.clear_switching_marker();
+        store.suppress_watch_for_ms(5000);
+        return Err(e);
+    }
+    store.clear_switching_marker();
+    store.suppress_watch_for_ms(2000);
 
     // Never compile or execute foreign core code on import; ensure built-in core runs if
     // the player was previously running a rebuilt core for a different tree.
@@ -582,6 +765,8 @@ pub fn grow_seed_into_store(
         includes_world: parsed.inspection.includes_world,
         core_code_included: has_foreign_core && allow_core_code,
         core_code_stripped: has_foreign_core && !allow_core_code,
+        mind_guides_included: has_foreign_mind && allow_mind_guides,
+        mind_guides_stripped: has_foreign_mind && !allow_mind_guides,
         restart_core,
     })
 }

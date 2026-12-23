@@ -46,14 +46,17 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Json<serde_json::
         coord.active.clone()
     };
     let save_error = state.last_save_error();
+    let core_fallback_notice = state.startup_fallback_notice.lock().unwrap().clone();
     Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "life": life,
         "fresh": fresh,
         "frameGeneration": state.frame_generation(),
+        "saveEpoch": state.save_epoch(),
         "mind": mind,
         "wish": wish,
         "saveError": save_error,
+        "coreFallbackNotice": core_fallback_notice,
         "limits": limits,
         "mode": state.mode,
     }))
@@ -372,6 +375,8 @@ pub struct SaveQuery {
     which: Option<String>,
     #[serde(default)]
     request: Option<String>,
+    #[serde(default)]
+    epoch: Option<u64>,
 }
 
 /// B14 + "A world is never lost":
@@ -393,6 +398,7 @@ pub async fn api_save_get(
                 .into_response();
         }
     };
+    let epoch = state.save_epoch();
     let res = {
         let store = state.store.lock().unwrap();
         let target = match q.life {
@@ -404,19 +410,30 @@ pub async fn api_save_get(
         };
         store.load_world_state_which(&target, which)
     };
+    let epoch_header = (
+        header::HeaderName::from_static("x-evolutio-save-epoch"),
+        HeaderValue::from_str(&epoch.to_string()).unwrap_or_else(|_| HeaderValue::from_static("1")),
+    );
     match res {
-        Ok(Some(bytes)) => (
-            [
-                (
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/octet-stream"),
-                ),
-                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Ok(None) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Some(bytes)) => {
+            state.note_save_epoch_loaded(epoch);
+            (
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/octet-stream"),
+                    ),
+                    (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                    epoch_header,
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Ok(None) => {
+            state.note_save_epoch_loaded(epoch);
+            ([epoch_header], StatusCode::NO_CONTENT).into_response()
+        }
         Err(SaveLoadError::InvalidLife) => {
             (StatusCode::BAD_REQUEST, "Unknown life id.").into_response()
         }
@@ -431,8 +448,10 @@ pub async fn api_save_get(
     }
 }
 
-/// B6 + S5 + "A world is never lost":
+/// B6 + S5 + Finding 8 + "A world is never lost":
 /// Every save names its life (`?life=<id>`), saves from candidates are refused,
+/// stale saves from an outgoing page after a restored moment (epoch mismatch) are refused
+/// with `409 Conflict` so a restored world is never overwritten,
 /// disk errors return a plain player-facing sentence with zero paths and update `/api/status`
 /// `saveError`, and birth save requests receive the real success or failure result.
 pub async fn api_save_put(
@@ -459,6 +478,21 @@ pub async fn api_save_put(
         )
             .into_response();
     };
+
+    // Finding 8: Refuse stale saves from an outgoing page after a moment restore or switch.
+    let current_epoch = state.save_epoch();
+    let loaded_epoch = state.save_epoch_loaded.load(Ordering::SeqCst);
+    let is_stale_epoch = match q.epoch {
+        Some(e) => e != current_epoch,
+        None => current_epoch > 1 && loaded_epoch < current_epoch,
+    };
+    if is_stale_epoch {
+        return (
+            StatusCode::CONFLICT,
+            "Ignored stale save from an outgoing world.",
+        )
+            .into_response();
+    }
 
     if body.len() > 64 * 1024 * 1024 {
         let msg = "Your world save is larger than the 64 MiB limit.".to_string();
@@ -671,7 +705,7 @@ pub async fn api_ask(State(state): State<Arc<AppState>>, Json(body): Json<AskBod
             .into_response();
     };
 
-    let (chunk_tx, chunk_rx) = mpsc::channel::<String>(32);
+    let (chunk_tx, mut chunk_rx) = mpsc::channel::<Result<String, String>>(32);
     let client = state.http_client.clone();
     let reply_timeout = Duration::from_secs(limits.command_timeout_secs.max(5));
     let mut sl = state.mind_limits;
@@ -685,20 +719,68 @@ pub async fn api_ask(State(state): State<Arc<AppState>>, Json(body): Json<AskBod
         }],
     };
     tokio::spawn(async move {
-        let _ = stream_mind_with_limits(
+        let (text_tx, mut text_rx) = mpsc::channel::<String>(32);
+        let fwd_tx = chunk_tx.clone();
+        let fwd = tokio::spawn(async move {
+            while let Some(chunk) = text_rx.recv().await {
+                if fwd_tx.send(Ok(chunk)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let res = stream_mind_with_limits(
             &client,
             &cfg,
             api_key.as_deref(),
             &req,
             sl,
             CancellationToken::new(),
-            chunk_tx,
+            text_tx,
         )
         .await;
+        let _ = fwd.await;
+        if let Err(err) = res {
+            let _ = chunk_tx.send(Err(err)).await;
+        }
     });
 
-    let stream = ReceiverStream::new(chunk_rx);
-    let byte_stream = tokio_stream::StreamExt::map(stream, Ok::<String, Infallible>);
+    // Wait for the first chunk or an immediate error so /api/ask surfaces mind errors honestly
+    // instead of returning an empty 200 OK.
+    let first_chunk = match chunk_rx.recv().await {
+        Some(Err(err)) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({"error": err})),
+            )
+                .into_response();
+        }
+        Some(Ok(chunk)) => Some(chunk),
+        None => None,
+    };
+
+    let (out_tx, out_rx) = mpsc::channel::<Result<String, Infallible>>(32);
+    tokio::spawn(async move {
+        if let Some(first) = first_chunk
+            && out_tx.send(Ok(first)).await.is_err()
+        {
+            return;
+        }
+        while let Some(item) = chunk_rx.recv().await {
+            match item {
+                Ok(text) => {
+                    if out_tx.send(Ok(text)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!("Mid-stream /api/ask error: {err}");
+                    break;
+                }
+            }
+        }
+    });
+
+    let byte_stream = ReceiverStream::new(out_rx);
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")

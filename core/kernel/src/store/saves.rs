@@ -66,6 +66,7 @@ impl Store {
             && cur.custom_core_id.is_none()
             && let Ok(embedded) = crate::embed::embedded_initial_tree()
         {
+            let _ = fs::remove_dir_all(dir.join("core"));
             for (rel, bytes) in embedded {
                 if rel.starts_with("core/")
                     && let Ok(dest) = resolve_under_root_no_symlinks(&dir, &rel)
@@ -453,16 +454,26 @@ impl Store {
             }
         });
 
-        // Step 2: Enforce fixed total size budget and count cap by dropping the oldest moments first
-        // (always keeping at least the newest moment if it fits or is the only one).
+        // Step 2: Enforce fixed total size budget and count cap.
+        // Drop oldest surplus "birth" moments first (then oldest "replaced" moments) so frequent
+        // births never push out the day-old and week-old checkpoints (Finding 13).
         let mut total_bytes: u64 = moments.iter().map(|m| m.size_bytes).sum();
         while moments.len() > 1
             && (total_bytes > self.moments_max_bytes || moments.len() > MAX_MOMENTS_COUNT)
         {
-            if let Some(oldest) = moments.pop() {
-                total_bytes = total_bytes.saturating_sub(oldest.size_bytes);
-                removed_ids.push(oldest.id);
+            let birth_count = moments.iter().filter(|m| m.kind == "birth").count();
+            let evict_idx = if birth_count > 1 {
+                moments.iter().rposition(|m| m.kind == "birth")
+            } else {
+                None
             }
+            .or_else(|| moments.iter().rposition(|m| m.kind == "birth"))
+            .or_else(|| moments.iter().rposition(|m| m.kind == "replaced"))
+            .unwrap_or(moments.len() - 1);
+
+            let evicted = moments.remove(evict_idx);
+            total_bytes = total_bytes.saturating_sub(evicted.size_bytes);
+            removed_ids.push(evicted.id);
         }
 
         let dir = self.moments_dir();

@@ -351,6 +351,16 @@ pub async fn page_seeds() -> Html<String> {
       <span>Keep these Rust core files in the new tree (still never compiled without your permission in Core)</span>
     </label>
   </div>
+  <div id="seed-mind-warning" class="feedback hidden">
+    <p><strong>This seed contains custom instructions for your AI mind:</strong></p>
+    <ul id="seed-mind-files"></ul>
+    <p>By default, Evolutio uses its own built-in guides so a shared seed cannot steer your AI unexpectedly.</p>
+    <label class="inline-check">
+      <input type="checkbox" id="seed-allow-mind-guides">
+      <span>Use this seed's custom AI instructions instead of Evolutio's built-in guides</span>
+    </label>
+  </div>
+  <p id="seed-memory-note" class="note hidden"></p>
   <div class="inline-actions" style="margin-top:0.85rem">
     <button type="button" id="seed-grow-btn" class="primary">Grow this seed as a new tree</button>
   </div>
@@ -364,6 +374,10 @@ pub async fn page_core() -> Html<String> {
         "Core",
         r#"<h1>Core rebuilds</h1>
 <p class="lead">Rebuilding the Rust simulation engine or kernel runs native code on your computer, so Evolutio always asks for your permission here first. The built-in core is never overwritten.</p>
+
+<section id="core-fallback-section" class="feedback hidden">
+  <p id="core-fallback-text"></p>
+</section>
 
 <section id="core-upgrade-section" class="guide-block hidden">
   <h2 style="margin-top:0">New release core available</h2>

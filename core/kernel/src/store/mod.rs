@@ -211,11 +211,30 @@ impl Store {
             };
             store.current = chosen.clone();
 
-            let genome_empty = fs::read_dir(store.genome_dir())
-                .map(|mut d| d.next().is_none())
-                .unwrap_or(true);
-            if genome_empty {
-                let _ = store.materialize_life(&chosen);
+            // Finding 19: If a previous process was killed mid-switch (e.g. SIGKILL while
+            // updating `genome/`), finish or restore the switch cleanly before the watcher starts.
+            if let Some(pending) = store.load_switching_marker() {
+                let target_life = if pending.commit_target
+                    && store.lives_by_id.contains_key(&pending.target_life)
+                {
+                    pending.target_life
+                } else {
+                    store.current.clone()
+                };
+                if store.materialize_life(&target_life).is_ok() {
+                    if target_life != store.current {
+                        let _ = atomic_write(&cur_path, target_life.as_bytes());
+                        store.current = target_life;
+                    }
+                    store.clear_switching_marker();
+                }
+            } else {
+                let genome_empty = fs::read_dir(store.genome_dir())
+                    .map(|mut d| d.next().is_none())
+                    .unwrap_or(true);
+                if genome_empty {
+                    let _ = store.materialize_life(&chosen);
+                }
             }
             store.record_store_meta_best_effort();
         }
@@ -438,10 +457,19 @@ impl Store {
             return Ok(None);
         }
         let parent_id = self.current.clone();
-        let (parent_core_mod, parent_custom_core) = {
+        let (parent_core_mod, parent_custom_core, parent_tree) = {
             let cur = self.current_life();
-            (cur.core_modified, cur.custom_core_id.clone())
+            (
+                cur.core_modified,
+                cur.custom_core_id.clone(),
+                cur.tree.clone(),
+            )
         };
+        let core_changed = changed_prefixes(&parent_tree, &live_tree)
+            .iter()
+            .any(|p| p.starts_with("core/"));
+        let kept_core_mod = (parent_core_mod || core_changed)
+            && crate::core_rebuild::tree_differs_from_builtin_core(&live_tree);
         let kept_id = format!("life-{}", random_hex(6));
         let kept = Life {
             id: kept_id.clone(),
@@ -454,7 +482,7 @@ impl Store {
             tree: live_tree,
             fate: Fate::Kept,
             litter: None,
-            core_modified: parent_core_mod,
+            core_modified: kept_core_mod,
             custom_core_id: parent_custom_core,
         };
         self.append_life(kept)?;
@@ -472,9 +500,29 @@ impl Store {
         !live_tree.is_empty() && live_tree != self.current_life().tree
     }
 
+    pub fn write_switching_marker(&self, target_life: &str, commit_target: bool) {
+        let marker = SwitchingMarker {
+            target_life: target_life.to_string(),
+            commit_target,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&marker) {
+            let _ = atomic_write(&self.root.join("switching.json"), &bytes);
+        }
+    }
+
+    fn load_switching_marker(&self) -> Option<SwitchingMarker> {
+        let raw = fs::read(self.root.join("switching.json")).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
+    pub fn clear_switching_marker(&self) {
+        let _ = fs::remove_file(self.root.join("switching.json"));
+    }
+
     /// Switches `current` to `life_id`.
     /// Files are materialized FIRST (after preserving any unrecorded hand edits as `Fate::Kept`)
     /// and `current` is written LAST so a failed write never moves `current`.
+    /// A `switching.json` marker ensures SIGKILL mid-switch is finished cleanly at next start.
     pub fn set_current_life(&mut self, life_id: &str, materialize: bool) -> Result<(), String> {
         if !self.lives_by_id.contains_key(life_id) {
             return Err(format!("unknown life: {life_id}"));
@@ -483,10 +531,21 @@ impl Store {
             if !self.current.is_empty() {
                 let _ = self.preserve_unrecorded_genome_edits();
             }
-            self.materialize_life(life_id)?;
+            self.write_switching_marker(life_id, true);
+            if let Err(e) = self.materialize_life(life_id) {
+                if !self.current.is_empty() {
+                    let cur = self.current.clone();
+                    let _ = self.materialize_life(&cur);
+                }
+                self.clear_switching_marker();
+                return Err(e);
+            }
         }
         atomic_write(&self.root.join("current"), life_id.as_bytes())?;
         self.current = life_id.to_string();
+        if materialize {
+            self.clear_switching_marker();
+        }
         Ok(())
     }
 
@@ -500,6 +559,12 @@ impl Store {
         self.suppress_watch_for_ms(1200);
         res
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SwitchingMarker {
+    target_life: String,
+    commit_target: bool,
 }
 
 fn acquire_folder_lock(root: &Path) -> Result<Option<File>, String> {

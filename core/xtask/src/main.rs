@@ -94,10 +94,77 @@ fn target_dir(root: &Path) -> PathBuf {
     root.join("target")
 }
 
+fn remapped_rustflags(root: &Path, tgt: &Path) -> String {
+    let mut flags: Vec<String> = Vec::new();
+    if let Ok(encoded) = env::var("CARGO_ENCODED_RUSTFLAGS")
+        && !encoded.is_empty()
+    {
+        flags.extend(encoded.split('\x1f').map(String::from));
+    } else if let Ok(raw) = env::var("RUSTFLAGS") {
+        flags.extend(raw.split_whitespace().map(String::from));
+    }
+
+    let mut pairs: Vec<(PathBuf, &'static str)> = Vec::new();
+    if let Ok(home) = env::var("HOME").or_else(|_| env::var("USERPROFILE"))
+        && !home.trim().is_empty()
+    {
+        pairs.push((PathBuf::from(home), "/user"));
+    }
+    if let Ok(ch) = env::var("CARGO_HOME")
+        && !ch.trim().is_empty()
+    {
+        pairs.push((PathBuf::from(ch), "/cargo"));
+    }
+    if let Ok(rh) = env::var("RUSTUP_HOME")
+        && !rh.trim().is_empty()
+    {
+        pairs.push((PathBuf::from(rh), "/rustup"));
+    }
+    let rustc_bin = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    if let Ok(out) = Command::new(&rustc_bin)
+        .args(["--print", "sysroot"])
+        .output()
+        && out.status.success()
+    {
+        let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !sysroot.is_empty() {
+            pairs.push((PathBuf::from(sysroot), "/rustc"));
+        }
+    }
+    pairs.push((tgt.to_path_buf(), "/target"));
+    pairs.push((root.to_path_buf(), "/evolutio"));
+
+    let mut seen = std::collections::BTreeSet::new();
+    for (p, alias) in pairs {
+        let mut variants = vec![p.clone()];
+        if let Ok(canon) = fs::canonicalize(&p)
+            && canon != p
+        {
+            variants.push(canon);
+        }
+        for v in variants {
+            let s = v.to_string_lossy().into_owned();
+            if s.is_empty() {
+                continue;
+            }
+            let arg = format!("--remap-path-prefix={s}={alias}");
+            if seen.insert(arg.clone()) {
+                flags.push(arg);
+            }
+        }
+    }
+
+    flags.join("\x1f")
+}
+
 fn build_wasm() -> Result<(), String> {
     let root = repo_root()?;
+    let tgt = target_dir(&root);
+    let encoded_flags = remapped_rustflags(&root, &tgt);
     let status = Command::new(cargo_bin())
         .current_dir(&root)
+        .env("CARGO_ENCODED_RUSTFLAGS", &encoded_flags)
+        .env_remove("RUSTFLAGS")
         .args([
             "build",
             "-p",
@@ -116,7 +183,7 @@ fn build_wasm() -> Result<(), String> {
         ));
     }
 
-    let wasm_src = target_dir(&root)
+    let wasm_src = tgt
         .join("wasm32-unknown-unknown")
         .join("release")
         .join("vita.wasm");
@@ -149,8 +216,13 @@ fn build_all(extra_args: &[String]) -> Result<(), String> {
     build_wasm()?;
 
     let root = repo_root()?;
+    let tgt = target_dir(&root);
+    let encoded_flags = remapped_rustflags(&root, &tgt);
     let mut cmd = Command::new(cargo_bin());
-    cmd.current_dir(&root).args(["build", "-p", "evolutio"]);
+    cmd.current_dir(&root)
+        .env("CARGO_ENCODED_RUSTFLAGS", &encoded_flags)
+        .env_remove("RUSTFLAGS")
+        .args(["build", "-p", "evolutio"]);
     if extra_args.is_empty() {
         cmd.arg("--release");
     } else {

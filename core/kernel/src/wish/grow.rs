@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
@@ -8,7 +9,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::core_rebuild::{
     CoreBuildArtifact, CoreBuildKind, PendingCoreBuild, PendingCoreBuildInfo,
-    classify_core_changes, detect_build_capabilities, plain_core_change_summary, run_core_build,
+    approval_baseline_core_tree, builtin_core_tree, classify_core_changes,
+    describe_core_permission_details, detect_build_capabilities, record_approved_core_tree,
+    run_core_build,
 };
 use crate::minds::{
     ChatMessage, MessageRole, MindError, MindEvent, MindRequest, StreamLimits, StreamOutcome,
@@ -382,16 +385,43 @@ pub(super) async fn grow_candidate(
                     }
                 }
                 ProtocolEvent::Build => {
-                    let (cand_tree, data_dir) = {
+                    let (cand_tree, data_dir, baseline_core, seed_core_files) = {
                         let store = state.store.lock().unwrap();
-                        (
-                            store
-                                .snapshot_dir_to_tree(&candidate_dir)
-                                .map_err(|e| GrowFailure::non_resumable(plain_disk_error(&e)))?,
-                            store.root().to_path_buf(),
-                        )
+                        let cand = store
+                            .snapshot_dir_to_tree(&candidate_dir)
+                            .map_err(|e| GrowFailure::non_resumable(plain_disk_error(&e)))?;
+                        let root = store.root().to_path_buf();
+                        let cur_life = store
+                            .get_life(&parent_id)
+                            .unwrap_or_else(|| store.current_life())
+                            .clone();
+                        let baseline = approval_baseline_core_tree(&root, &cur_life);
+                        // Walk to lineage root to detect any core files that originated from a shared seed.
+                        let mut cursor = Some(cur_life.id.clone());
+                        let mut seed_files = Vec::new();
+                        let mut hops = 0usize;
+                        while let Some(id) = cursor {
+                            if hops > 10_000 {
+                                break;
+                            }
+                            hops += 1;
+                            let Some(l) = store.get_life(&id) else {
+                                break;
+                            };
+                            if l.by == "seed" {
+                                let builtin = builtin_core_tree();
+                                for (k, sha) in &l.tree {
+                                    if k.starts_with("core/") && builtin.get(k) != Some(sha) {
+                                        seed_files.push(k.clone());
+                                    }
+                                }
+                                break;
+                            }
+                            cursor = l.parent.clone();
+                        }
+                        (cand, root, baseline, seed_files)
                     };
-                    match classify_core_changes(&parent_tree, &cand_tree) {
+                    match classify_core_changes(&baseline_core, &cand_tree) {
                         None => {
                             any_action_failed = true;
                             results.push(
@@ -407,12 +437,37 @@ pub(super) async fn grow_candidate(
                                     .push(format!("<build unavailable> {}", caps.player_summary));
                                 continue;
                             }
+
+                            // Finding 12: Queue concurrent core rebuild permission requests (e.g.
+                            // Three versions) so an unanswered request is never overwritten or
+                            // falsely treated as declined.
+                            struct WaitingGuard(Arc<AppState>);
+                            impl Drop for WaitingGuard {
+                                fn drop(&mut self) {
+                                    self.0.core_build_waiting.fetch_sub(1, Ordering::SeqCst);
+                                }
+                            }
+                            state.core_build_waiting.fetch_add(1, Ordering::SeqCst);
+                            let waiting_guard = WaitingGuard(state.clone());
+
+                            let gate_guard = tokio::select! {
+                                _ = cancel.cancelled() => {
+                                    return Err(GrowFailure::non_resumable("Stopped."));
+                                }
+                                g = state.core_build_gate.lock() => g,
+                            };
+
+                            let (summary, warnings) =
+                                describe_core_permission_details(kind, &files, &seed_core_files);
+                            let queued_count = state.core_build_waiting.load(Ordering::SeqCst);
                             let info = PendingCoreBuildInfo {
                                 id: format!("build-{}", random_hex(5)),
                                 wish: wish.id.clone(),
                                 kind,
-                                summary: plain_core_change_summary(kind, &files),
+                                summary,
                                 files: files.clone(),
+                                warnings,
+                                queued_count,
                             };
                             let (dec_tx, dec_rx) = oneshot::channel::<bool>();
                             {
@@ -446,15 +501,21 @@ pub(super) async fn grow_candidate(
                             let allowed = tokio::select! {
                                 _ = cancel.cancelled() => {
                                     let mut slot = state.pending_core_build.lock().await;
-                                    *slot = None;
+                                    if slot.as_ref().is_some_and(|p| p.info.id == info.id) {
+                                        *slot = None;
+                                    }
                                     return Err(GrowFailure::non_resumable("Stopped."));
                                 }
                                 res = dec_rx => res.unwrap_or(false),
                             };
                             {
                                 let mut slot = state.pending_core_build.lock().await;
-                                *slot = None;
+                                if slot.as_ref().is_some_and(|p| p.info.id == info.id) {
+                                    *slot = None;
+                                }
                             }
+                            drop(gate_guard);
+                            drop(waiting_guard);
                             if !allowed {
                                 any_action_failed = true;
                                 results.push(
@@ -483,12 +544,18 @@ pub(super) async fn grow_candidate(
                                 .await
                                 {
                                     Ok(CoreBuildArtifact::EngineOnly) => {
+                                        record_approved_core_tree(&data_dir, &cand_tree, None);
                                         results.push(
                                             "<build ok> Built the simulation engine (engine/vita.wasm). No restart needed — run <try/> or <done> to test it live."
                                                 .to_string(),
                                         );
                                     }
                                     Ok(CoreBuildArtifact::Kernel { core_id }) => {
+                                        record_approved_core_tree(
+                                            &data_dir,
+                                            &cand_tree,
+                                            Some(&core_id),
+                                        );
                                         built_core_id = Some(core_id);
                                         results.push(
                                             "<build ok> Rebuilt the core and passed --self-test. Finish with <done> to switch to it."
@@ -810,6 +877,20 @@ async fn run_round_with_network_retry(
         {
             Ok(res) => return Ok(res),
             Err(err) if err.retryable_network && attempt == 0 && !cancel.is_cancelled() => {
+                // Count the automatic network retry against the hourly mind-call limit.
+                let hourly_limit = {
+                    let store = state.store.lock().unwrap();
+                    store.load_limits().unwrap_or_default().mind_calls_per_hour
+                };
+                let retry_allowed = {
+                    let mut rl = state.rate_limits.lock().unwrap();
+                    rl.try_consume_mind_call(hourly_limit)
+                };
+                if !retry_allowed {
+                    return Err(format!(
+                        "Reached the hourly limit of {hourly_limit} mind calls. You can change this limit in Keeper -> Limits."
+                    ));
+                }
                 tracing::warn!(
                     wish = wish_id,
                     round,

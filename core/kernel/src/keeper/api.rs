@@ -21,7 +21,7 @@ use crate::minds::{
 };
 use crate::security::random_hex;
 use crate::seeds::{
-    ExportSeedOptions, current_export_info, export_current_seed, grow_seed_into_store,
+    ExportSeedOptions, current_export_info, export_current_seed, grow_seed_into_store_with_options,
     parse_untrusted_seed,
 };
 use crate::store::{Limits, MindConfig, MindKind};
@@ -638,18 +638,21 @@ pub async fn api_recovery_restore_moment(
     };
     match res {
         Ok((cur_life, restored, replaced)) => {
+            let new_epoch = state.bump_save_epoch();
             state.set_save_error(None);
             state.emit(
                 "returned",
                 serde_json::json!({
                     "life": cur_life,
-                    "reloadFrame": false
+                    "reloadFrame": false,
+                    "saveEpoch": new_epoch
                 }),
             );
             Json(serde_json::json!({
                 "ok": true,
                 "moment": restored.id,
                 "replacedMoment": replaced.map(|m| m.id),
+                "saveEpoch": new_epoch,
             }))
             .into_response()
         }
@@ -671,14 +674,25 @@ pub async fn api_core_status(State(state): State<Arc<AppState>>) -> Json<serde_j
     let capabilities = detect_build_capabilities(&data_dir);
     let pending = {
         let slot = state.pending_core_build.lock().await;
-        slot.as_ref().map(|p| p.info.clone())
+        slot.as_ref().map(|p| {
+            let mut info = p.info.clone();
+            info.queued_count = state.core_build_waiting.load(Ordering::SeqCst).max(1);
+            info
+        })
     };
+    let fallback_notice = state
+        .startup_fallback_notice
+        .lock()
+        .unwrap()
+        .clone()
+        .or(core_state.fallback_notice);
     Json(serde_json::json!({
         "activeCore": core_state.active,
         "previousCore": core_state.previous,
         "unproven": core_state.unproven,
         "failures": core_state.failures,
         "upgradeNotice": core_state.upgrade_notice,
+        "fallbackNotice": fallback_notice,
         "toolchain": toolchain,
         "capabilities": capabilities,
         "pendingBuild": pending
@@ -785,7 +799,7 @@ pub async fn api_seeds_export(
         export_current_seed(&store, &opts)
     };
     match res {
-        Ok((bytes, filename, _manifest)) => {
+        Ok((bytes, filename, manifest)) => {
             let disp = format!("attachment; filename=\"{filename}\"");
             let mut resp = (
                 [
@@ -804,6 +818,14 @@ pub async fn api_seeds_export(
             if let Ok(hv) = HeaderValue::from_str(&filename) {
                 resp.headers_mut().insert(
                     header::HeaderName::from_static("x-evolutio-seed-filename"),
+                    hv,
+                );
+            }
+            if let Some(reason) = manifest.world_omitted_reason
+                && let Ok(hv) = HeaderValue::from_str(&reason)
+            {
+                resp.headers_mut().insert(
+                    header::HeaderName::from_static("x-evolutio-seed-world-omitted"),
                     hv,
                 );
             }
@@ -832,6 +854,8 @@ pub async fn api_seeds_inspect(body: axum::body::Bytes) -> Response {
 pub struct GrowSeedQuery {
     #[serde(default, rename = "allowCoreCode")]
     allow_core_code: bool,
+    #[serde(default, rename = "allowMindGuides")]
+    allow_mind_guides: bool,
 }
 
 pub async fn api_seeds_grow(
@@ -852,7 +876,12 @@ pub async fn api_seeds_grow(
 
     let res = {
         let mut store = state.store.lock().unwrap();
-        grow_seed_into_store(&mut store, parsed, q.allow_core_code)
+        grow_seed_into_store_with_options(
+            &mut store,
+            parsed,
+            q.allow_core_code,
+            q.allow_mind_guides,
+        )
     };
     match res {
         Ok(grown) => {
@@ -861,6 +890,7 @@ pub async fn api_seeds_grow(
                 coord.last_failed_attempt = None;
             }
             state.set_save_error(None);
+            state.bump_save_epoch();
             state.bump_frame_generation();
             state.emit(
                 "returned",

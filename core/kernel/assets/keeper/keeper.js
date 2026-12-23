@@ -1211,6 +1211,8 @@
   }
 
   function initCore() {
+    const fallbackSection = document.getElementById("core-fallback-section");
+    const fallbackText = document.getElementById("core-fallback-text");
     const upgradeSection = document.getElementById("core-upgrade-section");
     const upgradeText = document.getElementById("core-upgrade-text");
     const upgradeSwitchBtn = document.getElementById("core-upgrade-switch-btn");
@@ -1226,9 +1228,33 @@
     const installTcBtn = document.getElementById("core-install-tc-btn");
 
     let currentPendingId = "";
+    let allowDelayTimer = null;
+
+    function armAllowDelay(buildId) {
+      if (allowDelayTimer) {
+        clearTimeout(allowDelayTimer);
+        allowDelayTimer = null;
+      }
+      allowBtn.disabled = true;
+      allowBtn.textContent = "Allow this rebuild (please review...)";
+      allowDelayTimer = setTimeout(() => {
+        allowDelayTimer = null;
+        if (currentPendingId === buildId) {
+          allowBtn.disabled = false;
+          allowBtn.textContent = "Allow this rebuild";
+        }
+      }, 1500);
+    }
 
     async function refresh() {
       const data = await api("/api/core");
+
+      if (data.fallbackNotice && fallbackSection && fallbackText) {
+        fallbackText.textContent = data.fallbackNotice;
+        fallbackSection.classList.remove("hidden");
+      } else if (fallbackSection) {
+        fallbackSection.classList.add("hidden");
+      }
 
       if (data.upgradeNotice && upgradeSection) {
         const nv = data.upgradeNotice.newVersion || "the new release";
@@ -1269,14 +1295,34 @@
       }
 
       if (data.pendingBuild) {
+        const isNewRequest = currentPendingId !== data.pendingBuild.id;
         currentPendingId = data.pendingBuild.id;
         pendingSection.classList.remove("hidden");
         pendingBox.innerHTML = "";
+        if (data.pendingBuild.queued_count > 1) {
+          const qp = document.createElement("p");
+          qp.className = "note";
+          qp.textContent = `Request 1 of ${data.pendingBuild.queued_count} waiting for your decision.`;
+          pendingBox.appendChild(qp);
+        }
         const p = document.createElement("p");
         p.textContent = data.pendingBuild.summary;
         pendingBox.appendChild(p);
+        if (Array.isArray(data.pendingBuild.warnings) && data.pendingBuild.warnings.length > 0) {
+          const warnBox = document.createElement("div");
+          warnBox.className = "feedback";
+          for (const w of data.pendingBuild.warnings) {
+            const wp = document.createElement("p");
+            wp.textContent = w;
+            warnBox.appendChild(wp);
+          }
+          pendingBox.appendChild(warnBox);
+        }
         if (Array.isArray(data.pendingBuild.files) && data.pendingBuild.files.length > 0) {
           const det = document.createElement("details");
+          if (Array.isArray(data.pendingBuild.warnings) && data.pendingBuild.warnings.length > 0) {
+            det.open = true;
+          }
           const sum = document.createElement("summary");
           sum.textContent = `Changed files (${data.pendingBuild.files.length})`;
           det.appendChild(sum);
@@ -1289,8 +1335,17 @@
           det.appendChild(ul);
           pendingBox.appendChild(det);
         }
+        if (isNewRequest) {
+          armAllowDelay(data.pendingBuild.id);
+        }
       } else {
         currentPendingId = "";
+        if (allowDelayTimer) {
+          clearTimeout(allowDelayTimer);
+          allowDelayTimer = null;
+        }
+        allowBtn.disabled = false;
+        allowBtn.textContent = "Allow this rebuild";
         pendingSection.classList.add("hidden");
       }
     }
@@ -1386,6 +1441,10 @@
     const coreWarning = document.getElementById("seed-core-warning");
     const coreFilesList = document.getElementById("seed-core-files");
     const allowCoreEl = document.getElementById("seed-allow-core");
+    const mindWarning = document.getElementById("seed-mind-warning");
+    const mindFilesList = document.getElementById("seed-mind-files");
+    const allowMindEl = document.getElementById("seed-allow-mind-guides");
+    const memoryNoteEl = document.getElementById("seed-memory-note");
     const growBtn = document.getElementById("seed-grow-btn");
 
     let pendingBytes = null;
@@ -1393,12 +1452,17 @@
     async function loadExportInfo() {
       const info = await api("/api/seeds/info");
       const parts = [`Current version: "${info.title || "Untitled"}"`];
-      parts.push(info.hasWorldSave ? "has a living world save" : "no world save yet");
+      if (info.worldTooLargeForExport) {
+        const mb = Math.round((info.worldSizeBytes || 0) / (1024 * 1024));
+        parts.push(`living world is ${mb} MiB (over the 32 MiB seed limit and will be left out)`);
+      } else {
+        parts.push(info.hasWorldSave ? "has a living world save" : "no world save yet");
+      }
       if (info.coreChangedFiles && info.coreChangedFiles.length > 0) {
         parts.push(`${info.coreChangedFiles.length} changed core file(s)`);
       }
       infoEl.textContent = parts.join(" — ") + ".";
-      includeWorldEl.checked = Boolean(info.hasWorldSave);
+      includeWorldEl.checked = Boolean(info.hasWorldSave && !info.worldTooLargeForExport);
       includeMemoryEl.checked = false;
     }
 
@@ -1423,6 +1487,7 @@
           throw new Error(errData.error || `Export failed (${res.status})`);
         }
         const filename = res.headers.get("x-evolutio-seed-filename") || "evolutio-seed.evolutio";
+        const worldOmitted = res.headers.get("x-evolutio-seed-world-omitted") || "";
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
@@ -1432,7 +1497,11 @@
         a.click();
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
-        setStatus(`Exported ${filename}.`);
+        setStatus(
+          worldOmitted
+            ? `Exported ${filename}. ${worldOmitted}`
+            : `Exported ${filename}.`
+        );
       } catch (err) {
         setStatus(err.message, true);
       } finally {
@@ -1446,6 +1515,9 @@
       inspectSection.classList.add("hidden");
       coreWarning.classList.add("hidden");
       allowCoreEl.checked = false;
+      if (mindWarning) mindWarning.classList.add("hidden");
+      if (allowMindEl) allowMindEl.checked = false;
+      if (memoryNoteEl) memoryNoteEl.classList.add("hidden");
       if (!file) return;
 
       setStatus("Inspecting seed safely...");
@@ -1485,6 +1557,32 @@
         } else {
           coreWarning.classList.add("hidden");
         }
+
+        if (mindWarning && mindFilesList && allowMindEl) {
+          mindFilesList.innerHTML = "";
+          if (data.includesMindGuides && Array.isArray(data.mindGuideFiles) && data.mindGuideFiles.length > 0) {
+            for (const f of data.mindGuideFiles) {
+              const li = document.createElement("li");
+              li.textContent = f;
+              mindFilesList.appendChild(li);
+            }
+            allowMindEl.checked = false;
+            mindWarning.classList.remove("hidden");
+          } else {
+            mindWarning.classList.add("hidden");
+          }
+        }
+
+        if (memoryNoteEl) {
+          if (data.includesPlayerMemory) {
+            memoryNoteEl.textContent =
+              "Personal notes (memory/player.md) inside this seed are always left out automatically.";
+            memoryNoteEl.classList.remove("hidden");
+          } else {
+            memoryNoteEl.classList.add("hidden");
+          }
+        }
+
         inspectSection.classList.remove("hidden");
         setStatus("Seed inspected cleanly. Review the details below before growing it.");
       } catch (err) {
@@ -1498,24 +1596,28 @@
       setStatus("Growing seed as a new tree...");
       try {
         const allowCore = allowCoreEl.checked ? "true" : "false";
-        const res = await fetch(`/api/seeds/grow?allowCoreCode=${allowCore}`, {
-          method: "POST",
-          credentials: "omit",
-          headers: {
-            "content-type": "application/octet-stream",
-            "x-evolutio-keeper": keeperToken(),
-          },
-          body: pendingBytes,
-        });
+        const allowMind = allowMindEl && allowMindEl.checked ? "true" : "false";
+        const res = await fetch(
+          `/api/seeds/grow?allowCoreCode=${allowCore}&allowMindGuides=${allowMind}`,
+          {
+            method: "POST",
+            credentials: "omit",
+            headers: {
+              "content-type": "application/octet-stream",
+              "x-evolutio-keeper": keeperToken(),
+            },
+            body: pendingBytes,
+          }
+        );
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           throw new Error(data.error || `Could not grow seed (${res.status})`);
         }
-        const extra = data.coreCodeStripped
-          ? " Foreign core files were left out."
-          : data.coreCodeIncluded
-            ? " Core files were kept in the tree without compiling them."
-            : "";
+        const notes = [];
+        if (data.coreCodeStripped) notes.push("Foreign core files were left out.");
+        else if (data.coreCodeIncluded) notes.push("Core files were kept in the tree without compiling them.");
+        if (data.mindGuidesStripped) notes.push("Evolutio's built-in AI guides were kept.");
+        const extra = notes.length ? " " + notes.join(" ") : "";
         setStatus(`Grew "${data.title}" as a new tree. Your own game is untouched in Recovery.${extra}`);
         pendingBytes = null;
         fileInput.value = "";

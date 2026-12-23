@@ -210,12 +210,97 @@ fn create_webview(
             .map_err(|e| format!("failed creating webview: {e}"))?
     };
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    let webview = builder.build(window).map_err(|e| {
+        let msg = e.to_string();
+        if msg.to_ascii_lowercase().contains("webview2")
+            || msg.to_ascii_lowercase().contains("edge")
+            || msg.to_ascii_lowercase().contains("loader")
+        {
+            "Evolutio needs the Microsoft Edge WebView2 Runtime to open its window. Install it from https://developer.microsoft.com/microsoft-edge/webview2/ and open Evolutio again.".to_string()
+        } else {
+            format!("Evolutio could not open its window: {msg}")
+        }
+    })?;
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let webview = builder
         .build(window)
-        .map_err(|e| format!("failed creating webview: {e}"))?;
+        .map_err(|e| format!("Evolutio could not open its window: {e}"))?;
 
     Ok(webview)
+}
+
+/// Shows a small native message box when Evolutio cannot start in native window mode
+/// (e.g. already open, newer data folder, or missing WebView2 on Windows).
+/// Never runs if `EVOLUTIO_NO_DIALOG=1` is set.
+pub fn show_startup_error(title: &str, message: &str) {
+    if std::env::var("EVOLUTIO_NO_DIALOG")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::{DialogExt, GtkWindowExt};
+        if gtk::init().is_ok() {
+            let dialog = gtk::MessageDialog::new(
+                None::<&gtk::Window>,
+                gtk::DialogFlags::MODAL,
+                gtk::MessageType::Error,
+                gtk::ButtonsType::Ok,
+                message,
+            );
+            dialog.set_title(title);
+            dialog.run();
+            dialog.close();
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MessageBoxW(
+                hwnd: *mut c_void,
+                lp_text: *const u16,
+                lp_caption: *const u16,
+                u_type: u32,
+            ) -> i32;
+        }
+        const MB_OK: u32 = 0x0000_0000;
+        const MB_ICONERROR: u32 = 0x0000_0010;
+        let text_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+        let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text_w.as_ptr(),
+                title_w.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "display alert (item 1 of argv) message (item 2 of argv) as critical buttons {\"OK\"} default button \"OK\"",
+                "-e",
+                "end run",
+                "--",
+                title,
+                message,
+            ])
+            .status();
+    }
 }
 
 #[cfg(target_os = "linux")]

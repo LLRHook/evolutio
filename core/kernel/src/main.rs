@@ -9,13 +9,14 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use evolutio::core_rebuild::{
-    RELAUNCH_EXIT_CODE, run_launcher_if_needed, run_launcher_loop, signal_core_ready,
+    ALREADY_OPEN_EXIT_CODE, RELAUNCH_EXIT_CODE, is_already_open_error, run_launcher_if_needed,
+    run_launcher_loop, signal_core_ready, take_startup_fallback_notice,
 };
 use evolutio::embed::embedded_initial_tree;
 use evolutio::paths::normalize_genome_path;
 use evolutio::protocol::{ProtocolEvent, ProtocolParser};
 use evolutio::store::{Store, check_data_dir_compatibility, now_epoch_ms};
-use evolutio::window::{NativeBootInfo, run_native_window};
+use evolutio::window::{NativeBootInfo, run_native_window, show_startup_error};
 use evolutio::wish::request_save_before_transition;
 use evolutio::{RunMode, ServeWindowController, ServerConfig, start_servers};
 use tokio::sync::oneshot;
@@ -137,6 +138,9 @@ fn main() {
 
     if let Err(msg) = check_data_dir_compatibility(&data_dir) {
         eprintln!("{msg}");
+        if !args.serve {
+            show_startup_error("Evolutio", &msg);
+        }
         std::process::exit(1);
     }
 
@@ -144,16 +148,26 @@ fn main() {
         std::process::exit(exit_code);
     }
 
+    let startup_fallback = take_startup_fallback_notice(&data_dir);
+    if let Some(ref msg) = startup_fallback {
+        eprintln!("Evolutio: {msg}");
+    }
+
     if args.serve {
+        let mut fallback_once = startup_fallback;
         loop {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .expect("build tokio runtime");
             let data_for_rt = data_dir.clone();
+            let fb = fallback_once.take();
             let res = rt.block_on(async move {
                 let cfg = ServerConfig::for_cli(data_for_rt, RunMode::Serve);
                 let running = start_servers(cfg, Arc::new(ServeWindowController)).await?;
+                if let Some(msg) = fb {
+                    *running.state.startup_fallback_notice.lock().unwrap() = Some(msg);
+                }
                 signal_core_ready();
                 let keeper_url = if args.recover {
                     running.state.keeper_page_url("recovery")
@@ -188,7 +202,12 @@ fn main() {
                 Ok(false) => return,
                 Err(e) => {
                     eprintln!("Error: {e}");
-                    std::process::exit(1);
+                    let code = if is_already_open_error(&e) {
+                        ALREADY_OPEN_EXIT_CODE
+                    } else {
+                        1
+                    };
+                    std::process::exit(code);
                 }
             }
         }
@@ -196,9 +215,11 @@ fn main() {
 
     let relaunch_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let relaunch_for_bg = relaunch_flag.clone();
+    let fallback_for_win = startup_fallback;
 
     let data_dir_win = data_dir.clone();
     // Native window mode: servers run on a background Tokio thread; tao/wry owns the main thread.
+    // Ready is signalled to the launcher only once the window's page sends its first `/api/alive` heartbeat.
     let res = run_native_window(args.recover, move |window_control| {
         let (tx, rx) = oneshot::channel();
         let data_dir_bg = data_dir_win.clone();
@@ -214,7 +235,9 @@ fn main() {
                     let cfg = ServerConfig::for_cli(data_dir_bg.clone(), RunMode::Window);
                     match start_servers(cfg, window_control).await {
                         Ok(running) => {
-                            signal_core_ready();
+                            if let Some(msg) = fallback_for_win {
+                                *running.state.startup_fallback_notice.lock().unwrap() = Some(msg);
+                            }
                             let play_url = running.play_url.clone();
                             let recovery_url = running.state.keeper_page_url("recovery");
                             let shutdown = running.shutdown.clone();
@@ -270,7 +293,13 @@ fn main() {
 
     if let Err(e) = res {
         eprintln!("Error: {e}");
-        std::process::exit(1);
+        show_startup_error("Evolutio", &e);
+        let code = if is_already_open_error(&e) {
+            ALREADY_OPEN_EXIT_CODE
+        } else {
+            1
+        };
+        std::process::exit(code);
     }
     if relaunch_flag.load(Ordering::SeqCst) {
         if is_child {

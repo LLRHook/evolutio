@@ -177,12 +177,17 @@ pub struct AppState {
     pub events_tx: broadcast::Sender<SseEvent>,
     pub sse_clients: AtomicUsize,
     pub frame_generation: AtomicU64,
+    pub save_epoch: AtomicU64,
+    pub save_epoch_loaded: AtomicU64,
     pub trial_waiting_hidden: AtomicBool,
     pub frame_health: Mutex<FrameHealth>,
     pub last_save_error: Mutex<Option<String>>,
     pub rate_limits: Mutex<RateTracker>,
     pub wish_coord: tokio::sync::Mutex<WishCoordinator>,
     pub pending_core_build: tokio::sync::Mutex<Option<PendingCoreBuild>>,
+    pub core_build_gate: tokio::sync::Mutex<()>,
+    pub core_build_waiting: AtomicUsize,
+    pub startup_fallback_notice: Mutex<Option<String>>,
     pub trial_mutex: tokio::sync::Mutex<()>,
     pub wish_tx: mpsc::UnboundedSender<WishCommand>,
     pub trial_timeout: Duration,
@@ -240,6 +245,18 @@ impl AppState {
         self.frame_generation.load(Ordering::Relaxed)
     }
 
+    pub fn bump_save_epoch(&self) -> u64 {
+        self.save_epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn save_epoch(&self) -> u64 {
+        self.save_epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn note_save_epoch_loaded(&self, epoch: u64) {
+        self.save_epoch_loaded.fetch_max(epoch, Ordering::SeqCst);
+    }
+
     pub fn is_frame_connected(&self) -> bool {
         let health = self.frame_health.lock().unwrap();
         let now = now_epoch_ms();
@@ -275,6 +292,11 @@ impl AppState {
         if disarmed {
             let store = self.store.lock().unwrap();
             store.clear_pending_watchdog();
+        }
+        // In native window mode, only signal core readiness to the launcher once the window's
+        // page has actually booted and sent its first heartbeat (Finding 1).
+        if self.mode == RunMode::Window {
+            crate::core_rebuild::signal_core_ready();
         }
     }
 
@@ -433,12 +455,17 @@ pub async fn start_servers(
         events_tx,
         sse_clients: AtomicUsize::new(0),
         frame_generation: AtomicU64::new(1),
+        save_epoch: AtomicU64::new(1),
+        save_epoch_loaded: AtomicU64::new(1),
         trial_waiting_hidden: AtomicBool::new(false),
         frame_health: Mutex::new(FrameHealth::default()),
         last_save_error: Mutex::new(None),
         rate_limits: Mutex::new(RateTracker::default()),
         wish_coord: tokio::sync::Mutex::new(WishCoordinator::default()),
         pending_core_build: tokio::sync::Mutex::new(None),
+        core_build_gate: tokio::sync::Mutex::new(()),
+        core_build_waiting: AtomicUsize::new(0),
+        startup_fallback_notice: Mutex::new(None),
         trial_mutex: tokio::sync::Mutex::new(()),
         wish_tx,
         trial_timeout: cfg.trial_timeout,

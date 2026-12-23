@@ -464,24 +464,54 @@ pub(crate) fn exec_change(root: &Path, path: &str, old: &str, new: &str) -> (Str
             false,
         );
     }
-    let count = existing.matches(old).count();
-    if count == 0 {
+    let exact_count = existing.matches(old).count();
+    let updated = if exact_count == 1 {
+        existing.replacen(old, new, 1)
+    } else if exact_count > 1 {
+        return (
+            format!(
+                "<change error path=\"{norm}\"> <old> text matched {exact_count} times; include more surrounding lines so it matches once."
+            ),
+            false,
+        );
+    } else if existing.contains("\r\n") || old.contains("\r\n") {
+        // Finding 6: If the file uses CRLF (e.g. edited on Windows), match line-ending-agnostically
+        // and write back in the file's own line-ending style.
+        let file_uses_crlf = existing.contains("\r\n");
+        let existing_lf = existing.replace("\r\n", "\n");
+        let old_lf = old.replace("\r\n", "\n");
+        let new_lf = new.replace("\r\n", "\n");
+        let lf_count = existing_lf.matches(&old_lf).count();
+        if lf_count == 0 {
+            return (
+                format!(
+                    "<change error path=\"{norm}\"> <old> text was not found. Read the file to check exact lines."
+                ),
+                false,
+            );
+        }
+        if lf_count > 1 {
+            return (
+                format!(
+                    "<change error path=\"{norm}\"> <old> text matched {lf_count} times; include more surrounding lines so it matches once."
+                ),
+                false,
+            );
+        }
+        let replaced_lf = existing_lf.replacen(&old_lf, &new_lf, 1);
+        if file_uses_crlf {
+            replaced_lf.replace('\n', "\r\n")
+        } else {
+            replaced_lf
+        }
+    } else {
         return (
             format!(
                 "<change error path=\"{norm}\"> <old> text was not found. Read the file to check exact lines."
             ),
             false,
         );
-    }
-    if count > 1 {
-        return (
-            format!(
-                "<change error path=\"{norm}\"> <old> text matched {count} times; include more surrounding lines so it matches once."
-            ),
-            false,
-        );
-    }
-    let updated = existing.replacen(old, new, 1);
+    };
     match atomic_write(&full, updated.as_bytes()) {
         Ok(()) => (format!("<change path=\"{norm}\"> ok"), true),
         Err(e) => (format!("<change error path=\"{norm}\"> {e}"), false),

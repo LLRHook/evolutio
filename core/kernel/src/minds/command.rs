@@ -110,11 +110,18 @@ pub(crate) async fn stream_command(
     });
 
     // One time limit (never capped by any legacy per-mind timeout_secs):
-    // silence limit resets whenever output or thinking arrives; thinking is not silence.
+    // silence limit resets whenever output or thinking arrives, bounded by an overall ceiling
+    // so a thinking-only loop cannot run forever.
     let idle_limit = limits
         .idle_timeout
         .min(limits.command_timeout)
         .max(Duration::from_millis(50));
+    let overall_limit = limits
+        .idle_timeout
+        .max(limits.command_timeout)
+        .saturating_mul(3)
+        .max(Duration::from_millis(150));
+    let overall_deadline = tokio::time::Instant::now() + overall_limit;
 
     let mut buf = [0u8; 4096];
     let mut pending_utf8 = Vec::new();
@@ -127,6 +134,12 @@ pub(crate) async fn stream_command(
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
                 break Err(MindError::fatal("Stopped."));
+            }
+            _ = tokio::time::sleep_until(overall_deadline) => {
+                let _ = child.kill().await;
+                break Err(MindError::fatal(
+                    "The mind spent too long thinking without finishing. Try again, or raise the time limit in Keeper -> Limits.",
+                ));
             }
             _ = tokio::time::sleep(idle_limit) => {
                 let _ = child.kill().await;
@@ -152,8 +165,27 @@ pub(crate) async fn stream_command(
                                 break Err(err);
                             }
                         }
-                        let status = child.wait().await;
-                        break match status {
+                        // Finding 11: Put child.wait() and stderr collection under the SAME timeout and cancel!
+                        let wait_status = tokio::select! {
+                            _ = cancel.cancelled() => {
+                                let _ = child.kill().await;
+                                break Err(MindError::fatal("Stopped."));
+                            }
+                            _ = tokio::time::sleep_until(overall_deadline) => {
+                                let _ = child.kill().await;
+                                break Err(MindError::fatal(
+                                    "The mind took too long to finish. Try again, or raise the time limit in Keeper -> Limits.",
+                                ));
+                            }
+                            _ = tokio::time::sleep(idle_limit) => {
+                                let _ = child.kill().await;
+                                break Err(MindError::fatal(
+                                    "The mind took too long to answer. Try again, or raise the time limit in Keeper -> Limits.",
+                                ));
+                            }
+                            st = child.wait() => st,
+                        };
+                        break match wait_status {
                             Ok(st) if st.success() => {
                                 if json_state.truncated {
                                     Ok(StreamOutcome::Truncated(
@@ -166,7 +198,20 @@ pub(crate) async fn stream_command(
                             }
                             Ok(st) => {
                                 let err_text = match stderr_handle {
-                                    Some(h) => h.await.unwrap_or_default(),
+                                    Some(mut h) => {
+                                        let err_wait = idle_limit.min(Duration::from_secs(2));
+                                        tokio::select! {
+                                            _ = cancel.cancelled() => {
+                                                h.abort();
+                                                String::new()
+                                            }
+                                            _ = tokio::time::sleep(err_wait) => {
+                                                h.abort();
+                                                String::new()
+                                            }
+                                            res = &mut h => res.unwrap_or_default(),
+                                        }
+                                    }
                                     None => String::new(),
                                 };
                                 Err(classify_command_exit(st.code(), &err_text, &json_state))

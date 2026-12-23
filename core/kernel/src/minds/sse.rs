@@ -192,10 +192,21 @@ where
     let mut buf = Vec::<u8>::new();
     let mut data_lines = Vec::<String>::new();
     let mut emitted_bytes = 0usize;
+    let overall_limit = limits
+        .idle_timeout
+        .max(limits.command_timeout)
+        .saturating_mul(3)
+        .max(Duration::from_millis(150));
+    let overall_deadline = tokio::time::Instant::now() + overall_limit;
 
     loop {
         let next_chunk = tokio::select! {
             _ = cancel.cancelled() => return Err(MindError::fatal("Stopped.")),
+            _ = tokio::time::sleep_until(overall_deadline) => {
+                return Err(MindError::fatal(
+                    "The mind spent too long thinking without finishing. Try again, or raise the time limit in Keeper -> Limits.",
+                ));
+            }
             _ = tokio::time::sleep(limits.idle_timeout) => {
                 return Err(MindError::fatal(
                     "The mind stopped responding before finishing. Try again, or raise the time limit in Keeper -> Limits.",

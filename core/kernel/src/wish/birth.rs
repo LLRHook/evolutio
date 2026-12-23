@@ -8,6 +8,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
+use crate::FailedAttempt;
 use crate::core_rebuild::{activate_rebuilt_core_for_tree, core_tree_hash};
 use crate::security::random_hex;
 use crate::store::{
@@ -19,8 +20,8 @@ use super::actions::decode_data_url_portrait;
 use super::grow::CandidateOutcome;
 use super::trial::run_trial;
 use super::{
-    ActiveWishInfo, BirthDecision, QueuedWish, SaveReply, clear_active_wish,
-    request_save_before_transition, request_save_with_timeout,
+    ActiveWishInfo, BirthDecision, QueuedWish, SaveReply, WishCommand, clear_active_wish,
+    request_save_with_timeout,
 };
 
 /// Arms the 8-second frame-alive watchdog (persisted on disk so restarts preserve it).
@@ -43,12 +44,25 @@ pub fn arm_frame_watchdog(state: Arc<AppState>, new_life_id: String, previous_li
             _ = shutdown.cancelled() => {}
             _ = token.cancelled() => {}
             _ = tokio::time::sleep(timeout) => {
+                // Finding 14: Clear `pending_watchdog.json` ONLY AFTER rollback succeeds (or if
+                // `current` already moved away) so a failed rollback retries on the next start.
                 let rolled_back = {
                     let mut store = state.store.lock().unwrap();
-                    store.clear_pending_watchdog();
                     if store.current_life_id() == new_life_id {
-                        store.set_current_life(&previous_life_id, true).is_ok()
+                        match store.set_current_life(&previous_life_id, true) {
+                            Ok(()) => {
+                                store.clear_pending_watchdog();
+                                true
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Frame watchdog rollback failed (keeping pending_watchdog for next start): {e}"
+                                );
+                                false
+                            }
+                        }
                     } else {
+                        store.clear_pending_watchdog();
                         false
                     }
                 };
@@ -180,6 +194,7 @@ pub async fn resume_held_birth_on_boot(state: Arc<AppState>, held: HeldBirth) {
                 )
                 .await;
                 clear_active_wish(&state).await;
+                let _ = state.wish_tx.send(WishCommand::StartNext);
             }
             None => {
                 if !state.shutdown.is_cancelled() {
@@ -189,6 +204,7 @@ pub async fn resume_held_birth_on_boot(state: Arc<AppState>, held: HeldBirth) {
                         serde_json::json!({ "wish": wish.id, "reason": "Stopped." }),
                     );
                     clear_active_wish(&state).await;
+                    let _ = state.wish_tx.send(WishCommand::StartNext);
                 }
             }
         }
@@ -386,10 +402,13 @@ async fn commit_birth_now(
 ) {
     let new_life_id = format!("life-{}", random_hex(6));
     let mut sibling_ids = Vec::new();
+    let winner_for_recovery = to_held_candidate(&winner);
+    let siblings_for_recovery: Vec<HeldCandidate> =
+        siblings.iter().map(to_held_candidate).collect();
+    let winner_tree_backup = winner.tree.clone();
 
-    {
+    let commit_err: Option<String> = {
         let mut store = state.store.lock().unwrap();
-        store.clear_held_birth();
         if let Some(ref bytes) = saved_bytes {
             let _ = store.record_birth_moment(parent_id, bytes);
         } else if let Ok(Some(existing)) = store.load_world_state(parent_id) {
@@ -403,11 +422,12 @@ async fn commit_birth_now(
 
         for sib in &siblings {
             let sib_id = format!("life-{}", random_hex(6));
-            let sib_core_mod = parent_core_modified
+            let sib_core_mod = (parent_core_modified
                 || sib.built_core_id.is_some()
                 || changed_prefixes(&parent_tree_for_diff, &sib.tree)
                     .iter()
-                    .any(|p| p.starts_with("core/"));
+                    .any(|p| p.starts_with("core/")))
+                && crate::core_rebuild::tree_differs_from_builtin_core(&sib.tree);
             let sib_custom_core = sib
                 .built_core_id
                 .clone()
@@ -435,24 +455,12 @@ async fn commit_birth_now(
             store.remove_candidate(&sib.candidate_id);
         }
 
-        let winner_core_mod = parent_core_modified
+        let winner_core_mod = (parent_core_modified
             || winner.built_core_id.is_some()
-            || (parent_core_modified
-                && changed_prefixes(&parent_tree_for_diff, &winner.tree)
-                    .iter()
-                    .any(|p| p.starts_with("core/")))
-            || (!parent_core_modified
-                && crate::embed::embedded_initial_tree()
-                    .ok()
-                    .is_some_and(|emb| {
-                        winner.tree.iter().any(|(k, sha)| {
-                            k.starts_with("core/")
-                                && emb
-                                    .get(k)
-                                    .map(|b| crate::store::sha256_hex(b) != *sha)
-                                    .unwrap_or(true)
-                        })
-                    }));
+            || changed_prefixes(&parent_tree_for_diff, &winner.tree)
+                .iter()
+                .any(|p| p.starts_with("core/")))
+            && crate::core_rebuild::tree_differs_from_builtin_core(&winner.tree);
         let winner_custom_core = winner
             .built_core_id
             .clone()
@@ -467,47 +475,87 @@ async fn commit_birth_now(
             at: now_iso8601(),
             tree: winner.tree.clone(),
             fate: Fate::Born,
-            litter: litter_tag,
+            litter: litter_tag.clone(),
             core_modified: winner_core_mod,
             custom_core_id: winner_custom_core,
         };
         if let Err(e) = store.append_life(born_life) {
             tracing::error!("Failed recording life: {e}");
-            state.emit(
-                "failed",
-                serde_json::json!({"wish": wish.id, "reason": plain_disk_error(&e)}),
-            );
-            return;
+            let plain = plain_disk_error(&e);
+            let _ = store.save_held_birth(&HeldBirth {
+                wish_id: wish.id.clone(),
+                wish_text: wish.text.clone(),
+                litter: wish.litter,
+                parent_id: parent_id.to_string(),
+                mind_name: mind_name.to_string(),
+                litter_tag: litter_tag.clone(),
+                reason: plain.clone(),
+                winner: winner_for_recovery,
+                siblings: siblings_for_recovery,
+            });
+            Some(plain)
+        } else {
+            if let Some((ref bytes, ext)) = winner.portrait {
+                let _ = store.save_portrait(&new_life_id, bytes, ext);
+            }
+            if winner.touches_frame {
+                // Persist unproven version before moving `current` so restart cannot strand a broken frame (B5b).
+                let _ = store.save_pending_watchdog(&PendingWatchdog {
+                    new_life: new_life_id.clone(),
+                    previous_life: parent_id.to_string(),
+                });
+            }
+            if let Err(e) = store.set_current_life(&new_life_id, true) {
+                tracing::error!("Failed activating life: {e}");
+                if winner.touches_frame {
+                    store.clear_pending_watchdog();
+                }
+                let plain = plain_disk_error(&e);
+                let _ = store.save_held_birth(&HeldBirth {
+                    wish_id: wish.id.clone(),
+                    wish_text: wish.text.clone(),
+                    litter: wish.litter,
+                    parent_id: parent_id.to_string(),
+                    mind_name: mind_name.to_string(),
+                    litter_tag,
+                    reason: plain.clone(),
+                    winner: winner_for_recovery,
+                    siblings: siblings_for_recovery,
+                });
+                Some(plain)
+            } else {
+                // Finding 15: Clear held_birth ONLY AFTER recording and activation both succeeded!
+                store.clear_held_birth();
+                if let Some(ref core_id) = winner.built_core_id {
+                    let core_hash = core_tree_hash(&winner.tree);
+                    if let Err(e) =
+                        activate_rebuilt_core_for_tree(store.root(), core_id, Some(&core_hash))
+                    {
+                        tracing::error!("Failed activating rebuilt core {core_id}: {e}");
+                    }
+                }
+                store.remove_candidate(&winner.candidate_id);
+                None
+            }
         }
-        if let Some((ref bytes, ext)) = winner.portrait {
-            let _ = store.save_portrait(&new_life_id, bytes, ext);
-        }
-        if winner.touches_frame {
-            // Persist unproven version before moving `current` so restart cannot strand a broken frame (B5b).
-            let _ = store.save_pending_watchdog(&PendingWatchdog {
-                new_life: new_life_id.clone(),
-                previous_life: parent_id.to_string(),
+    };
+
+    if let Some(reason) = commit_err {
+        {
+            let mut coord = state.wish_coord.lock().await;
+            coord.last_failed_attempt = Some(FailedAttempt {
+                wish_text: wish.text.clone(),
+                parent_life: parent_id.to_string(),
+                tree: winner_tree_backup,
+                messages: Vec::new(),
+                failure_reason: reason.clone(),
             });
         }
-        if let Err(e) = store.set_current_life(&new_life_id, true) {
-            tracing::error!("Failed activating life: {e}");
-            if winner.touches_frame {
-                store.clear_pending_watchdog();
-            }
-            state.emit(
-                "failed",
-                serde_json::json!({"wish": wish.id, "reason": plain_disk_error(&e)}),
-            );
-            return;
-        }
-        if let Some(ref core_id) = winner.built_core_id {
-            let core_hash = core_tree_hash(&winner.tree);
-            if let Err(e) = activate_rebuilt_core_for_tree(store.root(), core_id, Some(&core_hash))
-            {
-                tracing::error!("Failed activating rebuilt core {core_id}: {e}");
-            }
-        }
-        store.remove_candidate(&winner.candidate_id);
+        state.emit(
+            "failed",
+            serde_json::json!({"wish": wish.id, "reason": reason}),
+        );
+        return;
     }
 
     let restart_core = winner.built_core_id.is_some();
@@ -662,17 +710,129 @@ impl AppState {
                         continue;
                     }
 
-                    request_save_before_transition(self).await;
-                    let life_id = format!("life-{}", random_hex(6));
+                    // Finding 9: Hand edits follow the exact same world-safety save contract as wishes:
+                    // never switch to a new version if the running game could not save.
                     let portrait = rep.portrait.as_deref().and_then(decode_data_url_portrait);
+                    let hand_wish_id = format!("hand-{}", random_hex(5));
+                    let hand_cancel = CancellationToken::new();
+                    let hand_wish = QueuedWish {
+                        id: hand_wish_id.clone(),
+                        text: String::new(),
+                        litter: 1,
+                        continue_last: false,
+                    };
+                    let hand_candidate = CandidateOutcome {
+                        candidate_id: candidate_id.clone(),
+                        title: "Hand edit".to_string(),
+                        summary: "Edited directly in the genome folder.".to_string(),
+                        tree: edited_tree.clone(),
+                        portrait: portrait.clone(),
+                        touches_frame: check_frame,
+                        built_core_id: None,
+                    };
+
+                    let save_outcome = request_save_with_timeout(
+                        self,
+                        Some(&hand_wish_id),
+                        self.birth_save_timeout,
+                        &hand_cancel,
+                    )
+                    .await;
+
+                    let saved_bytes = match save_outcome {
+                        None => return,
+                        Some(SaveReply::Saved(bytes)) => Some(bytes),
+                        Some(SaveReply::NothingToSave) => None,
+                        Some(SaveReply::Failed(reason)) => {
+                            let claimed_active = {
+                                let mut coord = self.wish_coord.lock().await;
+                                if coord.active.is_none() {
+                                    coord.active = Some(ActiveWishInfo {
+                                        id: hand_wish_id.clone(),
+                                        text: "Hand edit".to_string(),
+                                        litter: 1,
+                                        phase: "save-held".to_string(),
+                                        reason: Some(reason.clone()),
+                                        ask: None,
+                                        candidates: Vec::new(),
+                                    });
+                                    coord.cancel = Some(hand_cancel.clone());
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if !claimed_active {
+                                self.emit(
+                                    "hand",
+                                    serde_json::json!({
+                                        "ok": false,
+                                        "reason": reason
+                                    }),
+                                );
+                                return;
+                            }
+                            let held_res = wait_while_birth_held(
+                                self,
+                                &hand_wish,
+                                &hand_candidate,
+                                &[],
+                                &parent_id,
+                                "hand",
+                                None,
+                                reason,
+                                hand_cancel.clone(),
+                                self.shutdown.clone(),
+                            )
+                            .await;
+                            match held_res {
+                                Some(opt_bytes) => {
+                                    clear_active_wish(self).await;
+                                    let _ = self.wish_tx.send(WishCommand::StartNext);
+                                    opt_bytes
+                                }
+                                None => {
+                                    if !self.shutdown.is_cancelled() {
+                                        self.store.lock().unwrap().clear_held_birth();
+                                        clear_active_wish(self).await;
+                                        let _ = self.wish_tx.send(WishCommand::StartNext);
+                                        self.emit(
+                                            "hand",
+                                            serde_json::json!({
+                                                "ok": false,
+                                                "reason": "Stopped."
+                                            }),
+                                        );
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    };
+
+                    let life_id = format!("life-{}", random_hex(6));
                     let materialize_merged = rebase_attempts > 0;
                     let ok = {
                         let mut store = self.store.lock().unwrap();
                         let cur_parent = store.current_life_id().to_string();
-                        let (parent_core_mod, parent_custom_core) = {
+                        if let Some(ref bytes) = saved_bytes {
+                            let _ = store.record_birth_moment(&cur_parent, bytes);
+                        } else if let Ok(Some(existing)) = store.load_world_state(&cur_parent) {
+                            let _ = store.record_birth_moment(&cur_parent, &existing);
+                        }
+                        let (parent_core_mod, parent_custom_core, cur_tree) = {
                             let cur = store.current_life();
-                            (cur.core_modified, cur.custom_core_id.clone())
+                            (
+                                cur.core_modified,
+                                cur.custom_core_id.clone(),
+                                cur.tree.clone(),
+                            )
                         };
+                        let hand_core_changed = changed_prefixes(&cur_tree, &edited_tree)
+                            .iter()
+                            .any(|p| p.starts_with("core/"));
+                        let hand_core_mod = (parent_core_mod || hand_core_changed)
+                            && crate::core_rebuild::tree_differs_from_builtin_core(&edited_tree);
                         let life = Life {
                             id: life_id.clone(),
                             parent: Some(cur_parent.clone()),
@@ -684,7 +844,7 @@ impl AppState {
                             tree: edited_tree,
                             fate: Fate::Born,
                             litter: None,
-                            core_modified: parent_core_mod,
+                            core_modified: hand_core_mod,
                             custom_core_id: parent_custom_core,
                         };
                         let appended = store.append_life(life).is_ok();
@@ -698,7 +858,12 @@ impl AppState {
                                     previous_life: cur_parent,
                                 });
                             }
-                            store.set_current_life(&life_id, materialize_merged).is_ok()
+                            let switched =
+                                store.set_current_life(&life_id, materialize_merged).is_ok();
+                            if switched {
+                                store.clear_held_birth();
+                            }
+                            switched
                         } else {
                             false
                         }

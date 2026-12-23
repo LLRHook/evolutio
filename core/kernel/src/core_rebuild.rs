@@ -1,10 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
@@ -18,11 +20,27 @@ use crate::store::{Life, atomic_write, changed_prefixes, sha256_hex};
 
 /// Exit code emitted by a running kernel when a newly built core is ready to take over.
 pub const RELAUNCH_EXIT_CODE: i32 = 75;
+/// Exit code emitted when another Evolutio process already holds the data folder lock.
+/// The launcher must never count this as a core failure.
+pub const ALREADY_OPEN_EXIT_CODE: i32 = 76;
 /// Default seconds a rebuilt kernel has to report itself alive before the launcher rolls back.
 pub const DEFAULT_ALIVE_TIMEOUT_SECS: u64 = 20;
+/// Default seconds after ready during which an abnormal exit still counts as a startup failure.
+pub const DEFAULT_POST_READY_WINDOW_SECS: u64 = 60;
 const MAX_COMPILER_DIAG_BYTES: usize = 8 * 1024;
-const RUST_TOOLCHAIN_VERSION: &str = "1.92.0";
+const RUST_TOOLCHAIN_VERSION: &str = "1.100.1";
 const RUSTUP_VERSION: &str = "1.29.4";
+
+static READY_SIGNALED: AtomicBool = AtomicBool::new(false);
+
+fn build_staging_mutex() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+pub fn is_already_open_error(msg: &str) -> bool {
+    msg.contains("already open for this data folder")
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -64,6 +82,12 @@ pub struct CoreState {
     /// Release core hashes for which the upgrade notice has already been raised once.
     #[serde(default)]
     pub noticed_release_hashes: Vec<String>,
+    /// Plain-language message shown once at the next start after a failing rebuilt core was reverted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_notice: Option<String>,
+    /// Snapshots of `core/` file hashes last explicitly approved by the player (keyed by `"last"` and `core_id`).
+    #[serde(default)]
+    pub approved_core_trees: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +104,10 @@ pub struct PendingCoreBuildInfo {
     pub kind: CoreBuildKind,
     pub summary: String,
     pub files: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub queued_count: usize,
 }
 
 pub struct PendingCoreBuild {
@@ -142,6 +170,8 @@ pub fn load_core_state(data_dir: &Path) -> CoreState {
                 core_origins: BTreeMap::new(),
                 upgrade_notice: None,
                 noticed_release_hashes: Vec::new(),
+                fallback_notice: None,
+                approved_core_trees: BTreeMap::new(),
             };
         }
     }
@@ -186,20 +216,86 @@ pub fn core_tree_hash(tree: &BTreeMap<String, String>) -> String {
     out
 }
 
-pub fn builtin_core_hash() -> Option<String> {
-    static CACHE: OnceLock<Option<String>> = OnceLock::new();
+pub fn builtin_core_tree() -> BTreeMap<String, String> {
+    static CACHE: OnceLock<BTreeMap<String, String>> = OnceLock::new();
     CACHE
         .get_or_init(|| {
-            let embedded = embedded_initial_tree().ok()?;
             let mut tree = BTreeMap::new();
-            for (path, bytes) in embedded {
-                if path.starts_with("core/") {
-                    tree.insert(path, sha256_hex(&bytes));
+            if let Ok(embedded) = embedded_initial_tree() {
+                for (path, bytes) in embedded {
+                    if path.starts_with("core/") {
+                        tree.insert(path, sha256_hex(&bytes));
+                    }
                 }
             }
-            Some(core_tree_hash(&tree))
+            tree
         })
         .clone()
+}
+
+pub fn core_subset(tree: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    tree.iter()
+        .filter(|(k, _)| k.starts_with("core/"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// Returns true whenever `tree`'s `core/` entries differ in any way (added, edited, or removed)
+/// from the currently installed release's built-in `core/` tree.
+pub fn tree_differs_from_builtin_core(tree: &BTreeMap<String, String>) -> bool {
+    core_subset(tree) != builtin_core_tree()
+}
+
+/// Records the `core/` file map that the player explicitly approved to compile, so subsequent
+/// rebuild permission prompts only need to list what changed since the last approved core
+/// (while any unapproved seed or hand edits remain compared against the built-in core).
+pub fn record_approved_core_tree(
+    data_dir: &Path,
+    candidate_tree: &BTreeMap<String, String>,
+    core_id: Option<&str>,
+) {
+    let subset = core_subset(candidate_tree);
+    let mut state = load_core_state(data_dir);
+    state
+        .approved_core_trees
+        .insert("last".to_string(), subset.clone());
+    if let Some(cid) = core_id {
+        state.approved_core_trees.insert(cid.to_string(), subset);
+    }
+    let _ = save_core_state(data_dir, &state);
+}
+
+/// Returns the `core/` baseline to compare a build candidate against when requesting permission:
+/// the last core this player actually approved if the current version's `core/` matches it,
+/// or the built-in release core otherwise (so unapproved seed/hand/prior-wish core files are
+/// ALWAYS included in the permission diff).
+pub fn approval_baseline_core_tree(
+    data_dir: &Path,
+    current_life: &Life,
+) -> BTreeMap<String, String> {
+    let state = load_core_state(data_dir);
+    if let Some(ref cid) = current_life.custom_core_id
+        && let Some(approved) = state.approved_core_trees.get(cid)
+        && core_subset(&current_life.tree) == *approved
+    {
+        return approved.clone();
+    }
+    if current_life.core_modified
+        && let Some(approved) = state.approved_core_trees.get("last")
+        && core_subset(&current_life.tree) == *approved
+    {
+        return approved.clone();
+    }
+    builtin_core_tree()
+}
+
+pub fn builtin_core_hash() -> Option<String> {
+    let tree = builtin_core_tree();
+    if tree.is_empty() {
+        None
+    } else {
+        Some(core_tree_hash(&tree))
+    }
 }
 
 pub fn activate_rebuilt_core(data_dir: &Path, core_id: &str) -> Result<CoreState, String> {
@@ -249,6 +345,8 @@ pub fn activate_rebuilt_core_for_tree(
         core_origins: cur.core_origins,
         upgrade_notice: None,
         noticed_release_hashes: cur.noticed_release_hashes,
+        fallback_notice: None,
+        approved_core_trees: cur.approved_core_trees,
     };
     save_core_state(data_dir, &next)?;
     Ok(next)
@@ -317,9 +415,20 @@ pub fn revert_to_builtin_core(data_dir: &Path) -> Result<CoreState, String> {
         core_origins: cur.core_origins,
         upgrade_notice: None,
         noticed_release_hashes: cur.noticed_release_hashes,
+        fallback_notice: None,
+        approved_core_trees: cur.approved_core_trees,
     };
     save_core_state(data_dir, &next)?;
     Ok(next)
+}
+
+/// Consumes any one-time fallback notice recorded when a failing rebuilt core was reverted,
+/// returning the plain-language message so the next start can display it once.
+pub fn take_startup_fallback_notice(data_dir: &Path) -> Option<String> {
+    let mut cur = load_core_state(data_dir);
+    let notice = cur.fallback_notice.take()?;
+    let _ = save_core_state(data_dir, &cur);
+    Some(notice)
 }
 
 /// Dismisses the one-time release-upgrade notice in Keeper -> Core while keeping the player's custom core running.
@@ -336,10 +445,13 @@ pub fn dismiss_upgrade_notice(data_dir: &Path) -> Result<CoreState, String> {
     Ok(cur)
 }
 
-/// Signals to the launcher (if we were launched as a child) that servers are bound and alive.
+/// Signals to the launcher (if we were launched as a child) that Evolutio is ready:
+/// - In `serve` mode: right after the servers bind and start answering.
+/// - In native window mode: only after the window's page has sent its first `/api/alive` heartbeat.
 pub fn signal_core_ready() {
     if let Ok(path) = std::env::var("EVOLUTIO_READY_FILE")
         && !path.trim().is_empty()
+        && !READY_SIGNALED.swap(true, Ordering::SeqCst)
     {
         let _ = atomic_write(Path::new(&path), b"alive\n");
     }
@@ -354,15 +466,31 @@ pub fn alive_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
+pub fn post_ready_stable_window() -> Duration {
+    let secs = std::env::var("EVOLUTIO_CORE_STABLE_WINDOW_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_POST_READY_WINDOW_SECS);
+    Duration::from_secs(secs)
+}
+
 /// Self-launching supervisor.
 ///
+/// - `--recover` ALWAYS runs the built-in program directly, never a rebuilt core.
 /// - When already running as a launched child (`EVOLUTIO_CORE_CHILD=1`), starts a parent-death
 ///   guard so the child never outlives its launcher, and returns `None` to run this kernel.
 /// - When `cores/current` is `builtin` (no rebuilt core active), returns `None` so the built-in
 ///   kernel runs directly in-process with zero extra child process.
 /// - When `cores/current` names a rebuilt core, supervises it with the 20-second alive check,
-///   automatic crash/hang/two-failure fallback to the previous working core, and relaunch on exit 75.
+///   a 60-second post-ready crash window (two consecutive abnormal exits revert and notify on
+///   next start), automatic crash/hang fallback, and relaunch on exit 75.
 pub fn run_launcher_if_needed(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
+    if raw_args.iter().any(|a| a == "--recover") {
+        // Recovery must never depend on a rebuilt core.
+        return None;
+    }
+
     if std::env::var_os("EVOLUTIO_CORE_CHILD").is_some() {
         spawn_parent_death_guard();
         return None;
@@ -473,7 +601,12 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!("Could not start rebuilt core {active_id}: {e}; reverting.");
-                revert_failed_core(data_dir, &mut state, true);
+                revert_failed_core(
+                    data_dir,
+                    &mut state,
+                    true,
+                    Some("The rebuilt core could not be started, so Evolutio switched back to the previous working core.".to_string()),
+                );
                 continue;
             }
         };
@@ -508,45 +641,130 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
         let _ = fs::remove_file(&ready_file);
 
         if became_ready {
-            if state.unproven || state.failures > 0 {
-                state.unproven = false;
-                state.failures = 0;
-                let _ = save_core_state(data_dir, &state);
+            let stable_window = post_ready_stable_window();
+            let ready_at = Instant::now();
+            let mut marked_stable = false;
+
+            let exit_status = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break Ok(st),
+                    Ok(None) => {
+                        if !marked_stable && ready_at.elapsed() >= stable_window {
+                            marked_stable = true;
+                            if state.unproven || state.failures > 0 {
+                                state.unproven = false;
+                                state.failures = 0;
+                                let _ = save_core_state(data_dir, &state);
+                            }
+                            break child.wait();
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
+
+            let (exit_code, is_clean) = match exit_status {
+                Ok(st) => {
+                    let code = st.code().unwrap_or(1);
+                    if code == RELAUNCH_EXIT_CODE {
+                        tracing::info!("Relaunching into updated core...");
+                        continue;
+                    }
+                    if code == ALREADY_OPEN_EXIT_CODE {
+                        // Another instance holds the data folder lock; never count as a core failure.
+                        return Some(ALREADY_OPEN_EXIT_CODE);
+                    }
+                    let clean = is_clean_child_exit(&st);
+                    (code, clean)
+                }
+                Err(_) => (1, false),
+            };
+
+            if is_clean || marked_stable || ready_at.elapsed() >= stable_window {
+                if state.unproven || state.failures > 0 {
+                    state.unproven = false;
+                    state.failures = 0;
+                    let _ = save_core_state(data_dir, &state);
+                }
+                return Some(exit_code);
             }
-            let exit_code = child.wait().ok().and_then(|s| s.code()).unwrap_or(0);
-            if exit_code == RELAUNCH_EXIT_CODE {
-                tracing::info!("Relaunching into updated core...");
-                continue;
+
+            // Abnormal exit within 60 s of ready counts as a failure; two in a row switch back
+            // and record a plain message for the next start.
+            let next_failures = state.failures.saturating_add(1);
+            if next_failures >= 2 {
+                let notice = "The rebuilt core closed unexpectedly twice right after starting, so Evolutio switched back to the previous working core.".to_string();
+                state.active = state.previous.take();
+                state.failures = 0;
+                state.unproven = false;
+                state.fallback_notice = Some(notice.clone());
+                let _ = save_core_state(data_dir, &state);
+                tracing::warn!(
+                    "Rebuilt core {active_id} crashed shortly after ready twice (exit {exit_code}); reverted to previous core."
+                );
+                eprintln!("Evolutio: {notice}");
+            } else {
+                state.failures = next_failures;
+                let _ = save_core_state(data_dir, &state);
+                tracing::warn!(
+                    "Rebuilt core {active_id} exited abnormally {}s after ready (code {exit_code}, failure {next_failures}/2).",
+                    ready_at.elapsed().as_secs()
+                );
             }
             return Some(exit_code);
         }
 
         // Either crashed early or hung past the alive timeout!
+        if early_exit == Some(ALREADY_OPEN_EXIT_CODE) {
+            // Another Evolutio copy already holds the folder lock; never count as a core failure.
+            return Some(ALREADY_OPEN_EXIT_CODE);
+        }
         if early_exit.is_none() {
             let _ = child.kill();
             let _ = child.wait();
+            let notice = format!(
+                "The rebuilt core did not respond within {} seconds, so Evolutio switched back to the previous working core.",
+                timeout.as_secs()
+            );
             tracing::warn!(
                 "Rebuilt core {active_id} did not become alive within {}s; replacing with previous working core.",
                 timeout.as_secs()
             );
-            eprintln!(
-                "Evolutio: rebuilt core did not respond within {} seconds; switching back to the previous core.",
-                timeout.as_secs()
-            );
-            revert_failed_core(data_dir, &mut state, true);
+            eprintln!("Evolutio: {notice}");
+            revert_failed_core(data_dir, &mut state, true, Some(notice));
             continue;
         }
 
         let code = early_exit.unwrap_or(1);
         let force_revert = state.unproven || state.failures + 1 >= 2;
+        let notice = "The rebuilt core stopped during startup, so Evolutio switched back to the previous working core.".to_string();
         tracing::warn!(
             "Rebuilt core {active_id} exited early (code {code}); force_revert={force_revert}"
         );
-        eprintln!(
-            "Evolutio: rebuilt core stopped during startup; switching back to the previous core."
+        eprintln!("Evolutio: {notice}");
+        revert_failed_core(
+            data_dir,
+            &mut state,
+            force_revert,
+            if force_revert { Some(notice) } else { None },
         );
-        revert_failed_core(data_dir, &mut state, force_revert);
     }
+}
+
+fn is_clean_child_exit(status: &std::process::ExitStatus) -> bool {
+    if status.success() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        // SIGINT (2) and SIGTERM (15) are intentional shutdowns, not crashes.
+        if matches!(status.signal(), Some(2) | Some(15)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn spawn_parent_death_guard() {
@@ -572,23 +790,31 @@ fn spawn_parent_death_guard() {
     }
 }
 
-fn revert_failed_core(data_dir: &Path, state: &mut CoreState, revert_immediately: bool) {
+fn revert_failed_core(
+    data_dir: &Path,
+    state: &mut CoreState,
+    revert_immediately: bool,
+    fallback_notice: Option<String>,
+) {
     if revert_immediately {
         state.active = state.previous.take();
         state.failures = 0;
         state.unproven = false;
+        if let Some(msg) = fallback_notice {
+            state.fallback_notice = Some(msg);
+        }
     } else {
         state.failures = state.failures.saturating_add(1);
     }
     let _ = save_core_state(data_dir, state);
 }
 
-/// Classifies changes under `core/` between `parent_tree` and `candidate_tree`.
+/// Classifies changes under `core/` between `baseline_tree` and `candidate_tree`.
 pub fn classify_core_changes(
-    parent_tree: &BTreeMap<String, String>,
+    baseline_tree: &BTreeMap<String, String>,
     candidate_tree: &BTreeMap<String, String>,
 ) -> Option<(CoreBuildKind, Vec<String>)> {
-    let mut core_files: Vec<String> = changed_prefixes(parent_tree, candidate_tree)
+    let mut core_files: Vec<String> = changed_prefixes(baseline_tree, candidate_tree)
         .into_iter()
         .filter(|p| p.starts_with("core/"))
         .collect();
@@ -608,30 +834,98 @@ pub fn classify_core_changes(
 }
 
 pub fn plain_core_change_summary(kind: CoreBuildKind, files: &[String]) -> String {
-    let n = files.len();
-    let noun = if n == 1 { "file" } else { "files" };
-    match kind {
-        CoreBuildKind::Engine => format!(
-            "The mind wants to rebuild the simulation engine ({n} {noun} changed). The game will keep running without restarting."
-        ),
-        CoreBuildKind::Kernel => format!(
-            "The mind wants to rebuild Evolutio's own core ({n} {noun} changed). If it passes its self-test, Evolutio will switch to it and fall back automatically if it does not start cleanly within 20 seconds."
-        ),
-    }
+    describe_core_permission_details(kind, files, &[]).0
 }
 
-/// Finds a Rust toolchain: private `<data>/toolchain` first, then system `cargo`.
+/// Builds the truthful plain-language summary and explicit risk warnings for a core rebuild
+/// permission request, naming build scripts, dependency changes, and code from a shared seed.
+pub fn describe_core_permission_details(
+    kind: CoreBuildKind,
+    files: &[String],
+    seed_core_files: &[String],
+) -> (String, Vec<String>) {
+    let n = files.len();
+    let noun = if n == 1 { "file" } else { "files" };
+    let mut summary = match kind {
+        CoreBuildKind::Engine => format!(
+            "The mind wants to rebuild the simulation engine ({n} {noun} different from the last approved core). The game will keep running without restarting."
+        ),
+        CoreBuildKind::Kernel => format!(
+            "The mind wants to rebuild Evolutio's own core ({n} {noun} different from the last approved core). If it passes its self-test, Evolutio will switch to it and fall back automatically if it does not start cleanly."
+        ),
+    };
+
+    let build_scripts: Vec<&str> = files
+        .iter()
+        .map(String::as_str)
+        .filter(|p| p.ends_with("/build.rs") || *p == "build.rs")
+        .collect();
+    let dep_files: Vec<&str> = files
+        .iter()
+        .map(String::as_str)
+        .filter(|p| {
+            p.ends_with("/Cargo.toml")
+                || *p == "core/Cargo.toml"
+                || p.ends_with("/Cargo.lock")
+                || *p == "core/Cargo.lock"
+        })
+        .collect();
+    let seed_set: BTreeSet<&str> = seed_core_files.iter().map(String::as_str).collect();
+    let from_seed: Vec<&str> = files
+        .iter()
+        .map(String::as_str)
+        .filter(|p| seed_set.contains(*p))
+        .collect();
+
+    let mut warnings = Vec::new();
+    if !build_scripts.is_empty() {
+        warnings.push(format!(
+            "Includes a Rust build script ({}) that runs native code on your computer during compilation.",
+            build_scripts.join(", ")
+        ));
+    }
+    if !dep_files.is_empty() {
+        warnings.push(format!(
+            "Changes Rust dependencies or build configuration ({}).",
+            dep_files.join(", ")
+        ));
+    }
+    if !from_seed.is_empty() {
+        warnings.push(format!(
+            "Includes Rust code that came from a shared seed ({}).",
+            from_seed.join(", ")
+        ));
+    }
+    if !warnings.is_empty() {
+        summary.push(' ');
+        summary.push_str(&warnings.join(" "));
+    }
+    (summary, warnings)
+}
+
+/// Finds a working Rust toolchain: a complete, runnable private `<data>/toolchain` first,
+/// falling back to system `cargo` if the private folder is missing or was interrupted mid-install.
 pub fn detect_toolchain(data_dir: &Path) -> ToolchainInfo {
     let private_root = data_dir.join("toolchain");
     let cargo_name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
     let private_cargo = private_root.join("cargo").join("bin").join(cargo_name);
+    let private_rustup = private_root.join("rustup");
+    let private_cargo_home = private_root.join("cargo");
 
-    let (cargo_path, source, rustup_home, cargo_home) = if private_cargo.is_file() {
+    let private_ok = private_cargo.is_file()
+        && probe_rustc_sysroot(
+            &private_cargo,
+            Some(&private_rustup),
+            Some(&private_cargo_home),
+        )
+        .is_some();
+
+    let (cargo_path, source, rustup_home, cargo_home) = if private_ok {
         (
             Some(private_cargo),
             "private".to_string(),
-            Some(private_root.join("rustup")),
-            Some(private_root.join("cargo")),
+            Some(private_rustup),
+            Some(private_cargo_home),
         )
     } else if let Some(found) = find_system_cargo() {
         (Some(found), "system".to_string(), None, None)
@@ -868,18 +1162,23 @@ fn find_system_cargo() -> Option<PathBuf> {
     None
 }
 
-fn check_wasm_target_installed(
+fn probe_rustc_sysroot(
     cargo_path: &Path,
     rustup_home: Option<&Path>,
     cargo_home: Option<&Path>,
-) -> bool {
+) -> Option<PathBuf> {
     let rustc_name = if cfg!(windows) { "rustc.exe" } else { "rustc" };
     let rustc = cargo_path
         .parent()
         .map(|d| d.join(rustc_name))
         .filter(|p| p.is_file())
-        .or_else(|| find_on_path("rustc"))
-        .unwrap_or_else(|| PathBuf::from(rustc_name));
+        .or_else(|| {
+            if rustup_home.is_some() {
+                None
+            } else {
+                find_on_path("rustc")
+            }
+        })?;
 
     let mut cmd = Command::new(&rustc);
     cmd.args(["--print", "sysroot"]);
@@ -891,13 +1190,26 @@ fn check_wasm_target_installed(
         cmd.env("CARGO_HOME", ch);
     }
     cmd.env_remove("RUSTC");
-    let Ok(out) = cmd.output() else {
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sysroot.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(sysroot))
+    }
+}
+
+fn check_wasm_target_installed(
+    cargo_path: &Path,
+    rustup_home: Option<&Path>,
+    cargo_home: Option<&Path>,
+) -> bool {
+    let Some(sysroot) = probe_rustc_sysroot(cargo_path, rustup_home, cargo_home) else {
         return false;
     };
-    if !out.status.success() {
-        return false;
-    }
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
     sysroot
         .join("lib")
         .join("rustlib")
@@ -906,8 +1218,9 @@ fn check_wasm_target_installed(
 }
 
 /// Privately downloads pinned `rustup-init` (`RUSTUP_VERSION`), verifies its SHA-256 checksum
-/// before executing it, and installs Rust + `wasm32-unknown-unknown` solely inside
-/// `<data>/toolchain/`, without modifying the user's shell or global PATH.
+/// before executing it, installs into a temporary sibling staging folder, verifies the installed
+/// toolchain works, and atomically renames it into `<data>/toolchain/` so an interrupted install
+/// can never leave broken proxies behind.
 pub async fn install_private_toolchain(
     client: &reqwest::Client,
     data_dir: &Path,
@@ -930,43 +1243,84 @@ pub async fn install_private_toolchain(
         base_url.trim_end_matches('/')
     );
     let private_root = data_dir.join("toolchain");
-    let rustup_home = private_root.join("rustup");
-    let cargo_home = private_root.join("cargo");
-    fs::create_dir_all(&private_root).map_err(|e| format!("create toolchain folder: {e}"))?;
+    let staging_root = data_dir.join(format!("toolchain.staging-{}", random_hex(5)));
+    let rustup_home = staging_root.join("rustup");
+    let cargo_home = staging_root.join("cargo");
+    fs::create_dir_all(&staging_root)
+        .map_err(|e| format!("create toolchain staging folder: {e}"))?;
 
-    let init_path = private_root.join(bin_name);
+    let init_path = staging_root.join(bin_name);
     let resp = tokio::select! {
-        _ = cancel.cancelled() => return Err("Stopped.".to_string()),
+        _ = cancel.cancelled() => {
+            let _ = fs::remove_dir_all(&staging_root);
+            return Err("Stopped.".to_string());
+        }
         r = client.get(&url).timeout(Duration::from_secs(120)).send() => {
-            r.map_err(|_| "Could not download the Rust toolchain installer. Check your internet connection.".to_string())?
+            match r {
+                Ok(v) => v,
+                Err(_) => {
+                    let _ = fs::remove_dir_all(&staging_root);
+                    return Err("Could not download the Rust toolchain installer. Check your internet connection.".to_string());
+                }
+            }
         }
     };
     if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let _ = fs::remove_dir_all(&staging_root);
         return Err(format!(
-            "Could not download the Rust toolchain installer (status {}).",
-            resp.status().as_u16()
+            "Could not download the Rust toolchain installer (status {code})."
         ));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|_| "Download of the Rust toolchain installer was interrupted.".to_string())?;
+
+    let mut stream = resp.bytes_stream();
+    let mut bytes = Vec::new();
+    const MAX_RUSTUP_INIT_BYTES: usize = 64 * 1024 * 1024;
+    loop {
+        let next = tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = fs::remove_dir_all(&staging_root);
+                return Err("Stopped.".to_string());
+            }
+            chunk = stream.next() => chunk,
+        };
+        let Some(chunk_res) = next else {
+            break;
+        };
+        let Ok(chunk) = chunk_res else {
+            let _ = fs::remove_dir_all(&staging_root);
+            return Err("Download of the Rust toolchain installer was interrupted.".to_string());
+        };
+        if bytes.len().saturating_add(chunk.len()) > MAX_RUSTUP_INIT_BYTES {
+            let _ = fs::remove_dir_all(&staging_root);
+            return Err(
+                "The downloaded Rust toolchain installer was unexpectedly large.".to_string(),
+            );
+        }
+        bytes.extend_from_slice(&chunk);
+    }
 
     let actual_sha256 = sha256_hex(&bytes);
     if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+        let _ = fs::remove_dir_all(&staging_root);
         return Err(
             "The downloaded Rust toolchain installer failed its SHA-256 checksum check and was not run."
                 .to_string(),
         );
     }
 
-    atomic_write(&init_path, &bytes)?;
+    if let Err(e) = atomic_write(&init_path, &bytes) {
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(e);
+    }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&init_path, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod rustup-init: {e}"))?;
+        if let Err(e) = fs::set_permissions(&init_path, fs::Permissions::from_mode(0o755)) {
+            let _ = fs::remove_dir_all(&staging_root);
+            return Err(format!("chmod rustup-init: {e}"));
+        }
     }
 
     let mut cmd = tokio::process::Command::new(&init_path);
@@ -990,17 +1344,56 @@ pub async fn install_private_toolchain(
     .kill_on_drop(true);
 
     let output = tokio::select! {
-        _ = cancel.cancelled() => return Err("Stopped.".to_string()),
-        out = cmd.output() => out.map_err(|e| format!("Could not run rustup-init: {e}"))?,
+        _ = cancel.cancelled() => {
+            let _ = fs::remove_dir_all(&staging_root);
+            return Err("Stopped.".to_string());
+        }
+        out = cmd.output() => match out {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&staging_root);
+                return Err(format!("Could not run rustup-init: {e}"));
+            }
+        }
     };
     let _ = fs::remove_file(&init_path);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let _ = fs::remove_dir_all(&staging_root);
         return Err(format!(
             "Private Rust toolchain install failed: {}",
             trim_compiler_errors(&stderr, 1024)
         ));
     }
+
+    // Verify the staged toolchain actually works before replacing `<data>/toolchain`.
+    let cargo_name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+    let staged_cargo = cargo_home.join("bin").join(cargo_name);
+    if !check_wasm_target_installed(&staged_cargo, Some(&rustup_home), Some(&cargo_home)) {
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(
+            "Private Rust toolchain finished installing, but WebAssembly support could not be verified."
+                .to_string(),
+        );
+    }
+
+    let backup_root = data_dir.join(format!("toolchain.old-{}", random_hex(5)));
+    let had_old = private_root.exists();
+    if had_old && let Err(e) = fs::rename(&private_root, &backup_root) {
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(format!("Could not replace old toolchain folder: {e}"));
+    }
+    if let Err(e) = fs::rename(&staging_root, &private_root) {
+        if had_old {
+            let _ = fs::rename(&backup_root, &private_root);
+        }
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(format!("Could not activate private toolchain folder: {e}"));
+    }
+    if had_old {
+        let _ = fs::remove_dir_all(&backup_root);
+    }
+
     Ok(detect_toolchain(data_dir))
 }
 
@@ -1064,7 +1457,14 @@ pub async fn run_core_build(
         return Err(caps.player_summary);
     }
 
-    let staging = cores_dir(data_dir).join(format!("build-{}", random_hex(5)));
+    let _build_lock = tokio::select! {
+        _ = cancel.cancelled() => return Err("Stopped.".to_string()),
+        g = build_staging_mutex().lock() => g,
+    };
+
+    // Use a stable staging path so `CARGO_ENCODED_RUSTFLAGS` stays identical across rebuilds,
+    // allowing Cargo to reuse cached third-party crates while still stripping all local paths.
+    let staging = cores_dir(data_dir).join("staging");
     let content_hash = prepare_workspace_staging(candidate_dir, &staging)?;
 
     let target_dir = std::env::var("EVOLUTIO_CORE_TARGET_DIR")
@@ -1255,6 +1655,80 @@ fn invalidate_workspace_crate_cache(profile_dir: &Path, crate_name: &str) {
     }
 }
 
+fn build_remapped_rustflags(
+    staging: &Path,
+    target_dir: &Path,
+    data_dir: &Path,
+    tc: &ToolchainInfo,
+) -> String {
+    let mut flags: Vec<String> = Vec::new();
+    if let Ok(encoded) = std::env::var("CARGO_ENCODED_RUSTFLAGS")
+        && !encoded.is_empty()
+    {
+        flags.extend(encoded.split('\x1f').map(String::from));
+    } else if let Ok(raw) = std::env::var("RUSTFLAGS") {
+        flags.extend(raw.split_whitespace().map(String::from));
+    }
+
+    let mut pairs: Vec<(PathBuf, &'static str)> = Vec::new();
+    // Least-specific prefixes first, most-specific last (rustc applies the last matching remap).
+    if let Some(home) = dirs::home_dir() {
+        pairs.push((home, "/user"));
+    }
+    if let Ok(ch) = std::env::var("CARGO_HOME")
+        && !ch.trim().is_empty()
+    {
+        pairs.push((PathBuf::from(ch), "/cargo"));
+    }
+    if let Ok(rh) = std::env::var("RUSTUP_HOME")
+        && !rh.trim().is_empty()
+    {
+        pairs.push((PathBuf::from(rh), "/rustup"));
+    }
+    let private_root = data_dir.join("toolchain");
+    let private_cargo_dir = private_root.join("cargo");
+    let private_rustup_dir = private_root.join("rustup");
+    pairs.push((private_cargo_dir.clone(), "/cargo"));
+    pairs.push((private_rustup_dir.clone(), "/rustup"));
+    pairs.push((private_root.clone(), "/toolchain"));
+    let (rh_opt, ch_opt) = if tc.source == "private" {
+        (
+            Some(private_rustup_dir.as_path()),
+            Some(private_cargo_dir.as_path()),
+        )
+    } else {
+        (None, None)
+    };
+    if let Some(sysroot) = probe_rustc_sysroot(Path::new(&tc.cargo_path), rh_opt, ch_opt) {
+        pairs.push((sysroot, "/rustc"));
+    }
+    pairs.push((data_dir.to_path_buf(), "/evolutio-data"));
+    pairs.push((target_dir.to_path_buf(), "/target"));
+    pairs.push((staging.to_path_buf(), "/evolutio"));
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (p, alias) in pairs {
+        let mut variants = vec![p.clone()];
+        if let Ok(canon) = fs::canonicalize(&p)
+            && canon != p
+        {
+            variants.push(canon);
+        }
+        for v in variants {
+            let s = v.to_string_lossy().into_owned();
+            if s.is_empty() {
+                continue;
+            }
+            let arg = format!("--remap-path-prefix={s}={alias}");
+            if seen.insert(arg.clone()) {
+                flags.push(arg);
+            }
+        }
+    }
+
+    flags.join("\x1f")
+}
+
 async fn run_cargo(
     staging: &Path,
     target_dir: &Path,
@@ -1264,11 +1738,14 @@ async fn run_cargo(
     args: &[&str],
     cancel: &CancellationToken,
 ) -> Result<(), String> {
+    let encoded_flags = build_remapped_rustflags(staging, target_dir, data_dir, tc);
     let mut cmd = tokio::process::Command::new(&tc.cargo_path);
     cmd.current_dir(staging)
         .args(args)
         .env("CARGO_TARGET_DIR", target_dir)
         .env("EVOLUTIO_BUILD_CONTENT_HASH", content_hash)
+        .env("CARGO_ENCODED_RUSTFLAGS", &encoded_flags)
+        .env_remove("RUSTFLAGS")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);

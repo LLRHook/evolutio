@@ -1,0 +1,30 @@
+# Keep LF line endings across all platforms so embedded genome/core text files
+# never pick up CRLF on Windows checkouts.
+* text=auto eol=lf
+
+*.rs text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.hbs text eol=lf
+*.svg text eol=lf
+*.ps1 text eol=lf
+*.iss text eol=lf
+THIRD-PARTY-LICENSES text eol=lf
+
+*.png binary -eol
+*.webp binary -eol
+*.ico binary -eol
+*.icns binary -eol
+*.woff2 binary -eol
+*.wasm binary -eol
+*.evolutio binary -eol

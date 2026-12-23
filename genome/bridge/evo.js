@@ -20,6 +20,7 @@ let saveHandler = null;
 let eventSource = null;
 let knownLifeId = "";
 let lifeIdPromise = null;
+let loadedSaveEpoch = 0;
 let loadResolved = false;
 let saveBlocked = false;
 let cannotOpenReason = "";
@@ -80,6 +81,7 @@ function ensureKnownLife() {
     .then((res) => (res.ok ? res.json() : null))
     .then((st) => {
       if (st && st.life && !knownLifeId) knownLifeId = st.life;
+      if (st && st.saveEpoch && !loadedSaveEpoch) loadedSaveEpoch = Number(st.saveEpoch) || 0;
       return knownLifeId;
     })
     .catch(() => knownLifeId)
@@ -368,12 +370,17 @@ export const evo = {
 
     const body = packExtrasEnvelope(payload);
     const reqId = options && options.request ? `&request=${encodeURIComponent(options.request)}` : "";
-    const res = await fetch(`/api/save?life=${encodeURIComponent(lifeId)}${reqId}`, {
+    const epochParam = loadedSaveEpoch > 0 ? `&epoch=${encodeURIComponent(String(loadedSaveEpoch))}` : "";
+    const res = await fetch(`/api/save?life=${encodeURIComponent(lifeId)}${reqId}${epochParam}`, {
       method: "PUT",
       credentials: "same-origin",
       headers: { "content-type": "application/octet-stream" },
       body,
     });
+    if (res.status === 409) {
+      // Stale outgoing page after a restored moment; do not overwrite the restored world or surface an error.
+      return;
+    }
     if (!res.ok) throw new Error(`Save failed (${res.status})`);
   },
 
@@ -381,6 +388,8 @@ export const evo = {
     const which = options && options.which === "previous" ? "previous" : "latest";
     const url = which === "previous" ? "/api/save?which=previous" : "/api/save";
     const res = await fetch(url, { credentials: "same-origin", cache: "no-store" });
+    const hdrEpoch = Number(res.headers.get("x-evolutio-save-epoch") || 0);
+    if (hdrEpoch > 0 && which === "latest") loadedSaveEpoch = hdrEpoch;
     if (res.status === 204 || res.status === 404) {
       if (which === "latest") loadResolved = true;
       return null;

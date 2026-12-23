@@ -26,4 +26,4 @@ trap 'rm -f "$TMP"' EXIT
   printf 'Used by:\n- Familjen Grotesk typeface (core/kernel/assets/fonts/FamiljenGrotesk.woff2)\n\n'
   cat "$ROOT/core/kernel/assets/fonts/OFL.txt"
   printf '\n'
-} > "$OUT"
+} | tr -d '\r' > "$OUT"
