@@ -17,6 +17,8 @@
   --accent-bg: #17302f;
   --accent-ink: #e6ebea;
   --danger-ink: #7d192e;
+  --danger-wash: rgba(125, 25, 46, 0.1);
+  --ok-wash: rgba(23, 48, 47, 0.12);
   --focus-ring: #17302f;
 }
 
@@ -31,6 +33,8 @@
     --accent-bg: #b9f3da;
     --accent-ink: #3c0820;
     --danger-ink: #ffb3c7;
+    --danger-wash: rgba(255, 179, 199, 0.14);
+    --ok-wash: rgba(185, 243, 218, 0.16);
     --focus-ring: #b9f3da;
   }
 }
@@ -54,7 +58,7 @@ body {
 .wrap {
   max-width: 720px;
   margin: 0 auto;
-  padding: 2.25rem 1.5rem 4rem;
+  padding: 2rem 1.25rem 4rem;
 }
 
 nav.topbar {
@@ -62,20 +66,21 @@ nav.topbar {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 1rem;
-  margin-bottom: 2.5rem;
+  gap: 0.75rem 1rem;
+  margin-bottom: 2rem;
 }
 
 nav.topbar .nav-links {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.5rem;
+  gap: 0.4rem;
 }
 
 nav.topbar a,
 button,
 input,
-select {
+select,
+textarea {
   font-family: inherit;
   font-size: inherit;
   color: inherit;
@@ -102,23 +107,23 @@ h1 {
   font-size: 2rem;
   font-weight: 600;
   line-height: 1.2;
-  margin: 0 0 0.75rem;
+  margin: 0 0 0.65rem;
 }
 
 h2 {
-  font-size: 1.3rem;
+  font-size: 1.25rem;
   font-weight: 600;
-  margin: 2.4rem 0 0.75rem;
+  margin: 2rem 0 0.65rem;
 }
 
 p {
-  margin: 0 0 1rem;
+  margin: 0 0 0.95rem;
 }
 
 .lead {
   color: var(--ink-muted);
   max-width: 58ch;
-  margin-bottom: 1.75rem;
+  margin-bottom: 1.5rem;
 }
 
 .note {
@@ -126,9 +131,16 @@ p {
   font-size: 0.95rem;
 }
 
+.keychain-note {
+  margin: 0.25rem 0 0;
+  color: var(--ink-muted);
+  font-size: 0.88rem;
+  line-height: 1.45;
+}
+
 .status-line {
   min-height: 1.5em;
-  margin: 1rem 0;
+  margin: 0.5rem 0 1.25rem;
   font-weight: 500;
 }
 
@@ -176,40 +188,113 @@ button:disabled {
 a:focus-visible,
 button:focus-visible,
 input:focus-visible,
-select:focus-visible {
+select:focus-visible,
+textarea:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 3px;
 }
 
-.list {
+.list,
+.choice-list {
   list-style: none;
   margin: 0;
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 1.25rem;
+  gap: 0.75rem;
+}
+
+.choice-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  width: 100%;
+  border-radius: 20px;
+  padding: 0.95rem 1.15rem;
+  background: var(--wash);
+  gap: 0.22rem;
+}
+
+.choice-btn:hover {
+  background: var(--wash-strong);
+}
+
+.choice-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.4rem 0.75rem;
+  width: 100%;
+}
+
+.choice-title {
+  font-weight: 600;
+  font-size: 1.05rem;
+}
+
+.choice-cost {
+  color: var(--ink-muted);
+  font-size: 0.9rem;
+}
+
+.choice-detail {
+  color: var(--ink-muted);
+  font-size: 0.93rem;
+  line-height: 1.45;
+}
+
+.other-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 1.25rem;
+}
+
+.guide-block {
+  border-radius: 18px;
+  padding: 0.9rem 1.1rem;
+  background: var(--wash);
+  margin-bottom: 1.35rem;
+  max-width: 560px;
+}
+
+.guide-block p:last-child {
+  margin-bottom: 0;
 }
 
 .row {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
-  gap: 0.75rem 1.25rem;
-  padding: 0.5rem 0;
+  gap: 0.75rem 1.1rem;
+  padding: 0.55rem 0;
+}
+
+.row-leading {
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+  flex: 1 1 260px;
+  min-width: 0;
 }
 
 .row-main {
-  flex: 1 1 260px;
+  flex: 1 1 220px;
+  min-width: 0;
 }
 
 .row-title {
   font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .row-meta {
   color: var(--ink-muted);
-  font-size: 0.94rem;
+  font-size: 0.93rem;
+  overflow-wrap: anywhere;
 }
 
 .row-actions {
@@ -218,21 +303,45 @@ select:focus-visible {
   gap: 0.5rem;
 }
 
+.life-portrait,
+.life-portrait-empty {
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  flex: 0 0 52px;
+  object-fit: cover;
+  background: var(--wash);
+}
+
+.life-portrait-empty {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.life-portrait-empty::after {
+  content: "";
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--wash-strong);
+}
+
 .badge {
   display: inline-block;
   margin-left: 0.5rem;
   padding: 0.12rem 0.65rem;
   border-radius: 999px;
   background: var(--wash-strong);
-  font-size: 0.85rem;
+  font-size: 0.84rem;
   font-weight: 500;
 }
 
 form.stack {
   display: flex;
   flex-direction: column;
-  gap: 1.25rem;
-  max-width: 520px;
+  gap: 1.2rem;
+  max-width: 560px;
 }
 
 .field {
@@ -248,6 +357,47 @@ form.stack {
 .field .hint {
   color: var(--ink-muted);
   font-size: 0.92rem;
+}
+
+.model-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  align-items: center;
+}
+
+.model-row input {
+  flex: 1 1 220px;
+}
+
+.inline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  align-items: center;
+}
+
+.feedback {
+  border-radius: 18px;
+  padding: 0.9rem 1.1rem;
+  margin-bottom: 1.25rem;
+  max-width: 560px;
+  background: var(--ok-wash);
+  line-height: 1.5;
+}
+
+.feedback.error {
+  background: var(--danger-wash);
+  color: var(--danger-ink);
+}
+
+.feedback-title {
+  font-weight: 600;
+  margin-bottom: 0.25rem;
+}
+
+.feedback-next {
+  font-size: 0.94rem;
 }
 
 input[type="text"],
@@ -282,8 +432,8 @@ input[type="checkbox"] {
 .step-choices {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.6rem;
-  margin: 0.5rem 0 1rem;
+  gap: 0.55rem;
+  margin: 0.25rem 0 0.5rem;
 }
 
 .step-choices button[aria-pressed="true"] {
@@ -293,17 +443,32 @@ input[type="checkbox"] {
 }
 
 .hidden {
-  display: none;
+  display: none !important;
 }
 
 footer.colophon {
-  margin-top: 3.5rem;
+  margin-top: 3.25rem;
   color: var(--ink-muted);
   font-size: 0.88rem;
 }
 
 footer.colophon a {
   color: inherit;
+}
+
+@media (max-width: 520px) {
+  .wrap {
+    padding: 1.35rem 1rem 3rem;
+  }
+
+  h1 {
+    font-size: 1.65rem;
+  }
+
+  .model-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

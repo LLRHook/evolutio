@@ -34,10 +34,22 @@ pub async fn discover_minds(client: &reqwest::Client) -> Vec<DiscoveredMind> {
     let mut found = Vec::new();
 
     let local_probes = [
-        ("LM Studio (local)", "http://127.0.0.1:1234/v1"),
-        ("Ollama (local)", "http://127.0.0.1:11434/v1"),
-        ("llama.cpp (local)", "http://127.0.0.1:8080/v1"),
-        ("vLLM (local)", "http://127.0.0.1:8000/v1"),
+        (
+            "LM Studio (running on this computer)",
+            "http://127.0.0.1:1234/v1",
+        ),
+        (
+            "Ollama (running on this computer)",
+            "http://127.0.0.1:11434/v1",
+        ),
+        (
+            "llama.cpp (running on this computer)",
+            "http://127.0.0.1:8080/v1",
+        ),
+        (
+            "vLLM (running on this computer)",
+            "http://127.0.0.1:8000/v1",
+        ),
     ];
 
     let mut handles = Vec::new();
@@ -85,10 +97,10 @@ pub async fn discover_minds(client: &reqwest::Client) -> Vec<DiscoveredMind> {
         }
     }
 
-    // Proven-safe CLI presets only (full path stored so `.cmd` shims on Windows work directly).
+    // Proven-safe local assistant only (full path stored so `.cmd` shims on Windows work directly).
     if let Some(claude_path) = find_on_path("claude") {
         found.push(DiscoveredMind {
-            label: "Claude CLI (command)".to_string(),
+            label: "Claude (installed on this computer)".to_string(),
             kind: MindKind::Command,
             source: "command".to_string(),
             base_url: String::new(),
@@ -113,25 +125,25 @@ pub async fn discover_minds(client: &reqwest::Client) -> Vec<DiscoveredMind> {
 
     let env_checks = [
         (
-            "Anthropic (environment key)",
+            "Anthropic (key saved on this computer)",
             MindKind::Anthropic,
             ANTHROPIC_DEFAULT_BASE,
             "ANTHROPIC_API_KEY",
         ),
         (
-            "Gemini (environment key)",
+            "Google Gemini (key saved on this computer)",
             MindKind::Gemini,
             GEMINI_DEFAULT_BASE,
             "GEMINI_API_KEY",
         ),
         (
-            "OpenAI (environment key)",
+            "OpenAI (key saved on this computer)",
             MindKind::Openai,
             OPENAI_DEFAULT_BASE,
             "OPENAI_API_KEY",
         ),
         (
-            "OpenRouter (environment key)",
+            "OpenRouter (key saved on this computer)",
             MindKind::Openai,
             "https://openrouter.ai/api/v1",
             "OPENROUTER_API_KEY",

@@ -2,9 +2,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use base64::Engine;
 use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -146,6 +147,8 @@ pub struct AddMindReq {
     #[serde(default)]
     select: bool,
     #[serde(default)]
+    defer_select: bool,
+    #[serde(default)]
     timeout_secs: Option<u64>,
 }
 
@@ -191,11 +194,12 @@ pub async fn api_minds_add(
             .into_response();
     }
 
-    let (save_res, active_mind) = {
+    let (save_res, active_mind, did_change_active) = {
         let store = state.store.lock().unwrap();
         let mut file = store.load_minds().unwrap_or_default();
         file.minds.push(cfg.clone());
-        if req.select || file.active.is_none() {
+        let should_select = !req.defer_select && (req.select || file.active.is_none());
+        if should_select {
             file.active = Some(id.clone());
         }
         let active_view = file.active.as_deref().and_then(|aid| {
@@ -204,12 +208,14 @@ pub async fn api_minds_add(
                 .find(|m| m.id == aid)
                 .map(|m| serde_json::json!({"name": m.name}))
         });
-        (store.save_minds(&file), active_view)
+        (store.save_minds(&file), active_view, should_select)
     };
 
     match save_res {
         Ok(()) => {
-            state.emit("status", serde_json::json!({"mind": active_mind}));
+            if did_change_active {
+                state.emit("status", serde_json::json!({"mind": active_mind}));
+            }
             Json(serde_json::json!({
                 "mind": {
                     "id": cfg.id,
@@ -241,6 +247,10 @@ pub struct UpdateMindReq {
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default)]
     api_key: Option<String>,
 }
 
@@ -271,6 +281,12 @@ pub async fn api_minds_update(
         }
         if let Some(model) = req.model {
             m.model = model.trim().to_string();
+        }
+        if let Some(cmd) = req.command {
+            m.command = cmd.trim().to_string();
+        }
+        if let Some(args) = req.args {
+            m.args = args;
         }
         let cloned = m.clone();
         if let Err(e) = store.save_minds(&file) {
@@ -475,10 +491,58 @@ pub async fn api_limits_set(
 
 pub async fn api_recovery_list(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let store = state.store.lock().unwrap();
+    let lives: Vec<_> = store
+        .list_summaries()
+        .into_iter()
+        .map(|s| {
+            let has_portrait = store.has_portrait(&s.id);
+            serde_json::json!({
+                "id": s.id,
+                "parent": s.parent,
+                "wish": s.wish,
+                "title": s.title,
+                "note": s.note,
+                "by": s.by,
+                "at": s.at,
+                "fate": s.fate,
+                "litter": s.litter,
+                "hasPortrait": has_portrait,
+            })
+        })
+        .collect();
     Json(serde_json::json!({
         "current": store.current_life_id(),
-        "lives": store.list_summaries()
+        "lives": lives
     }))
+}
+
+pub async fn api_recovery_portrait(
+    State(state): State<Arc<AppState>>,
+    Path(life): Path<String>,
+) -> Response {
+    let res = {
+        let store = state.store.lock().unwrap();
+        store.load_portrait(&life)
+    };
+    match res {
+        Ok(Some((bytes, mime))) => {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            Json(serde_json::json!({
+                "dataUrl": format!("data:{mime};base64,{b64}")
+            }))
+            .into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "No portrait for this version."})),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "Invalid version id."})),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]

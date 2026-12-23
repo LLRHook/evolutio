@@ -235,6 +235,18 @@ impl Store {
         Ok(None)
     }
 
+    pub fn has_portrait(&self, life_id: &str) -> bool {
+        if !self.has_life(life_id) {
+            return false;
+        }
+        ["webp", "png"].iter().any(|ext| {
+            self.root
+                .join("portraits")
+                .join(format!("{life_id}.{ext}"))
+                .is_file()
+        })
+    }
+
     pub fn save_pending_watchdog(&self, wd: &PendingWatchdog) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(wd).map_err(|e| e.to_string())?;
         atomic_write(&self.root.join("pending_watchdog.json"), &bytes)

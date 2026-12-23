@@ -30,6 +30,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(api::api_limits_get).post(api::api_limits_set),
         )
         .route("/recovery", get(api::api_recovery_list))
+        .route("/recovery/portrait/{life}", get(api::api_recovery_portrait))
         .route("/recovery/return", post(api::api_recovery_return))
         .layer(middleware::from_fn_with_state(
             state.clone(),

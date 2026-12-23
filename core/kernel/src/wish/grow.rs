@@ -292,7 +292,7 @@ pub(super) async fn grow_candidate(
                         results.push(format!("<try failed> {err}"));
                         if trial_failures >= MAX_TRIAL_RETRIES {
                             return Err(format!(
-                                "The new version could not run cleanly after {MAX_TRIAL_RETRIES} tries, so your world was left untouched. Try a simpler wish."
+                                "The new version could not run cleanly after {MAX_TRIAL_RETRIES} tries ({err}). Your world was left untouched."
                             ));
                         }
                     }
@@ -323,7 +323,7 @@ pub(super) async fn grow_candidate(
                         trial_failures += 1;
                         if trial_failures >= MAX_TRIAL_RETRIES {
                             return Err(format!(
-                                "The new version could not run cleanly after {MAX_TRIAL_RETRIES} tries, so your world was left untouched. Try a simpler wish."
+                                "The new version could not run cleanly after {MAX_TRIAL_RETRIES} tries ({err}). Your world was left untouched."
                             ));
                         }
                         results.push(format!(

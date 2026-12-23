@@ -1,7 +1,6 @@
 (() => {
   const TOKEN_KEY = "evo_keeper_token";
 
-  // Extract the keeper token from the URL fragment (#token) and immediately remove it from the URL.
   if (location.hash && location.hash.length > 1) {
     const raw = location.hash.slice(1).trim();
     if (raw) {
@@ -46,6 +45,17 @@
     return data;
   }
 
+  async function openExternal(url) {
+    try {
+      await api("/api/open-external", {
+        method: "POST",
+        body: JSON.stringify({ url }),
+      });
+    } catch (err) {
+      setStatus(err.message, true);
+    }
+  }
+
   const doneBtn = document.getElementById("done-btn");
   if (doneBtn) {
     doneBtn.addEventListener("click", async () => {
@@ -77,99 +87,723 @@
     const trimmed = text.replace(/\r\n/g, "\n");
     if (!trimmed.trim()) return [];
     const lines = trimmed.split("\n");
-    // Drop trailing empty line caused by a final newline, keep explicit `""` as empty string arg.
     while (lines.length > 0 && lines[lines.length - 1] === "") {
       lines.pop();
     }
     return lines.map((line) => (line === '""' ? "" : line));
   }
 
-  function initMinds() {
-    const listEl = document.getElementById("minds-list");
-    const discoveredEl = document.getElementById("discovered-list");
-    const backendNote = document.getElementById("secret-backend-note");
-    const refreshDiscoverBtn = document.getElementById("discover-btn");
-    const kindButtons = Array.from(document.querySelectorAll("[data-kind-choice]"));
-    const form = document.getElementById("add-mind-form");
-    const kindInput = document.getElementById("mind-kind");
-    const nameInput = document.getElementById("mind-name");
-    const urlField = document.getElementById("field-url");
-    const urlInput = document.getElementById("mind-url");
-    const keyField = document.getElementById("field-key");
-    const keyInput = document.getElementById("mind-key");
-    const modelField = document.getElementById("field-model");
-    const modelInput = document.getElementById("mind-model");
-    const modelDatalist = document.getElementById("model-options");
-    const loadModelsBtn = document.getElementById("load-models-btn");
-    const cmdField = document.getElementById("field-command");
-    const cmdInput = document.getElementById("mind-command");
-    const argsField = document.getElementById("field-args");
-    const argsInput = document.getElementById("mind-args");
-    const formFields = document.getElementById("add-mind-fields");
+  function describeConnectionFailure(rawMessage, mode) {
+    const msg = String(rawMessage || "Could not connect to this AI.");
+    const lower = msg.toLowerCase();
+    let next = "Check the details below and press Test again.";
+    if (lower.includes("access key") || lower.includes("api key") || lower.includes("401") || lower.includes("403")) {
+      next = "Check that you copied the whole secret key with no extra spaces, or create a fresh key on your provider's page and paste it below.";
+    } else if (lower.includes("credit") || lower.includes("billing") || lower.includes("402")) {
+      next = "Add credit on your provider's billing page, then press Test again.";
+    } else if (lower.includes("sign in") || lower.includes("logged in")) {
+      next = "Open the app on this computer and sign in to your account first, then press Test again.";
+    } else if (lower.includes("model") || lower.includes("404") || lower.includes("not found")) {
+      next = "Press Load models and choose one of the models shown for your account, then press Test again.";
+    } else if (lower.includes("busy") || lower.includes("429") || lower.includes("rate")) {
+      next = "Wait a few seconds and press Test again.";
+    } else if (mode === "local" || lower.includes("could not reach") || lower.includes("running")) {
+      next = "Make sure your local AI app (such as Ollama or LM Studio) is open and has at least one model downloaded, then press Check if it is running.";
+    }
+    return { title: msg, next };
+  }
 
-    const defaultUrls = {
+  function renderFeedback(el, { isError, title, next }) {
+    el.innerHTML = "";
+    el.classList.remove("hidden");
+    el.classList.toggle("error", Boolean(isError));
+    const t = document.createElement("div");
+    t.className = "feedback-title";
+    t.textContent = title;
+    el.appendChild(t);
+    if (next) {
+      const n = document.createElement("div");
+      n.className = "feedback-next";
+      n.textContent = next;
+      el.appendChild(n);
+    }
+  }
+
+  function clearFeedback(el) {
+    el.innerHTML = "";
+    el.classList.add("hidden");
+    el.classList.remove("error");
+  }
+
+  function describeConnectedMind(mind) {
+    if (mind.kind === "command") {
+      return "Runs using an app installed on this computer";
+    }
+    const url = (mind.base_url || "").toLowerCase();
+    let provider = "AI service";
+    if (mind.kind === "anthropic") provider = "Anthropic";
+    else if (mind.kind === "gemini") provider = "Google Gemini";
+    else if (url.includes("openrouter.ai")) provider = "OpenRouter";
+    else if (url.includes("127.0.0.1") || url.includes("localhost")) provider = "Local AI on this computer";
+    else if (mind.kind === "openai") provider = "OpenAI";
+    const modelPart = mind.model ? ` — ${mind.model}` : "";
+    const keyPart = mind.hasKey ? " (key saved)" : "";
+    return `${provider}${modelPart}${keyPart}`;
+  }
+
+  function initMinds() {
+    const connectedSection = document.getElementById("connected-section");
+    const listEl = document.getElementById("minds-list");
+    const stepChoose = document.getElementById("minds-step-choose");
+    const stepSetup = document.getElementById("minds-step-setup");
+    const stepOther = document.getElementById("minds-step-other");
+
+    const foundSection = document.getElementById("found-section");
+    const discoveredEl = document.getElementById("discovered-list");
+    const servicesEl = document.getElementById("services-list");
+    const discoverBtn = document.getElementById("discover-btn");
+    const openOtherBtn = document.getElementById("open-other-btn");
+
+    // Guided setup elements
+    const setupBackBtn = document.getElementById("setup-back-btn");
+    const setupHeading = document.getElementById("setup-heading");
+    const setupSummary = document.getElementById("setup-summary");
+    const setupGuide = document.getElementById("setup-guide");
+    const setupForm = document.getElementById("setup-form");
+    const setupFieldKey = document.getElementById("setup-field-key");
+    const setupKeyHint = document.getElementById("setup-key-hint");
+    const setupKey = document.getElementById("setup-key");
+    const keychainInlineNote = document.getElementById("keychain-inline-note");
+    const setupFieldLocal = document.getElementById("setup-field-local-url");
+    const localAppBtns = Array.from(document.querySelectorAll("[data-local-app]"));
+    const checkLocalBtn = document.getElementById("check-local-btn");
+    const getOllamaBtn = document.getElementById("get-ollama-btn");
+    const getLmStudioBtn = document.getElementById("get-lmstudio-btn");
+    const setupFieldModel = document.getElementById("setup-field-model");
+    const setupModelHint = document.getElementById("setup-model-hint");
+    const setupModel = document.getElementById("setup-model");
+    const setupModelOptions = document.getElementById("setup-model-options");
+    const setupLoadModelsBtn = document.getElementById("setup-load-models-btn");
+    const setupName = document.getElementById("setup-name");
+    const setupFeedback = document.getElementById("setup-feedback");
+    const setupSubmitBtn = document.getElementById("setup-submit-btn");
+    const setupRetestBtn = document.getElementById("setup-retest-btn");
+
+    // Expert "Other" elements
+    const otherBackBtn = document.getElementById("other-back-btn");
+    const otherKindBtns = Array.from(document.querySelectorAll("[data-kind-choice]"));
+    const otherForm = document.getElementById("add-mind-form");
+    const otherKind = document.getElementById("mind-kind");
+    const otherName = document.getElementById("mind-name");
+    const otherFieldUrl = document.getElementById("other-field-url");
+    const otherUrl = document.getElementById("mind-url");
+    const otherFieldKey = document.getElementById("other-field-key");
+    const otherKey = document.getElementById("mind-key");
+    const otherKeychainNote = document.getElementById("other-keychain-note");
+    const otherFieldModel = document.getElementById("other-field-model");
+    const otherModel = document.getElementById("mind-model");
+    const otherModelOptions = document.getElementById("other-model-options");
+    const otherLoadModelsBtn = document.getElementById("other-load-models-btn");
+    const otherFieldCommand = document.getElementById("other-field-command");
+    const otherCommand = document.getElementById("mind-command");
+    const otherFieldArgs = document.getElementById("other-field-args");
+    const otherArgs = document.getElementById("mind-args");
+    const otherFeedback = document.getElementById("other-feedback");
+    const otherSubmitBtn = document.getElementById("other-submit-btn");
+    const otherRetestBtn = document.getElementById("other-retest-btn");
+
+    let secretBackend = "keychain";
+    let currentChoice = null;
+    let draftMindId = null;
+    let otherDraftMindId = null;
+
+    // Alphabetical list of services on the main path. No provider is favoured in order or wording.
+    const MAIN_SERVICES = [
+      {
+        id: "anthropic",
+        title: "Anthropic (Claude)",
+        cost: "Pay as you go (usually a few cents per wish)",
+        detail: "Needs an Anthropic account and a secret access key. Sends your wishes to Anthropic's Claude models.",
+        mode: "key",
+        kind: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        keyUrl: "https://console.anthropic.com/",
+        keyUrlLabel: "Open Anthropic to get a key",
+        defaultName: "Anthropic",
+      },
+      {
+        id: "gemini",
+        title: "Google Gemini",
+        cost: "Free tier or pay as you go",
+        detail: "Needs a Google AI Studio secret access key. Sends your wishes to Google's Gemini models.",
+        mode: "key",
+        kind: "gemini",
+        baseUrl: "https://generativelanguage.googleapis.com",
+        keyUrl: "https://aistudio.google.com/",
+        keyUrlLabel: "Open Google AI Studio to get a key",
+        defaultName: "Google Gemini",
+      },
+      {
+        id: "local",
+        title: "Local AI on this computer (Ollama or LM Studio)",
+        cost: "Free and private on your computer",
+        detail: "No account or access key needed. Connects to Ollama or LM Studio running on this computer.",
+        mode: "local",
+        kind: "openai",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        defaultName: "Ollama",
+      },
+      {
+        id: "openai",
+        title: "OpenAI (ChatGPT)",
+        cost: "Pay as you go (usually a few cents per wish)",
+        detail: "Needs an OpenAI account and a secret access key. Sends your wishes to OpenAI's models.",
+        mode: "key",
+        kind: "openai",
+        baseUrl: "https://api.openai.com/v1",
+        keyUrl: "https://platform.openai.com/",
+        keyUrlLabel: "Open OpenAI to get a key",
+        defaultName: "OpenAI",
+      },
+      {
+        id: "openrouter",
+        title: "OpenRouter",
+        cost: "Pay as you go across many AI services",
+        detail: "Needs an OpenRouter secret access key. Lets you pick from many AI models with one account.",
+        mode: "key",
+        kind: "openai",
+        baseUrl: "https://openrouter.ai/api/v1",
+        keyUrl: "https://openrouter.ai/",
+        keyUrlLabel: "Open OpenRouter to get a key",
+        defaultName: "OpenRouter",
+      },
+    ];
+
+    function keychainNoteText() {
+      if (secretBackend === "file") {
+        return "Your computer's keychain is not available here, so this key is kept in a private file only your account can read. The game can never see it.";
+      }
+      return "Kept safely in your computer's keychain. The game itself can never read it.";
+    }
+
+    function showStep(step) {
+      stepChoose.classList.toggle("hidden", step !== "choose");
+      stepSetup.classList.toggle("hidden", step !== "setup");
+      stepOther.classList.toggle("hidden", step !== "other");
+      setStatus("");
+    }
+
+    function renderChoiceButton({ title, cost, detail, onClick, testId }) {
+      const li = document.createElement("li");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "choice-btn";
+      if (testId) btn.dataset.choiceId = testId;
+
+      const head = document.createElement("div");
+      head.className = "choice-head";
+      const t = document.createElement("span");
+      t.className = "choice-title";
+      t.textContent = title;
+      const c = document.createElement("span");
+      c.className = "choice-cost";
+      c.textContent = cost;
+      head.append(t, c);
+
+      const d = document.createElement("span");
+      d.className = "choice-detail";
+      d.textContent = detail;
+
+      btn.append(head, d);
+      btn.addEventListener("click", onClick);
+      li.appendChild(btn);
+      return li;
+    }
+
+    function renderMainServices() {
+      servicesEl.innerHTML = "";
+      for (const svc of MAIN_SERVICES) {
+        servicesEl.appendChild(
+          renderChoiceButton({
+            title: svc.title,
+            cost: svc.cost,
+            detail: svc.detail,
+            testId: svc.id,
+            onClick: () => openGuidedSetup({ ...svc }),
+          })
+        );
+      }
+    }
+
+    function populateModelDatalist(datalistEl, inputEl, models) {
+      datalistEl.innerHTML = "";
+      for (const m of models || []) {
+        const opt = document.createElement("option");
+        opt.value = m;
+        datalistEl.appendChild(opt);
+      }
+      if (models && models.length > 0 && !inputEl.value.trim()) {
+        inputEl.value = models[0];
+      }
+    }
+
+    function openGuidedSetup(choice) {
+      currentChoice = choice;
+      draftMindId = null;
+      clearFeedback(setupFeedback);
+      setupRetestBtn.classList.add("hidden");
+      setupSubmitBtn.disabled = false;
+      setupSubmitBtn.textContent = "Connect and test";
+
+      setupHeading.textContent = `Connect ${choice.title}`;
+      setupSummary.textContent = `${choice.cost}. ${choice.detail}`;
+      setupName.value = choice.defaultName || choice.title;
+      setupKey.value = "";
+      setupModel.value = (choice.models && choice.models[0]) || "";
+      populateModelDatalist(setupModelOptions, setupModel, choice.models || []);
+
+      const isKeyMode = choice.mode === "key";
+      const isLocalMode = choice.mode === "local";
+      const isInstalledMode = choice.mode === "installed";
+
+      setupFieldKey.classList.toggle("hidden", !isKeyMode);
+      setupFieldLocal.classList.toggle("hidden", !isLocalMode || Boolean(choice.fromDiscovered));
+      setupFieldModel.classList.toggle("hidden", isInstalledMode);
+
+      setupGuide.innerHTML = "";
+      if (isKeyMode) {
+        keychainInlineNote.textContent = keychainNoteText();
+        if (choice.importEnv) {
+          setupKeyHint.textContent =
+            "A key is already saved on this computer. Leave this blank to use it, or paste a different key.";
+          setupKey.placeholder = "Leave blank to use the saved key";
+        } else {
+          setupKeyHint.textContent =
+            "A secret key is a private password from your AI account that lets Evolutio send wishes for you.";
+          setupKey.placeholder = "Paste your secret key here";
+        }
+
+        if (choice.keyUrl) {
+          setupGuide.classList.remove("hidden");
+          const p = document.createElement("p");
+          p.textContent = choice.importEnv
+            ? "You can test with the key already on this computer, or get a new key from your account page."
+            : "Don't have a key yet? Open your provider's page, create a secret key, and paste it below.";
+          const openBtn = document.createElement("button");
+          openBtn.type = "button";
+          openBtn.textContent = choice.keyUrlLabel || "Open account page";
+          openBtn.addEventListener("click", () => openExternal(choice.keyUrl));
+          setupGuide.append(p, openBtn);
+        } else {
+          setupGuide.classList.add("hidden");
+        }
+        setupModelHint.textContent =
+          "Press Load models to see what your account offers, or type a model name.";
+      } else if (isLocalMode) {
+        setupGuide.classList.add("hidden");
+        setupModelHint.textContent = choice.models && choice.models.length
+          ? "Pick one of the models already ready on this computer."
+          : "Once your local AI app is open, press Load models to see what is ready.";
+        if (!choice.fromDiscovered) {
+          setLocalAppChoice("ollama");
+        }
+      } else {
+        // Installed app on this computer (e.g. Claude)
+        setupGuide.classList.remove("hidden");
+        const p = document.createElement("p");
+        p.textContent =
+          "Evolutio runs this app with its tools turned off, so it can only write replies and cannot touch your files or run programs. Make sure you are signed in to the app on this computer, then press Connect and test.";
+        setupGuide.appendChild(p);
+      }
+
+      showStep("setup");
+      if (isKeyMode && !choice.importEnv) {
+        setupKey.focus();
+      } else if (!isInstalledMode && !setupModel.value) {
+        setupModel.focus();
+      } else {
+        setupSubmitBtn.focus();
+      }
+    }
+
+    function setLocalAppChoice(appKey) {
+      for (const btn of localAppBtns) {
+        btn.setAttribute("aria-pressed", String(btn.dataset.localApp === appKey));
+      }
+      if (!currentChoice) return;
+      if (appKey === "lmstudio") {
+        currentChoice.baseUrl = "http://127.0.0.1:1234/v1";
+        setupName.value = "LM Studio";
+      } else {
+        currentChoice.baseUrl = "http://127.0.0.1:11434/v1";
+        setupName.value = "Ollama";
+      }
+    }
+
+    for (const btn of localAppBtns) {
+      btn.addEventListener("click", () => setLocalAppChoice(btn.dataset.localApp));
+    }
+
+    getOllamaBtn.addEventListener("click", () => openExternal("https://ollama.com/"));
+    getLmStudioBtn.addEventListener("click", () => openExternal("https://lmstudio.ai/"));
+
+    async function loadGuidedModels() {
+      if (!currentChoice) return;
+      clearFeedback(setupFeedback);
+      setStatus("Checking available models...");
+      try {
+        const res = await api("/api/minds/models", {
+          method: "POST",
+          body: JSON.stringify({
+            kind: currentChoice.kind,
+            base_url: currentChoice.baseUrl || "",
+            api_key: setupKey.value.trim(),
+            import_env: currentChoice.importEnv || "",
+          }),
+        });
+        const models = res.models || [];
+        populateModelDatalist(setupModelOptions, setupModel, models);
+        if (models.length > 0) {
+          setStatus(`Found ${models.length} models ready.`);
+        } else {
+          renderFeedback(setupFeedback, {
+            isError: true,
+            title: "No models were found yet.",
+            next: currentChoice.mode === "local"
+              ? "Download or load a model inside your local AI app, then press Check if it is running."
+              : "Type the name of a model from your account, or check your secret key.",
+          });
+          setStatus("");
+        }
+      } catch (err) {
+        setStatus("");
+        renderFeedback(
+          setupFeedback,
+          { isError: true, ...describeConnectionFailure(err.message, currentChoice.mode) }
+        );
+      }
+    }
+
+    setupLoadModelsBtn.addEventListener("click", loadGuidedModels);
+    checkLocalBtn.addEventListener("click", loadGuidedModels);
+
+    async function testAndActivateMind(mindId, mindName, feedbackEl, retestBtn, mode) {
+      const beforeList = await api("/api/minds").catch(() => ({ active: null }));
+      const activeBefore = beforeList.active || null;
+      renderFeedback(feedbackEl, {
+        isError: false,
+        title: `Testing ${mindName}...`,
+        next: "Sending a short hello to make sure the connection works before returning to the game.",
+      });
+      try {
+        const res = await api("/api/minds/test", {
+          method: "POST",
+          body: JSON.stringify({ id: mindId }),
+        });
+        const afterList = await api("/api/minds").catch(() => ({ active: activeBefore }));
+        if ((afterList.active || null) === activeBefore) {
+          await api("/api/minds/select", {
+            method: "POST",
+            body: JSON.stringify({ id: mindId }),
+          });
+        }
+        retestBtn.classList.add("hidden");
+        await loadMinds();
+
+        const doneRes = await api("/api/done", { method: "POST", body: "{}" });
+        const replySnippet = res.reply ? ` It answered: "${res.reply}"` : "";
+        if (doneRes.returned) {
+          renderFeedback(feedbackEl, {
+            isError: false,
+            title: `${mindName} is connected.${replySnippet}`,
+            next: "Returning to your game now.",
+          });
+        } else {
+          renderFeedback(feedbackEl, {
+            isError: false,
+            title: `${mindName} is connected.${replySnippet}`,
+            next: "Switch back to your game tab — any waiting wish will start right away.",
+          });
+        }
+        setStatus("");
+        return true;
+      } catch (err) {
+        retestBtn.classList.remove("hidden");
+        renderFeedback(
+          feedbackEl,
+          { isError: true, ...describeConnectionFailure(err.message, mode) }
+        );
+        setStatus("");
+        return false;
+      }
+    }
+
+    setupForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!currentChoice) return;
+      clearFeedback(setupFeedback);
+
+      const label = setupName.value.trim() || currentChoice.defaultName || currentChoice.title;
+      const keyVal = setupKey.value.trim();
+      const modelVal = setupModel.value.trim();
+
+      if (currentChoice.mode === "key" && !keyVal && !currentChoice.importEnv && !draftMindId) {
+        renderFeedback(setupFeedback, {
+          isError: true,
+          title: "Paste your secret access key first.",
+          next: "Use the button above to open your provider's page, create a key, and paste it into the field.",
+        });
+        setupKey.focus();
+        return;
+      }
+
+      if (currentChoice.mode !== "installed" && !modelVal) {
+        renderFeedback(setupFeedback, {
+          isError: true,
+          title: "Pick a model before connecting.",
+          next: "Press Load models to see what is available, or type a model name.",
+        });
+        setupModel.focus();
+        return;
+      }
+
+      setupSubmitBtn.disabled = true;
+      try {
+        if (!draftMindId) {
+          const added = await api("/api/minds/add", {
+            method: "POST",
+            body: JSON.stringify({
+              name: label,
+              kind: currentChoice.kind,
+              base_url: currentChoice.baseUrl || "",
+              model: modelVal,
+              command: currentChoice.command || "",
+              args: currentChoice.args || [],
+              api_key: keyVal,
+              import_env: currentChoice.importEnv || "",
+              defer_select: true,
+            }),
+          });
+          draftMindId = added.mind.id;
+        } else {
+          await api("/api/minds/update", {
+            method: "POST",
+            body: JSON.stringify({
+              id: draftMindId,
+              name: label,
+              base_url: currentChoice.baseUrl || "",
+              model: modelVal,
+              api_key: keyVal || undefined,
+            }),
+          });
+        }
+        setupKey.value = "";
+        await testAndActivateMind(
+          draftMindId,
+          label,
+          setupFeedback,
+          setupRetestBtn,
+          currentChoice.mode
+        );
+      } catch (err) {
+        renderFeedback(
+          setupFeedback,
+          { isError: true, ...describeConnectionFailure(err.message, currentChoice.mode) }
+        );
+      } finally {
+        setupSubmitBtn.disabled = false;
+      }
+    });
+
+    setupRetestBtn.addEventListener("click", async () => {
+      if (!draftMindId || !currentChoice) return;
+      const label = setupName.value.trim() || currentChoice.defaultName || currentChoice.title;
+      setupRetestBtn.disabled = true;
+      try {
+        await testAndActivateMind(
+          draftMindId,
+          label,
+          setupFeedback,
+          setupRetestBtn,
+          currentChoice.mode
+        );
+      } finally {
+        setupRetestBtn.disabled = false;
+      }
+    });
+
+    setupBackBtn.addEventListener("click", async () => {
+      if (draftMindId) {
+        try {
+          await api("/api/minds/remove", {
+            method: "POST",
+            body: JSON.stringify({ id: draftMindId }),
+          });
+        } catch {}
+        draftMindId = null;
+        await loadMinds();
+      }
+      showStep("choose");
+    });
+
+    // Expert "Other (advanced)" path
+    const otherDefaultUrls = {
       anthropic: "https://api.anthropic.com",
       gemini: "https://generativelanguage.googleapis.com",
       openai: "https://api.openai.com/v1",
       command: "",
     };
 
-    function selectKind(kind, prefill = null) {
-      kindInput.value = kind;
-      for (const btn of kindButtons) {
+    function selectOtherKind(kind) {
+      otherKind.value = kind;
+      for (const btn of otherKindBtns) {
         btn.setAttribute("aria-pressed", String(btn.dataset.kindChoice === kind));
       }
-      formFields.classList.remove("hidden");
       const isCmd = kind === "command";
-      urlField.classList.toggle("hidden", isCmd);
-      keyField.classList.toggle("hidden", isCmd);
-      modelField.classList.toggle("hidden", isCmd);
-      cmdField.classList.toggle("hidden", !isCmd);
-      argsField.classList.toggle("hidden", !isCmd);
-
-      if (prefill) {
-        nameInput.value = prefill.label || "";
-        urlInput.value = prefill.base_url || defaultUrls[kind] || "";
-        modelInput.value = (prefill.models && prefill.models[0]) || "";
-        cmdInput.value = prefill.command || "";
-        argsInput.value = formatArgsLines(prefill.args || []);
-        keyInput.value = "";
-        keyInput.placeholder = prefill.env_var
-          ? `Leave blank to import from ${prefill.env_var}`
-          : "Paste your secret key (optional for local servers)";
-        form.dataset.importEnv = prefill.env_var || "";
-      } else {
-        urlInput.value = defaultUrls[kind] || "";
-        argsInput.value = "";
-        keyInput.placeholder = "Paste your secret key (optional for local servers)";
-        form.dataset.importEnv = "";
+      otherFieldUrl.classList.toggle("hidden", isCmd);
+      otherFieldKey.classList.toggle("hidden", isCmd);
+      otherFieldModel.classList.toggle("hidden", isCmd);
+      otherFieldCommand.classList.toggle("hidden", !isCmd);
+      otherFieldArgs.classList.toggle("hidden", !isCmd);
+      otherKeychainNote.textContent = keychainNoteText();
+      if (!isCmd) {
+        otherUrl.value = otherDefaultUrls[kind] || "";
       }
-      nameInput.focus();
     }
 
-    for (const btn of kindButtons) {
-      btn.addEventListener("click", () => selectKind(btn.dataset.kindChoice));
+    for (const btn of otherKindBtns) {
+      btn.addEventListener("click", () => selectOtherKind(btn.dataset.kindChoice));
     }
+
+    openOtherBtn.addEventListener("click", () => {
+      otherDraftMindId = null;
+      clearFeedback(otherFeedback);
+      otherRetestBtn.classList.add("hidden");
+      selectOtherKind("openai");
+      showStep("other");
+      otherName.focus();
+    });
+
+    otherBackBtn.addEventListener("click", async () => {
+      if (otherDraftMindId) {
+        try {
+          await api("/api/minds/remove", {
+            method: "POST",
+            body: JSON.stringify({ id: otherDraftMindId }),
+          });
+        } catch {}
+        otherDraftMindId = null;
+        await loadMinds();
+      }
+      showStep("choose");
+    });
+
+    otherLoadModelsBtn.addEventListener("click", async () => {
+      clearFeedback(otherFeedback);
+      setStatus("Loading models from endpoint...");
+      try {
+        const res = await api("/api/minds/models", {
+          method: "POST",
+          body: JSON.stringify({
+            kind: otherKind.value,
+            base_url: otherUrl.value.trim(),
+            api_key: otherKey.value.trim(),
+          }),
+        });
+        populateModelDatalist(otherModelOptions, otherModel, res.models || []);
+        setStatus(`Found ${(res.models || []).length} models.`);
+      } catch (err) {
+        setStatus("");
+        renderFeedback(
+          otherFeedback,
+          { isError: true, ...describeConnectionFailure(err.message, "other") }
+        );
+      }
+    });
+
+    otherForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      clearFeedback(otherFeedback);
+      const kind = otherKind.value;
+      const label = otherName.value.trim();
+      const args = parseArgsLines(otherArgs.value);
+      otherSubmitBtn.disabled = true;
+      try {
+        if (!otherDraftMindId) {
+          const added = await api("/api/minds/add", {
+            method: "POST",
+            body: JSON.stringify({
+              name: label,
+              kind,
+              base_url: otherUrl.value.trim(),
+              model: otherModel.value.trim(),
+              command: otherCommand.value.trim(),
+              args,
+              api_key: otherKey.value.trim(),
+              defer_select: true,
+            }),
+          });
+          otherDraftMindId = added.mind.id;
+        } else {
+          await api("/api/minds/update", {
+            method: "POST",
+            body: JSON.stringify({
+              id: otherDraftMindId,
+              name: label,
+              base_url: otherUrl.value.trim(),
+              model: otherModel.value.trim(),
+              command: otherCommand.value.trim(),
+              args,
+              api_key: otherKey.value.trim() || undefined,
+            }),
+          });
+        }
+        otherKey.value = "";
+        await testAndActivateMind(
+          otherDraftMindId,
+          label,
+          otherFeedback,
+          otherRetestBtn,
+          kind === "command" ? "installed" : "other"
+        );
+      } catch (err) {
+        renderFeedback(
+          otherFeedback,
+          { isError: true, ...describeConnectionFailure(err.message, "other") }
+        );
+      } finally {
+        otherSubmitBtn.disabled = false;
+      }
+    });
+
+    otherRetestBtn.addEventListener("click", async () => {
+      if (!otherDraftMindId) return;
+      otherRetestBtn.disabled = true;
+      try {
+        await testAndActivateMind(
+          otherDraftMindId,
+          otherName.value.trim() || "Mind",
+          otherFeedback,
+          otherRetestBtn,
+          "other"
+        );
+      } finally {
+        otherRetestBtn.disabled = false;
+      }
+    });
 
     async function loadMinds() {
       const data = await api("/api/minds");
-      if (data.secretBackend === "file") {
-        backendNote.textContent =
-          "Your computer's keychain was not available, so access keys are kept in a private file only your account can read.";
-      } else {
-        backendNote.textContent =
-          "Access keys are stored in your operating system's keychain and are never visible to the game.";
-      }
+      secretBackend = data.secretBackend || "keychain";
+      keychainInlineNote.textContent = keychainNoteText();
+      otherKeychainNote.textContent = keychainNoteText();
 
       listEl.innerHTML = "";
       if (!data.minds || data.minds.length === 0) {
-        const li = document.createElement("li");
-        li.className = "note";
-        li.textContent =
-          "No mind is connected yet. The game still runs on its own, and you can connect a mind below whenever you want to make wishes.";
-        listEl.appendChild(li);
+        connectedSection.classList.add("hidden");
         return;
       }
+      connectedSection.classList.remove("hidden");
 
       for (const mind of data.minds) {
         const li = document.createElement("li");
@@ -188,11 +822,7 @@
         }
         const meta = document.createElement("div");
         meta.className = "row-meta";
-        const detail =
-          mind.kind === "command"
-            ? `Command: ${mind.command}`
-            : `${mind.kind} — ${mind.model || "no model chosen"}`;
-        meta.textContent = mind.hasKey ? `${detail} (key saved)` : detail;
+        meta.textContent = describeConnectedMind(mind);
         main.append(title, meta);
 
         const actions = document.createElement("div");
@@ -202,7 +832,7 @@
           const useBtn = document.createElement("button");
           useBtn.type = "button";
           useBtn.className = "primary";
-          useBtn.textContent = "Use this mind";
+          useBtn.textContent = "Use this AI";
           useBtn.addEventListener("click", async () => {
             try {
               await api("/api/minds/select", {
@@ -232,7 +862,8 @@
               res.reply ? `${mind.name} answered: ${res.reply}` : `${mind.name} answered cleanly.`
             );
           } catch (err) {
-            setStatus(err.message, true);
+            const info = describeConnectionFailure(err.message, "key");
+            setStatus(`${info.title} ${info.next}`, true);
           }
         });
         actions.appendChild(testBtn);
@@ -261,117 +892,90 @@
     }
 
     async function runDiscovery() {
-      discoveredEl.innerHTML = '<li class="note">Looking for local servers, tools and keys...</li>';
       try {
         const res = await api("/api/minds/discover");
         discoveredEl.innerHTML = "";
         if (!res.found || res.found.length === 0) {
-          const li = document.createElement("li");
-          li.className = "note";
-          li.textContent =
-            "Nothing was found automatically. You can connect any mind manually below.";
-          discoveredEl.appendChild(li);
+          foundSection.classList.add("hidden");
           return;
         }
+        foundSection.classList.remove("hidden");
         for (const item of res.found) {
-          const li = document.createElement("li");
-          li.className = "row";
-          const main = document.createElement("div");
-          main.className = "row-main";
-          const title = document.createElement("div");
-          title.className = "row-title";
-          title.textContent = item.label;
-          const meta = document.createElement("div");
-          meta.className = "row-meta";
+          let cost = "";
+          let detail = "";
+          let mode = "key";
+          let keyUrl = "";
+          let keyUrlLabel = "";
           if (item.source === "local") {
-            meta.textContent = item.models.length
-              ? `Running on this computer (${item.models.length} models ready)`
-              : "Running on this computer";
+            mode = "local";
+            cost = "Free and private on your computer";
+            detail = item.models && item.models.length
+              ? `Running on this computer with ${item.models.length} models ready. No account or key needed.`
+              : "Running on this computer. No account or key needed.";
           } else if (item.source === "command") {
-            meta.textContent = "Command-line assistant with shell, file, search and MCP tools off";
+            mode = "installed";
+            cost = "Uses your existing account on this computer";
+            detail =
+              "Already installed here; no separate key needed. Tools are turned off so it only writes replies for Evolutio.";
           } else {
-            meta.textContent = "Access key already set in your environment";
+            mode = "key";
+            cost = "Pay as you go through your account";
+            detail = "A secret key is already saved on this computer. Pick a model and test.";
+            if (item.kind === "anthropic") {
+              keyUrl = "https://console.anthropic.com/";
+              keyUrlLabel = "Open Anthropic account";
+            } else if (item.kind === "gemini") {
+              keyUrl = "https://aistudio.google.com/";
+              keyUrlLabel = "Open Google AI Studio";
+            } else if ((item.base_url || "").includes("openrouter")) {
+              keyUrl = "https://openrouter.ai/";
+              keyUrlLabel = "Open OpenRouter account";
+            } else {
+              keyUrl = "https://platform.openai.com/";
+              keyUrlLabel = "Open OpenAI account";
+            }
           }
-          main.append(title, meta);
 
-          const actions = document.createElement("div");
-          actions.className = "row-actions";
-          const pick = document.createElement("button");
-          pick.type = "button";
-          pick.textContent = "Set up";
-          pick.addEventListener("click", () => {
-            selectKind(item.kind, item);
-            setStatus(`Ready to finish setting up ${item.label}.`);
-          });
-          actions.appendChild(pick);
-          li.append(main, actions);
-          discoveredEl.appendChild(li);
+          const shortName = item.label.replace(/\s*\(.*\)$/, "").trim() || item.label;
+          discoveredEl.appendChild(
+            renderChoiceButton({
+              title: item.label,
+              cost,
+              detail,
+              testId: `found-${shortName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
+              onClick: () =>
+                openGuidedSetup({
+                  title: item.label,
+                  defaultName: shortName,
+                  cost,
+                  detail,
+                  mode,
+                  kind: item.kind,
+                  baseUrl: item.base_url || "",
+                  command: item.command || "",
+                  args: item.args || [],
+                  importEnv: item.env_var || "",
+                  models: item.models || [],
+                  keyUrl,
+                  keyUrlLabel,
+                  fromDiscovered: true,
+                }),
+            })
+          );
         }
       } catch (err) {
-        discoveredEl.innerHTML = "";
+        foundSection.classList.add("hidden");
         setStatus(err.message, true);
       }
     }
 
-    loadModelsBtn.addEventListener("click", async () => {
-      setStatus("Asking the server for its available models...");
-      try {
-        const res = await api("/api/minds/models", {
-          method: "POST",
-          body: JSON.stringify({
-            kind: kindInput.value,
-            base_url: urlInput.value.trim(),
-            api_key: keyInput.value.trim(),
-            import_env: form.dataset.importEnv || "",
-          }),
-        });
-        modelDatalist.innerHTML = "";
-        for (const m of res.models || []) {
-          const opt = document.createElement("option");
-          opt.value = m;
-          modelDatalist.appendChild(opt);
-        }
-        if (res.models && res.models.length > 0 && !modelInput.value) {
-          modelInput.value = res.models[0];
-        }
-        setStatus(`Found ${(res.models || []).length} models.`);
-      } catch (err) {
-        setStatus(err.message, true);
-      }
+    discoverBtn.addEventListener("click", () => {
+      setStatus("Looking on this computer...");
+      runDiscovery().then(() => setStatus(""));
     });
 
-    form.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const kind = kindInput.value;
-      if (!kind) {
-        setStatus("Choose a kind of mind first.", true);
-        return;
-      }
-      const args = parseArgsLines(argsInput.value);
-      try {
-        const res = await api("/api/minds/add", {
-          method: "POST",
-          body: JSON.stringify({
-            name: nameInput.value.trim(),
-            kind,
-            base_url: urlInput.value.trim(),
-            model: modelInput.value.trim(),
-            command: cmdInput.value.trim(),
-            args,
-            api_key: keyInput.value.trim(),
-            import_env: form.dataset.importEnv || "",
-            select: true,
-          }),
-        });
-        keyInput.value = "";
-        setStatus(`Saved ${res.mind.name} and selected it as your active mind.`);
-        await loadMinds();
-      } catch (err) {
-        setStatus(err.message, true);
-      }
-    });
-
-    refreshDiscoverBtn.addEventListener("click", runDiscovery);
+    renderMainServices();
+    showStep("choose");
     loadMinds();
     runDiscovery();
   }
@@ -414,6 +1018,14 @@
     });
   }
 
+  function formatVersionMaker(by) {
+    const clean = String(by || "").trim();
+    if (!clean || clean === "first") return "Starting cell";
+    if (clean === "hand") return "Edited by hand";
+    if (clean === "seed") return "Grown from a shared seed";
+    return `Shaped by ${clean}`;
+  }
+
   function initRecovery() {
     const listEl = document.getElementById("lives-list");
     const showAllEl = document.getElementById("show-all-fates");
@@ -436,6 +1048,27 @@
       for (const life of visible) {
         const li = document.createElement("li");
         li.className = "row";
+
+        const leading = document.createElement("div");
+        leading.className = "row-leading";
+
+        const portraitSlot = document.createElement("span");
+        portraitSlot.className = "life-portrait-empty";
+        portraitSlot.setAttribute("aria-hidden", "true");
+        leading.appendChild(portraitSlot);
+
+        if (life.hasPortrait) {
+          api(`/api/recovery/portrait/${encodeURIComponent(life.id)}`)
+            .then((res) => {
+              if (!res || !res.dataUrl) return;
+              const img = document.createElement("img");
+              img.className = "life-portrait";
+              img.alt = `Portrait of ${life.title || "version"}`;
+              img.src = res.dataUrl;
+              portraitSlot.replaceWith(img);
+            })
+            .catch(() => {});
+        }
 
         const main = document.createElement("div");
         main.className = "row-main";
@@ -461,10 +1094,13 @@
 
         const meta = document.createElement("div");
         meta.className = "row-meta";
-        const wishPart = life.wish ? `Wish: "${life.wish}". ` : "";
-        const notePart = life.note ? `${life.note} ` : "";
-        meta.textContent = `${wishPart}${notePart}(by ${life.by})`;
+        const parts = [];
+        parts.push(formatVersionMaker(life.by));
+        if (life.wish) parts.push(`Wish: "${life.wish}"`);
+        if (life.note) parts.push(life.note);
+        meta.textContent = parts.join(" — ");
         main.append(title, meta);
+        leading.appendChild(main);
 
         const actions = document.createElement("div");
         actions.className = "row-actions";
@@ -488,7 +1124,7 @@
           actions.appendChild(btn);
         }
 
-        li.append(main, actions);
+        li.append(leading, actions);
         listEl.appendChild(li);
       }
     }

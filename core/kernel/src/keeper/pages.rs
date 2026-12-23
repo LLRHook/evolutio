@@ -92,73 +92,144 @@ pub async fn page_minds() -> Html<String> {
     render_shell(
         "minds",
         "Minds",
-        r#"<h1>Choose a mind</h1>
-<p class="lead">A mind is the AI helper that turns your wishes into changes in the game. Without one, the first cell still lives and evolves on its own.</p>
-<p id="secret-backend-note" class="note"></p>
+        r#"<section id="connected-section" class="hidden">
+  <h2>Connected now</h2>
+  <ul id="minds-list" class="list"></ul>
+</section>
 
-<h2>Connected minds</h2>
-<ul id="minds-list" class="list"></ul>
+<section id="minds-step-choose">
+  <h1>Which AI do you use?</h1>
+  <p class="lead">Pick an AI helper to turn your wishes into changes in the game. Without one, the first cell still lives and evolves on its own.</p>
 
-<h2>Found on this computer</h2>
-<p class="note">Local AI servers, locked-down assistant presets, and keys already set in your environment appear here in alphabetical order.</p>
-<p><button type="button" id="discover-btn">Look again</button></p>
-<ul id="discovered-list" class="list"></ul>
+  <div id="found-section" class="hidden">
+    <h2>Found on this computer</h2>
+    <p class="note">Already ready on this computer. Pick one to connect in a single step.</p>
+    <ul id="discovered-list" class="choice-list"></ul>
+  </div>
 
-<h2>Connect another mind</h2>
-<p class="note">First choose what kind of mind you want to connect.</p>
-<div class="step-choices" role="group" aria-label="Mind kind">
-  <button type="button" data-kind-choice="anthropic" aria-pressed="false">Anthropic</button>
-  <button type="button" data-kind-choice="command" aria-pressed="false">Command on this computer</button>
-  <button type="button" data-kind-choice="gemini" aria-pressed="false">Gemini</button>
-  <button type="button" data-kind-choice="openai" aria-pressed="false">OpenAI-compatible server</button>
-</div>
+  <div id="services-section">
+    <h2>Pick a service</h2>
+    <ul id="services-list" class="choice-list"></ul>
+    <p class="other-wrap">
+      <button type="button" id="open-other-btn" class="quiet">Other (advanced)</button>
+      <button type="button" id="discover-btn" class="quiet">Look again on this computer</button>
+    </p>
+  </div>
+</section>
 
-<form id="add-mind-form" class="stack">
-  <input type="hidden" id="mind-kind" value="">
-  <div id="add-mind-fields" class="stack hidden">
+<section id="minds-step-setup" class="hidden">
+  <p><button type="button" id="setup-back-btn" class="quiet">&larr; Choose a different AI</button></p>
+  <h1 id="setup-heading">Connect your AI</h1>
+  <p id="setup-summary" class="lead"></p>
+
+  <div id="setup-guide" class="guide-block hidden"></div>
+  <div id="setup-feedback" class="feedback hidden" role="alert"></div>
+
+  <form id="setup-form" class="stack">
+    <div class="field hidden" id="setup-field-key">
+      <label for="setup-key">Secret access key</label>
+      <span class="hint" id="setup-key-hint">Paste the secret key from your provider's account page.</span>
+      <input type="password" id="setup-key" autocomplete="off">
+      <p id="keychain-inline-note" class="keychain-note"></p>
+    </div>
+
+    <div class="field hidden" id="setup-field-local-url">
+      <label for="setup-local-app">Local AI app</label>
+      <span class="hint">Pick the app running on this computer, then check for ready models.</span>
+      <div class="step-choices" id="local-app-choices" role="group" aria-label="Local AI app">
+        <button type="button" data-local-app="lmstudio" aria-pressed="false">LM Studio</button>
+        <button type="button" data-local-app="ollama" aria-pressed="true">Ollama</button>
+      </div>
+      <div class="inline-actions">
+        <button type="button" id="check-local-btn">Check if it is running</button>
+        <button type="button" id="get-ollama-btn" class="quiet">Get Ollama</button>
+        <button type="button" id="get-lmstudio-btn" class="quiet">Get LM Studio</button>
+      </div>
+    </div>
+
+    <div class="field hidden" id="setup-field-model">
+      <label for="setup-model">Model</label>
+      <span class="hint" id="setup-model-hint">Load the models available on your account, or type one by name.</span>
+      <div class="model-row">
+        <input type="text" id="setup-model" list="setup-model-options" placeholder="Choose or type a model">
+        <button type="button" id="setup-load-models-btn">Load models</button>
+      </div>
+      <datalist id="setup-model-options"></datalist>
+    </div>
+
+    <div class="field" id="setup-field-name">
+      <label for="setup-name">Label</label>
+      <span class="hint">Shown when you look back at your versions.</span>
+      <input type="text" id="setup-name" required>
+    </div>
+
+    <div class="inline-actions">
+      <button type="submit" id="setup-submit-btn" class="primary">Connect and test</button>
+      <button type="button" id="setup-retest-btn" class="hidden">Test again</button>
+    </div>
+  </form>
+</section>
+
+<section id="minds-step-other" class="hidden">
+  <p><button type="button" id="other-back-btn" class="quiet">&larr; Back to main choices</button></p>
+  <h1>Other (advanced)</h1>
+  <p class="lead">For experts: connect any custom endpoint, base URL, or local CLI command with an exact argument list.</p>
+
+  <div class="step-choices" role="group" aria-label="Connection kind">
+    <button type="button" data-kind-choice="anthropic" aria-pressed="false">Anthropic API</button>
+    <button type="button" data-kind-choice="command" aria-pressed="false">CLI command</button>
+    <button type="button" data-kind-choice="gemini" aria-pressed="false">Gemini API</button>
+    <button type="button" data-kind-choice="openai" aria-pressed="true">OpenAI-compatible endpoint</button>
+  </div>
+
+  <div id="other-feedback" class="feedback hidden" role="alert"></div>
+
+  <form id="add-mind-form" class="stack">
+    <input type="hidden" id="mind-kind" value="openai">
     <div class="field">
       <label for="mind-name">Name</label>
-      <span class="hint">Any label you will recognise later.</span>
       <input type="text" id="mind-name" required>
     </div>
 
-    <div class="field" id="field-url">
-      <label for="mind-url">Server address</label>
-      <span class="hint">Leave the suggested address for hosted services, or enter a local server address. Changing this later clears the saved key.</span>
-      <input type="url" id="mind-url">
+    <div class="field" id="other-field-url">
+      <label for="mind-url">Base URL / endpoint</label>
+      <span class="hint">Changing this later clears any saved key.</span>
+      <input type="url" id="mind-url" value="https://api.openai.com/v1">
     </div>
 
-    <div class="field" id="field-key">
-      <label for="mind-key">Access key</label>
-      <span class="hint">The secret password your provider gave you. Leave blank for local servers that do not need one.</span>
+    <div class="field" id="other-field-key">
+      <label for="mind-key">API key or token (optional for local servers)</label>
       <input type="password" id="mind-key" autocomplete="off">
+      <p id="other-keychain-note" class="keychain-note"></p>
     </div>
 
-    <div class="field" id="field-model">
+    <div class="field" id="other-field-model">
       <label for="mind-model">Model</label>
-      <span class="hint">Ask the server for its models, or type a model name.</span>
-      <input type="text" id="mind-model" list="model-options">
-      <datalist id="model-options"></datalist>
-      <div><button type="button" id="load-models-btn">Load models</button></div>
+      <div class="model-row">
+        <input type="text" id="mind-model" list="other-model-options">
+        <button type="button" id="other-load-models-btn">Load models</button>
+      </div>
+      <datalist id="other-model-options"></datalist>
     </div>
 
-    <div class="field hidden" id="field-command">
-      <label for="mind-command">Program path or name</label>
-      <span class="hint">A program you add here runs on your computer and may be able to act on the computer unless you pass flags that turn its tools off.</span>
+    <div class="field hidden" id="other-field-command">
+      <label for="mind-command">Command program path or name</label>
+      <span class="hint">Runs directly without a shell. Pass flags that disable file, shell, and MCP tools if the tool offers them.</span>
       <input type="text" id="mind-command">
     </div>
 
-    <div class="field hidden" id="field-args">
+    <div class="field hidden" id="other-field-args">
       <label for="mind-args">Arguments, one per line (optional)</label>
-      <span class="hint">Passed directly to the program as an exact list without a shell. Write "" on a line for an empty argument.</span>
+      <span class="hint">Passed as an exact argument list. Write "" on a line for an empty argument.</span>
       <textarea id="mind-args" rows="4"></textarea>
     </div>
 
-    <div>
-      <button type="submit" class="primary">Save mind</button>
+    <div class="inline-actions">
+      <button type="submit" id="other-submit-btn" class="primary">Save and test</button>
+      <button type="button" id="other-retest-btn" class="hidden">Test again</button>
     </div>
-  </div>
-</form>"#,
+  </form>
+</section>"#,
     )
 }
 
