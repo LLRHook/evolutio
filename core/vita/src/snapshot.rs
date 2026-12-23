@@ -16,7 +16,9 @@ use crate::world::{Creature, ExportBuffers, Segment, World};
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"VITA";
 pub const SNAPSHOT_VERSION: u32 = 2;
+const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SNAPSHOT_CREATURES: usize = 8192;
+const MAX_SNAPSHOT_SPECIES: usize = MAX_SNAPSHOT_CREATURES + MAX_STORED_SPECIES * 2;
 const MAX_SNAPSHOT_SEGMENTS: usize = 64;
 
 struct Writer {
@@ -290,10 +292,31 @@ pub fn encode_snapshot(world: &World) -> Vec<u8> {
     w.opt_u64(m.first_shell);
     w.opt_u64(m.first_store);
 
-    // Species table
+    // Species table (cap matches decode_snapshot's MAX_SNAPSHOT_SPECIES so Vita always reads what it writes)
     w.u32(world.ecology.next_species_id);
-    w.u32(world.ecology.species.len() as u32);
-    for sp in &world.ecology.species {
+    let species_to_write: Vec<&SpeciesRecord> =
+        if world.ecology.species.len() <= MAX_SNAPSHOT_SPECIES {
+            world.ecology.species.iter().collect()
+        } else {
+            let mut living: Vec<&SpeciesRecord> = world
+                .ecology
+                .species
+                .iter()
+                .filter(|s| s.population > 0)
+                .collect();
+            let mut extinct: Vec<&SpeciesRecord> = world
+                .ecology
+                .species
+                .iter()
+                .filter(|s| s.population == 0)
+                .collect();
+            extinct.sort_by_key(|a| core::cmp::Reverse(a.peak_population));
+            living.extend(extinct);
+            living.truncate(MAX_SNAPSHOT_SPECIES);
+            living
+        };
+    w.u32(species_to_write.len() as u32);
+    for sp in species_to_write {
         w.u32(sp.id);
         w.u32(sp.parent);
         w.u64(sp.first_seen);
@@ -368,7 +391,7 @@ pub fn encode_snapshot(world: &World) -> Vec<u8> {
 /// Decode a snapshot, optionally applying a laws override patch.
 /// Returns `None` on any corruption, truncation, bad magic, bad checksum, or hostile lengths.
 pub fn decode_snapshot(bytes: &[u8], laws_patch: Option<&str>) -> Option<World> {
-    if bytes.len() < 12 {
+    if bytes.len() < 12 || bytes.len() > MAX_SNAPSHOT_BYTES {
         return None;
     }
     let payload_len = bytes.len() - 4;
@@ -402,7 +425,7 @@ pub fn decode_snapshot(bytes: &[u8], laws_patch: Option<&str>) -> Option<World> 
 
     let laws_bytes = r.bytes_bounded(64 * 1024)?;
     let laws_str = core::str::from_utf8(laws_bytes).ok()?;
-    let mut laws = Laws::from_json_lenient(laws_str);
+    let laws = Laws::from_json_lenient(laws_str);
 
     // Fields
     let fw = r.u32()? as usize;
@@ -447,7 +470,7 @@ pub fn decode_snapshot(bytes: &[u8], laws_patch: Option<&str>) -> Option<World> 
     // Species
     let next_species_id = r.u32()?;
     let n_species = r.u32()? as usize;
-    if n_species > MAX_STORED_SPECIES * 2 {
+    if n_species > MAX_SNAPSHOT_SPECIES {
         return None;
     }
     let mut species = Vec::with_capacity(n_species);
@@ -683,7 +706,6 @@ pub fn decode_snapshot(bytes: &[u8], laws_patch: Option<&str>) -> Option<World> 
     if let Some(patch) = laws_patch
         && !patch.trim().is_empty()
     {
-        laws.patch_json(patch);
         world.patch_laws_json(patch);
     }
     world.sync_exports();

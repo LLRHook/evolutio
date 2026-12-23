@@ -415,12 +415,14 @@ impl World {
 
     /// Patch laws live while keeping the world running cleanly.
     pub fn patch_laws_json(&mut self, json: &str) {
-        let old_w = self.laws.world_width;
-        let old_h = self.laws.world_height;
+        let before = self.laws.clone();
         self.laws.patch_json(json);
-        if (old_w - self.laws.world_width).abs() > 1e-3
-            || (old_h - self.laws.world_height).abs() > 1e-3
-        {
+        if self.laws == before {
+            return;
+        }
+        let dims_changed = (before.world_width - self.laws.world_width).abs() > 1e-3
+            || (before.world_height - self.laws.world_height).abs() > 1e-3;
+        if dims_changed {
             self.fields.update_dimensions(&self.laws);
             for c in &mut self.creatures {
                 for s in &mut c.segs {
@@ -429,7 +431,12 @@ impl World {
                 }
             }
         }
-        self.fields.recompute_light(&self.laws);
+        if dims_changed
+            || (before.light_intensity - self.laws.light_intensity).abs() > 1e-6
+            || (before.light_contrast - self.laws.light_contrast).abs() > 1e-6
+        {
+            self.fields.recompute_light(&self.laws);
+        }
         for c in &mut self.creatures {
             c.recompute_stats(&self.laws);
             c.energy = c.energy.min(c.max_energy);

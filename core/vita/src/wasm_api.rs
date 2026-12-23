@@ -11,7 +11,7 @@ use crate::snapshot::{decode_snapshot, encode_snapshot};
 use crate::world::World;
 
 const MAX_WORLDS: usize = 64;
-const MAX_ALLOC: usize = 32 * 1024 * 1024;
+const MAX_ALLOC: usize = 64 * 1024 * 1024;
 
 struct State {
     worlds: Vec<Option<Box<World>>>,

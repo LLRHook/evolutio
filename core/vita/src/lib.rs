@@ -454,8 +454,16 @@ mod tests {
         assert_eq!(w.creatures[idx].genome.segments[1].radial, 5);
         assert_eq!(w.creatures[idx].segs.len(), 1 + 5 * 2);
 
-        // Force radial = 4 in memory and snapshot it (simulating a legacy v2 snapshot)
+        // Force BOTH radial = 4 in genome AND 4 child arms in segs (simulating a legacy v2 snapshot
+        // actually built with 4 arms, so turning off the snapshot repair immediately fails this test).
         w.creatures[idx].genome.segments[1].radial = 4;
+        w.creatures[idx].segs.truncate(1 + 4 * 2);
+        let before_arms: usize = w.creatures[idx]
+            .segs
+            .iter()
+            .filter(|s| s.parent == 0)
+            .count();
+        assert_eq!(before_arms, 4, "pre-condition: legacy snapshot has 4 arms");
         let bytes = encode_snapshot(&w);
         let restored = decode_snapshot(&bytes, None).expect("restore ok");
         assert_eq!(restored.creatures[idx].genome.segments[1].radial, 5);
@@ -465,5 +473,62 @@ mod tests {
             .filter(|s| s.parent == 0)
             .count();
         assert_eq!(arms, 5, "snapshot restore must repair radial=4 to 5 arms");
+        assert_eq!(restored.creatures[idx].segs.len(), 1 + 5 * 2);
+    }
+
+    #[test]
+    fn snapshot_roundtrips_past_512_living_species() {
+        let laws = Laws {
+            mutation_rate: 0.5,
+            species_threshold: 0.25,
+            light_intensity: 1.5,
+            ..Laws::default()
+        };
+        let mut w = World::new(7, laws);
+        // Spawn 600 distinct-species creatures so living species exceed 512.
+        for i in 0..600_u32 {
+            let mut g = genome::Genome::first_cell();
+            g.hue = (i as f32 * 0.013) % 1.0;
+            g.segments[0].radius = 5.0 + (i % 11) as f32 * 0.6;
+            g.brain.bias[0] = ((i % 40) as f32 - 20.0) * 0.1;
+            let json = serde_json::to_string(&g).unwrap();
+            let x = 80.0 + ((i * 53) % 1240) as f32;
+            let y = 80.0 + ((i * 37) % 740) as f32;
+            let idx = w.spawn_json(&json, x, y);
+            assert!(idx >= 0);
+            w.creatures[idx as usize].species = 100 + i;
+            w.ecology.species.push(species::SpeciesRecord {
+                id: 100 + i,
+                name: format!("Sp{i}"),
+                parent: 1,
+                first_seen: 1,
+                extinct_at: None,
+                population: 1,
+                peak_population: 1,
+                traits: species::SpeciesTraits::default(),
+                founder: g,
+            });
+        }
+        assert!(w.ecology.species.len() > 512);
+        let bytes = encode_snapshot(&w);
+        let restored = decode_snapshot(&bytes, None).expect("must read snapshot with >512 species");
+        assert_eq!(restored.creatures.len(), w.creatures.len());
+        assert_eq!(restored.ecology.species.len(), w.ecology.species.len());
+    }
+
+    #[test]
+    fn restore_with_identical_laws_patch_is_bit_exact() {
+        let mut w1 = World::new(23, Laws::default());
+        w1.step(600);
+        let snap = encode_snapshot(&w1);
+        let same_laws = w1.laws.to_json();
+        let mut w2 = decode_snapshot(&snap, Some(&same_laws)).expect("restore ok");
+        w1.step(1200);
+        w2.step(1200);
+        assert_eq!(
+            w1.state_hash(),
+            w2.state_hash(),
+            "restoring with identical laws must resume bit-for-bit identically"
+        );
     }
 }
