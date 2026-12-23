@@ -122,11 +122,10 @@ try {
   if (!s2AfterReload.queue || s2AfterReload.queue.length < 1) {
     throw new Error(`S2 queued milestones lost across save/reload: ${JSON.stringify(s2AfterReload)}`);
   }
-  await tab.eval(`document.getElementById("game-frame").contentWindow.__evolutioGame.setTurningPointDelaysForTest(100, 100)`);
+  await tab.eval(`document.getElementById("game-frame").contentWindow.__evolutioGame.setTurningPointDelaysForTest(100, 45000)`);
   await waitFor("S2 real tick delivered queued milestone into stirring coil", () => tab.eval(`window.__evolutioFrame.coilState === "stirring"`), 8000);
   await tab.eval(`document.getElementById("action-dismiss").click()`);
   await waitFor("S2 dismissed stirring back to resting", () => tab.eval(`window.__evolutioFrame.coilState === "resting"`), 5000);
-  await tab.eval(`document.getElementById("game-frame").contentWindow.__evolutioGame.setTurningPointDelaysForTest(20000, 45000)`);
   console.log(`PASS S2 real turning-point queue held ${s2Queued.queue.length} milestone(s) while busy, survived reload, and stirred coil`);
 
   await tab.eval(`document.getElementById("game-frame").contentWindow.dispatchEvent(new KeyboardEvent("keydown", { key: "f", bubbles: true }))`);
