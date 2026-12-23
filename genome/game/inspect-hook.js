@@ -27,6 +27,8 @@ export function attachGameInspectHook({
     get speed() { return getState().speedLevel; },
     get muted() { return getState().muted; },
     get seed() { return getState().seed; },
+    get lastStepMs() { return getState().lastStepMs; },
+    get stepScale() { return getState().stepBudgetScale; },
     get rendererInfo() { return renderer.getRendererInfo(); },
     get laws() { return world.laws(); },
     get activeRules() { return rules.filter((r) => !r.disabled).map((r) => r.name); },
@@ -62,17 +64,26 @@ export function attachGameInspectHook({
       return n;
     },
 
-    fastForward(steps) {
+    fastForward(steps, { observeTurningPoints = false } = {}) {
       const n = Math.max(0, Math.min(250_000, Math.trunc(Number(steps) || 0)));
       if (n <= 0) return;
       world.step(n);
-      world.events();
+      const evs = world.events();
       if (!firstLight.done && world.creatures.count > 1) {
         firstLight.done = true;
         firstLight.divisionStarted = true;
         firstLight.light = 1;
         onFastForwardReveal(activeFilter);
       }
+      if (observeTurningPoints && turningPoints) {
+        turningPoints.observe(evs, world, performance.now(), firstLight.done, true);
+      }
+    },
+
+    setTurningPointDelaysForTest(initialMs, cooldownMs) {
+      if (!turningPoints) return;
+      turningPoints.initialDelayMs = Number(initialMs) || 0;
+      turningPoints.cooldownMs = Number(cooldownMs) || 0;
     },
 
     followFirst() {

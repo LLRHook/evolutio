@@ -88,6 +88,8 @@ async function boot() {
       catch (err) { coil.setState("failed", { errorText: err.message }); }
     },
     onClose: () => {
+      coilRoot.inert = false;
+      coilRoot.removeAttribute("aria-hidden");
       stage.setGameInert(false);
       if (coil.state === "open") coil.setState("resting");
     },
@@ -119,9 +121,14 @@ async function boot() {
     },
     onOpenLineage: async () => {
       try {
+        const lives = await evo.lives();
+        lineage.open(lives, flow.currentLife);
         stage.setGameInert(true);
-        lineage.open(await evo.lives(), flow.currentLife);
+        coilRoot.inert = true;
+        coilRoot.setAttribute("aria-hidden", "true");
       } catch (err) {
+        coilRoot.inert = false;
+        coilRoot.removeAttribute("aria-hidden");
         stage.setGameInert(false);
         coil.setState("failed", { errorText: err.message });
       }
@@ -248,10 +255,16 @@ async function boot() {
     get mindConnected() { return flow.mindConnected; },
     get windowActive() { return windowLock.active; },
     setCoilStateForTest(state, data) { coil.setState(state, data); },
-    openLineageWithLives(lives, curId) { lineage.open(lives, curId || flow.currentLife); },
+    openLineageWithLives(lives, curId) {
+      stage.setGameInert(true);
+      coilRoot.inert = true;
+      coilRoot.setAttribute("aria-hidden", "true");
+      lineage.open(lives, curId || flow.currentLife);
+    },
     closeLineage() { lineage.close(); },
     openLitterForTest(wishId, candidates) { litter.open(wishId, candidates); },
     closeLitter() { litter.close(); },
+    swapStageForTest(url) { stage.swapTo(url, syncGamePrefs); },
     showWindowLockForTest(msg) { windowLock.showOverlay(msg || "This world is already open in another window."); },
     hideWindowLockForTest() { windowLock.hideOverlay(); },
   };

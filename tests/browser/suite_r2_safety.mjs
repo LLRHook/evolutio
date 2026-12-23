@@ -13,7 +13,7 @@ const repoRoot = path.resolve(here, "../..");
 
 const BIN = path.resolve(process.argv[2] || "");
 const WORK = path.resolve(process.argv[3] || "");
-if (!BIN || !WORK) {
+if (!BIN || !WORK || WORK === repoRoot) {
   console.error("Usage: node suite_r2_safety.mjs <evolutio-bin> <work-dir>");
   process.exit(2);
 }
@@ -210,6 +210,35 @@ try {
   await waitFor("restored good world", () => tab.eval(`(document.getElementById("game-frame")?.contentWindow?.__evolutioGame?.creatures || 0) >= 500`), 15000);
   console.log("PASS B1d damaged latest recovered previous.bin, and double-damaged stopped without overwriting");
 
+  // --- S5: Real save failures show kernel saveError quietly at coil without blocking play, and clear on success ---
+  fs.chmodSync(saveDir, 0o555);
+  try {
+    await tab.eval(`document.getElementById("game-frame").contentWindow.postMessage({ type: "evo:save-request" }, location.origin)`);
+    await waitFor(
+      "S5 saveError notice shown quietly at coil",
+      () => tab.eval(`(() => {
+        const note = document.getElementById("save-error-note");
+        return Boolean(note && note.getAttribute("role") === "status" && (note.textContent || "").trim().length > 8 && window.__evolutioFrame.coilState === "resting");
+      })()`),
+      10000,
+    );
+    const s5Text = await tab.eval(`document.getElementById("save-error-note").textContent.trim()`);
+    const s5t0 = await tab.eval(`document.getElementById("game-frame").contentWindow.__evolutioGame.time`);
+    await sleep(300);
+    const s5t1 = await tab.eval(`document.getElementById("game-frame").contentWindow.__evolutioGame.time`);
+    if (!(s5t1 > s5t0)) throw new Error(`S5 game froze while saveError was shown (${s5t0} -> ${s5t1})`);
+    fs.chmodSync(saveDir, 0o755);
+    await tab.eval(`document.getElementById("game-frame").contentWindow.postMessage({ type: "evo:save-request" }, location.origin)`);
+    await waitFor(
+      "S5 saveError cleared after real save succeeded",
+      () => tab.eval(`!document.getElementById("save-error-note")`),
+      10000,
+    );
+    console.log(`PASS S5 quiet saveError notice shown ("${s5Text}") without blocking play and cleared once saves succeeded`);
+  } finally {
+    try { fs.chmodSync(saveDir, 0o755); } catch {}
+  }
+
   // --- S4: Held wish with no mind survives closing & reopening a brand-new tab + Escape dismisses no-mind ---
   await tab.eval(`document.getElementById("coil-open-btn").click()`);
   await waitFor("coil open", () => tab.eval(`window.__evolutioFrame.coilState === "open"`), 5000);
@@ -367,7 +396,7 @@ try {
   await waitFor("B3 Escape closed coil cleanly", () => tab2.eval(`window.__evolutioFrame.coilState === "resting"`), 5000);
   console.log("PASS B3 standalone genre swap + restart landed in resting coil with working Ctrl+E, Escape, Lineage, and Minds");
 
-  console.log("SUITE_R2_SAFETY PASSED (10/10).");
+  console.log("SUITE_R2_SAFETY PASSED (11/11).");
 } finally {
   await h.cleanup();
 }

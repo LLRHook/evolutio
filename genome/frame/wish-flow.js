@@ -121,11 +121,12 @@ export class WishFlow {
       if (!ev || typeof ev !== "object") return;
       if (ev.life) this.currentLife = ev.life;
       if (ev.fresh === false) { this.isFresh = false; this.coil.lockLit(); }
+      if ("saveError" in ev) this.coil.setSaveError(ev.saveError || "");
       if (ev.saveRequest) this.stage.sendToGame({ type: "evo:save-request", id: ev.request || ev.saveRequestId || ev.wish || "" });
       if (ev.phase === "waiting-visible") this.coil.setState("waiting-hidden");
       if (ev.phase === "save-held") {
         this.coil.setState("save-held", {
-          errorText: ev.reason || "Could not save your world before opening the new version.",
+          errorText: ev.reason || ev.saveError || this.coil.saveError || "",
         });
       }
       if ("mind" in ev) {
@@ -247,6 +248,7 @@ export class WishFlow {
       const st = await evo.status();
       if (st.life) this.currentLife = st.life;
       if (st.mode) this.mode = st.mode;
+      if ("saveError" in st) this.coil.setSaveError(st.saveError || "");
       const hadMind = this.mindConnected;
       this.mindConnected = Boolean(st.mind && st.mind.name);
       this.mindName = this.mindConnected ? st.mind.name : null;
@@ -291,7 +293,7 @@ export class WishFlow {
         this.coil.setState("asking", { questionText: st.wish.ask });
       } else if (st.wish.phase === "save-held") {
         this.coil.setState("save-held", {
-          errorText: st.wish.reason || "Could not save your world before opening the new version.",
+          errorText: st.wish.reason || st.saveError || this.coil.saveError || "",
         });
       } else if (st.wish.phase === "waiting-visible") {
         this.coil.setState("waiting-hidden");

@@ -33,11 +33,13 @@ export class Camera {
     this.clampCurrent();
   }
 
-  // Allows zooming all the way out to see the whole water.
+  // Allows zooming all the way out to see the whole water (including in compact litter lenses).
   minZoom() {
     const zx = this.viewportWidth / this.worldWidth;
     const zy = this.viewportHeight / this.worldHeight;
-    return Math.max(0.35, Math.min(zx, zy) * 0.92);
+    const fitWhole = Math.min(zx, zy) * 0.92;
+    const compact = Math.min(this.viewportWidth, this.viewportHeight) <= 360;
+    return Math.max(compact ? 0.08 : 0.35, fitWhole);
   }
 
   // Intimate microscope lens: typical evolved creature ~70-110px at 1400x860, ~25-60 in view.
@@ -102,6 +104,40 @@ export class Camera {
     }
     if (scores[best] <= 0) return { x: this.worldWidth * 0.5, y: this.worldHeight * 0.5 };
     return { x: sumX[best] / scores[best], y: sumY[best] / scores[best] };
+  }
+
+  // Frames a compact circular dish (e.g. litter preview) on a lively cluster showing ~5-10 creatures.
+  frameCluster(world, targetCount = 8, instant = true) {
+    this.followId = null;
+    if (!world || !world.creatures || world.creatures.count === 0) {
+      this.frameWorld(instant, world);
+      return;
+    }
+    const count = world.creatures.count;
+    const pt = this.findLivelyPoint(world);
+    const cxs = world.creatures.x;
+    const cys = world.creatures.y;
+    const dists = [];
+    for (let i = 0; i < count; i++) {
+      dists.push(Math.hypot(cxs[i] - pt.x, cys[i] - pt.y));
+    }
+    dists.sort((a, b) => a - b);
+    const desired = Math.min(count, Math.max(5, targetCount));
+    const nthDist = dists[Math.min(dists.length - 1, desired - 1)] || 80;
+    // Fit the circle holding ~5-10 creatures cleanly inside the inscribed lens diameter.
+    const worldSpan = Math.max(120, nthDist * 2.35);
+    const innerPx = Math.max(48, Math.min(this.viewportWidth, this.viewportHeight) * 0.84);
+    const z = clamp(innerPx / worldSpan, this.minZoom(), this.defaultZoom());
+
+    this.tx = pt.x;
+    this.ty = pt.y;
+    this.tzoom = z;
+    this.clampTargets();
+    if (instant || this.reducedMotion) {
+      this.x = this.tx;
+      this.y = this.ty;
+      this.zoom = this.tzoom;
+    }
   }
 
   frameWorld(instant = false, world = null) {

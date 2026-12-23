@@ -71,8 +71,8 @@ try {
   await capPair("r2-05-hint-water");
   await tab.eval(`document.getElementById("game-frame").contentDocument.getElementById("hint-line").classList.remove("visible")`);
 
-  // 3. Held birth (save-held)
-  await tab.eval(`window.__evolutioFrame.setCoilStateForTest("save-held", { errorText: "Could not save your world before opening the new version." })`);
+  // 3. Held birth (save-held) with clear cost and save reason
+  await tab.eval(`window.__evolutioFrame.setCoilStateForTest("save-held", { errorText: "Your disk appears to be full" })`);
   await capPair("r2-01-held-birth");
   await tab.eval(`window.__evolutioFrame.setCoilStateForTest("resting", {})`);
 

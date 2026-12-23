@@ -82,8 +82,11 @@ async function boot() {
   const firstLight = new FirstLightController({ initiallyLit, holdView, lifeId });
 
   let speedLevel = Number.isFinite(meta.speedLevel) ? meta.speedLevel : 2.5;
-  let adaptiveScale = 1.0, smoothFrameMs = 16.6, stepAccumulator = 0;
+  let stepBudgetScale = 1.0, lastStepMs = 0, smoothStepsPerSec = speedLevel * 60, stepAccumulator = 0;
+  let coilActive = false;
   let followedId = null, lastInfoRefreshMs = 0, lamp = null, lampStrength = 0;
+
+  const isCompactLens = () => Math.min(window.innerWidth, window.innerHeight) <= 360;
 
   if (!firstLight.done) {
     applyPaletteToDocument(blankPalette, true);
@@ -96,6 +99,8 @@ async function boot() {
       camera.focusFirstCell(segs[0] ?? worldW * 0.5, segs[1] ?? worldH * 0.5, 7, true);
       camera.tzoom *= 0.88;
       camera.zoom = camera.tzoom;
+    } else if (isCompactLens()) {
+      camera.frameCluster(world, 8, true);
     } else if (!camera.restore(meta.camera)) {
       camera.frameWorld(true, world);
     }
@@ -116,7 +121,7 @@ async function boot() {
   function showCreatureNote(index) {
     const info = world.inspect(index);
     if (!info) return clearFollow();
-    const stepsPerSec = Math.max(30, speedLevel * adaptiveScale * 60);
+    const stepsPerSec = Math.max(15, smoothStepsPerSec);
     hud.showCreature(describeCreature(info, world.species(), world.time, stepsPerSec));
   }
 
@@ -190,10 +195,16 @@ async function boot() {
   window.addEventListener("message", (ev) => {
     if (ev.origin !== location.origin || !ev.data || typeof ev.data !== "object") return;
     if (ev.data.type === "evo:first-light") { sound.unlock(); hints.markDone("touch-cell"); firstLight.triggerDivision(postToFrame); }
-    else if (ev.data.type === "evo:speed") speedLevel = Math.max(0.5, Math.min(6, Number(ev.data.speed) || 2.5));
+    else if (ev.data.type === "evo:speed") {
+      speedLevel = Math.max(0.5, Math.min(6, Number(ev.data.speed) || 2.5));
+      smoothStepsPerSec = speedLevel * 60;
+    }
     else if (ev.data.type === "evo:mute") sound.setMuted(Boolean(ev.data.muted));
     else if (ev.data.type === "evo:follow-clear") clearFollow();
-    else if (ev.data.type === "evo:coil-active") hints.setSuppressed(Boolean(ev.data.active));
+    else if (ev.data.type === "evo:coil-active") {
+      coilActive = Boolean(ev.data.active);
+      hints.setSuppressed(coilActive);
+    }
   });
 
   hud.onClearFollow(clearFollow);
@@ -242,13 +253,15 @@ async function boot() {
     renderer.resize(window.innerWidth, window.innerHeight);
     if (!firstLight.done && world.segments.length >= 3) {
       camera.focusFirstCell(world.segments[0], world.segments[1], world.segments[2], true);
+    } else if (firstLight.done && !camera.userControlled && isCompactLens()) {
+      camera.frameCluster(world, 8, true);
     }
   });
   reducedMotionQuery.addEventListener("change", (ev) => { camera.reducedMotion = ev.matches; });
 
   attachGameInspectHook({
     world, camera, canvas, renderer, rules, firstLight, activeFilter, turningPoints, hints, hud,
-    getState: () => ({ followedId, speedLevel, muted: sound.isMuted(), seed: worldSeed }),
+    getState: () => ({ followedId, speedLevel, muted: sound.isMuted(), seed: worldSeed, lastStepMs, stepBudgetScale }),
     onFastForwardReveal: (filter) => {
       applyPaletteToDocument(filter, false);
       camera.frameWorld(true, world);
@@ -267,31 +280,37 @@ async function boot() {
 
     const dtMs = Math.max(1, Math.min(100, nowMs - lastMs));
     lastMs = nowMs;
-    smoothFrameMs = smoothFrameMs * 0.9 + dtMs * 0.1;
     if (evo.probeTrial && ++trialFrameNum > 3 && trialFrameNum % 6 !== 0) return;
-
-    adaptiveScale = smoothFrameMs > 24 ? Math.max(0.14, adaptiveScale * 0.94)
-      : smoothFrameMs < 19 ? Math.min(1.0, adaptiveScale * 1.02) : adaptiveScale;
 
     if (lamp && lamp.active) { lampStrength = Math.min(1, lampStrength + dtMs * 0.005); world.feed(lamp.x, lamp.y, 0.06); }
     else lampStrength = Math.max(0, lampStrength - dtMs * 0.006);
 
+    const targetStepsPerSec = speedLevel * 60;
+    // Budget ONLY the time spent stepping (~8 ms at 60 Hz, up to 40% of frame interval, capped at 16 ms).
+    // A slow display (30 Hz) or slow graphics must never throttle a fast simulation.
+    const stepBudgetMs = Math.min(16, Math.max(8, dtMs * 0.4));
+    const maxStepsPerFrame = Math.min(16, Math.max(6, Math.ceil((dtMs * 0.001) * targetStepsPerSec) + 2));
+
     let stepsToRun = 0;
     if (holdView === "blank" || holdView === "first" || !firstLight.divisionStarted) stepsToRun = 0;
-    else if (!firstLight.done) stepsToRun = Math.min(5, Math.max(1, Math.round((Math.min(dtMs, 34) / 16.67) * 4)));
+    else if (!firstLight.done) stepsToRun = Math.min(8, Math.max(1, Math.round((dtMs / 16.67) * 4)));
     else if (evo.probeTrial) stepsToRun = 1;
     else {
-      // Time-based stepping: ~150 steps/sec at normal speed (speedLevel=2.5) on 30/60/144 Hz,
-      // capped at 34 ms/frame and scaled smoothly under heavy creature loads.
-      const clampedDtSec = Math.min(dtMs, 34) * 0.001;
-      stepAccumulator += clampedDtSec * (speedLevel * 60) * adaptiveScale;
-      stepsToRun = Math.min(5, Math.floor(stepAccumulator));
-      stepAccumulator -= stepsToRun;
+      stepAccumulator += (dtMs * 0.001) * targetStepsPerSec * stepBudgetScale;
+      stepsToRun = Math.min(maxStepsPerFrame, Math.floor(stepAccumulator));
     }
 
     const frameEvents = [];
+    const stepStartMs = performance.now();
+    let stepsRan = 0;
+    let hitStepBudget = false;
     for (let s = 0; s < stepsToRun; s++) {
+      if (s > 0 && performance.now() - stepStartMs >= stepBudgetMs) {
+        hitStepBudget = true;
+        break;
+      }
       world.step(1);
+      stepsRan++;
       const stepEvents = world.events();
       if (stepEvents.length) frameEvents.push(...stepEvents);
       stepRules(rules, world, {
@@ -302,6 +321,25 @@ async function boot() {
         onSporeWake: () => sound.playFirstLight(),
         onRuleError: handleRuleError,
       });
+    }
+    lastStepMs = performance.now() - stepStartMs;
+
+    if (firstLight.done && !evo.probeTrial && holdView !== "blank" && holdView !== "first") {
+      if (hitStepBudget) {
+        // Drop unspent catch-up backlog so heavy worlds slow smoothly instead of spiraling.
+        stepAccumulator = 0;
+      } else {
+        stepAccumulator = Math.min(4, Math.max(0, stepAccumulator - stepsRan));
+      }
+      if (stepsRan > 0) {
+        if (hitStepBudget || lastStepMs > stepBudgetMs * 0.9) {
+          stepBudgetScale = Math.max(0.15, stepBudgetScale * 0.9);
+        } else if (lastStepMs < stepBudgetMs * 0.55) {
+          stepBudgetScale = Math.min(1.0, stepBudgetScale * 1.05);
+        }
+      }
+      const instStepsPerSec = (stepsRan / dtMs) * 1000;
+      smoothStepsPerSec = smoothStepsPerSec * 0.9 + instStepsPerSec * 0.1;
     }
 
     const revealFirstLight = () => {
@@ -324,7 +362,7 @@ async function boot() {
       firstLight.onDivided(nowMs, { onReveal: revealFirstLight });
     }
 
-    turningPoints.observe(frameEvents, world, nowMs, firstLight.done);
+    turningPoints.observe(frameEvents, world, nowMs, firstLight.done, coilActive);
     const light = firstLight.updateLight(nowMs, camera.reducedMotion, postToFrame);
     hints.update(nowMs, { firstLightDone: firstLight.done, following: followedId !== null });
 

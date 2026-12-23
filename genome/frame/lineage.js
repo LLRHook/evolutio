@@ -59,16 +59,50 @@ export class LineageView {
     window.addEventListener("resize", () => {
       if (this.isOpen && this._refit) this._refit();
     });
+
+    // Keep keyboard Tab navigation strictly inside Lineage while open (S10).
+    window.addEventListener("keydown", (ev) => {
+      if (!this.isOpen || ev.key !== "Tab") return;
+      const focusable = Array.from(
+        this.el.querySelectorAll('button:not([disabled]):not([hidden]), [href], [tabindex]:not([tabindex="-1"])'),
+      ).filter((node) => node instanceof HTMLElement && node.offsetParent !== null);
+      if (focusable.length === 0) {
+        ev.preventDefault();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (!this.el.contains(active)) {
+        ev.preventDefault();
+        (ev.shiftKey ? last : first).focus();
+      } else if (ev.shiftKey && active === first) {
+        ev.preventDefault();
+        last.focus();
+      } else if (!ev.shiftKey && active === last) {
+        ev.preventDefault();
+        first.focus();
+      }
+    }, true);
   }
 
   open(lives, currentId) {
-    this._prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    this._prevFocus = active && active !== document.body && active !== document.documentElement && !this.el.contains(active)
+      ? active
+      : null;
     this.allLives = Array.isArray(lives) ? lives : [];
     this.currentId = currentId || "";
     this.isOpen = true;
     this.el.hidden = false;
-    requestAnimationFrame(() => this.el.classList.add("open"));
     this.render();
+    this.el.querySelector("#lin-close")?.focus();
+    requestAnimationFrame(() => {
+      this.el.classList.add("open");
+      if (this.isOpen && !this.el.contains(document.activeElement)) {
+        this.el.querySelector("#lin-close")?.focus();
+      }
+    });
   }
 
   close() {
@@ -79,13 +113,18 @@ export class LineageView {
       if (!this.isOpen) this.el.hidden = true;
     }, 260);
     this.onClose();
-    requestAnimationFrame(() => {
+    const restoreFocus = () => {
       const fallback = document.getElementById("coil-open-btn") || document.getElementById("wish-input");
       if (this._prevFocus && this._prevFocus.isConnected && !this.el.contains(this._prevFocus)) {
         this._prevFocus.focus();
-      } else if (fallback) {
+      }
+      if ((!document.activeElement || document.activeElement === document.body || this.el.contains(document.activeElement)) && fallback) {
         fallback.focus();
       }
+    };
+    restoreFocus();
+    requestAnimationFrame(() => {
+      if (!this.isOpen) restoreFocus();
       this._prevFocus = null;
     });
   }
@@ -293,7 +332,9 @@ export class LineageView {
 
     requestAnimationFrame(() => {
       defaultFrame();
-      this.el.querySelector("#lin-close")?.focus();
+      if (this.isOpen && !this.el.contains(document.activeElement)) {
+        this.el.querySelector("#lin-close")?.focus();
+      }
     });
   }
 }

@@ -74,14 +74,14 @@ export class TurningPoints {
     this.queue.push(key);
   }
 
-  observe(events, world, nowMs, firstLightDone) {
+  observe(events, world, nowMs, firstLightDone, coilBusy = false) {
     if (evo.trial || !firstLightDone) return;
     if (!this.litSinceMs) this.litSinceMs = nowMs;
 
     const pop = world.creatures.count;
     if (pop > this.peakPopulation) this.peakPopulation = pop;
 
-    // Always capture earned milestones into the queue so none are dropped during cooldowns.
+    // Always capture earned milestones into the queue so none are dropped during cooldowns or busy coil states.
     for (const ev of events) {
       if (ev && ev.type === "milestone" && ev.kind && WISH_SETS[ev.kind]) {
         this._enqueue(ev.kind);
@@ -97,7 +97,7 @@ export class TurningPoints {
       if (livingSpecies >= 6) this._enqueue("diversity");
     }
 
-    if (this.queue.length === 0) return;
+    if (this.queue.length === 0 || coilBusy) return;
     const ready =
       this.lastOfferTime === 0
         ? nowMs - this.litSinceMs >= this.initialDelayMs

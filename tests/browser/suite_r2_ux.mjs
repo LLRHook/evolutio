@@ -4,7 +4,12 @@
 // S13 (random first seed), M2 (mute/speed persistence), M3 (rapid swaps), M4 (long suggestions), M7 (resize focus), and quiet hints.
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Vita } from "../../genome/game/vita.js";
 import { sleep, startHarness, waitFor } from "./_harness.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(here, "../..");
 
 const BIN = path.resolve(process.argv[2] || "");
 const WORK = path.resolve(process.argv[3] || "");
@@ -62,7 +67,68 @@ try {
   await tab.eval(`document.getElementById("game-frame").contentWindow.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))`);
   await waitFor("S10 Enter triggered first light", () => tab.eval(`window.__evolutioFrame.stage === "lit" && window.__evolutioFrame.coilState === "resting"`), 15000);
 
-  await tab.eval(`document.getElementById("game-frame").contentWindow.__evolutioGame.fastForward(4000)`);
+  // --- S3 (part 1): Pace the REAL game loop at 30 Hz and 60 Hz on a small world (must stay >= 120 steps/s) ---
+  await tab.setViewport(240, 160);
+  await sleep(400);
+  const measureRealHz = async (hz) => {
+    await tab.eval(`(() => {
+      const w = document.getElementById("game-frame").contentWindow;
+      if (!w.__origRaf) w.__origRaf = w.requestAnimationFrame.bind(w);
+      w.__pacedFrames = 0;
+      let next = w.performance.now();
+      w.requestAnimationFrame = (cb) => {
+        next = Math.max(next + 1000 / ${hz}, w.performance.now());
+        return w.setTimeout(() => { w.__pacedFrames++; cb(w.performance.now()); }, next - w.performance.now());
+      };
+    })()`);
+    // Wait long enough for any frame-interval throttle to settle before measuring.
+    await sleep(3000);
+    const a = await tab.eval(`(() => { const w = document.getElementById("game-frame").contentWindow; return { t: w.__evolutioGame.time, f: w.__pacedFrames, p: w.performance.now(), n: w.__evolutioGame.creatures }; })()`);
+    await sleep(2500);
+    const b = await tab.eval(`(() => { const w = document.getElementById("game-frame").contentWindow; return { t: w.__evolutioGame.time, f: w.__pacedFrames, p: w.performance.now(), n: w.__evolutioGame.creatures }; })()`);
+    const sec = (b.p - a.p) / 1000;
+    return { hz, creatures: b.n, fps: Number(((b.f - a.f) / sec).toFixed(1)), stepsPerSec: Number(((b.t - a.t) / sec).toFixed(1)) };
+  };
+  const s3_30 = await measureRealHz(30);
+  const s3_60 = await measureRealHz(60);
+  await tab.eval(`(() => { const w = document.getElementById("game-frame").contentWindow; if (w.__origRaf) w.requestAnimationFrame = w.__origRaf; })()`);
+  await tab.setViewport(960, 600);
+  await sleep(200);
+  if (s3_30.stepsPerSec < 120 || s3_60.stepsPerSec < 120) {
+    throw new Error(`S3 real game loop crawled below 120 steps/s at Normal speed: 30Hz=${JSON.stringify(s3_30)} 60Hz=${JSON.stringify(s3_60)}`);
+  }
+  console.log(`PASS S3 (1/2) real game loop refresh-independent: 30Hz=${s3_30.stepsPerSec} steps/s (${s3_30.fps} fps), 60Hz=${s3_60.stepsPerSec} steps/s (${s3_60.fps} fps)`);
+
+  // --- S2: Real turning-point queue holds milestones while coil is busy, survives reload, and delivers when resting ---
+  await tab.eval(`document.getElementById("coil-open-btn").click()`);
+  await waitFor("coil open for S2", () => tab.eval(`window.__evolutioFrame.coilState === "open"`), 5000);
+  await sleep(150);
+  await tab.eval(`(() => {
+    const g = document.getElementById("game-frame").contentWindow.__evolutioGame;
+    for (let i = 0; i < 6 && g.turningPointsState.queue.length < 2; i++) {
+      g.fastForward(4000, { observeTurningPoints: true });
+    }
+  })()`);
+  const s2Queued = await tab.eval(`document.getElementById("game-frame").contentWindow.__evolutioGame.turningPointsState`);
+  if (!s2Queued.queue || s2Queued.queue.length < 1) {
+    throw new Error(`S2 expected real world milestones queued while coil was busy, got ${JSON.stringify(s2Queued)}`);
+  }
+  // Save & reload to prove the live queue persists across saves and delivers once coil rests.
+  await tab.eval(`document.getElementById("game-frame").contentWindow.postMessage({ type: "evo:save-request" }, location.origin)`);
+  await sleep(600);
+  await tab.send("Page.reload", {});
+  await waitFor("S2 reloaded with queued milestones", () => tab.eval(`(document.getElementById("game-frame")?.contentWindow?.__evolutioGame?.creatures || 0) >= 5`), 15000);
+  const s2AfterReload = await tab.eval(`document.getElementById("game-frame").contentWindow.__evolutioGame.turningPointsState`);
+  if (!s2AfterReload.queue || s2AfterReload.queue.length < 1) {
+    throw new Error(`S2 queued milestones lost across save/reload: ${JSON.stringify(s2AfterReload)}`);
+  }
+  await tab.eval(`document.getElementById("game-frame").contentWindow.__evolutioGame.setTurningPointDelaysForTest(100, 100)`);
+  await waitFor("S2 real tick delivered queued milestone into stirring coil", () => tab.eval(`window.__evolutioFrame.coilState === "stirring"`), 8000);
+  await tab.eval(`document.getElementById("action-dismiss").click()`);
+  await waitFor("S2 dismissed stirring back to resting", () => tab.eval(`window.__evolutioFrame.coilState === "resting"`), 5000);
+  await tab.eval(`document.getElementById("game-frame").contentWindow.__evolutioGame.setTurningPointDelaysForTest(20000, 45000)`);
+  console.log(`PASS S2 real turning-point queue held ${s2Queued.queue.length} milestone(s) while busy, survived reload, and stirred coil`);
+
   await tab.eval(`document.getElementById("game-frame").contentWindow.dispatchEvent(new KeyboardEvent("keydown", { key: "f", bubbles: true }))`);
   await tab.eval(`document.getElementById("game-frame").contentWindow.dispatchEvent(new KeyboardEvent("keydown", { key: "m", bubbles: true }))`);
   await waitFor(
@@ -79,56 +145,48 @@ try {
   }
   await tab.eval(`document.getElementById("game-frame").contentWindow.postMessage({ type: "evo:follow-clear" }, location.origin)`);
 
-  // Lineage focus restore (S10)
+  // Lineage keyboard focus, Tab trap, and focus restore on close (S10)
   await tab.eval(`document.getElementById("coil-open-btn").click()`);
   await waitFor("coil open", () => tab.eval(`window.__evolutioFrame.coilState === "open"`), 5000);
-  await tab.eval(`document.getElementById("action-lineage").click()`);
+  await sleep(100);
+  await tab.eval(`document.getElementById("action-lineage").focus()`);
+  await tab.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", text: "\r", unmodifiedText: "\r", windowsVirtualKeyCode: 13 });
+  await tab.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
   await waitFor("lineage open", () => tab.eval(`document.getElementById("lineage-overlay").classList.contains("open")`), 5000);
-  await tab.eval(`document.getElementById("lin-close").click()`);
-  await sleep(350);
-  const activeTagAfterLin = await tab.eval(`document.activeElement?.id || document.activeElement?.tagName`);
-  if (activeTagAfterLin === "BODY") throw new Error("S10 closing lineage dropped focus to BODY");
-  console.log(`PASS S10 & Hints (2/2) keyboard first-light/feed/meet, hidden close btn, hint retirement, lineage focus (${activeTagAfterLin})`);
-
-  // --- S2: Turning-point queue never drops milestones ---
-  const s2 = await tab.eval(`(async () => {
-    const mod = await import("/game/turning-points.js");
-    const tp = new mod.TurningPoints();
-    const fakeWorld = { creatures: { count: 20 }, species: () => [] };
-    tp.observe([{ type: "milestone", kind: "first_leaf" }, { type: "milestone", kind: "first_eye" }], fakeWorld, 1000, true);
-    const queuedBefore = tp.exportState().queue.slice();
-    tp.observe([], fakeWorld, 25000, true);
-    const afterFirst = tp.exportState();
-    tp.observe([], fakeWorld, 75000, true);
-    const afterSecond = tp.exportState();
-    return { queuedBefore, afterFirst, afterSecond };
+  const linInitialFocus = await tab.eval(`(() => {
+    const ov = document.getElementById("lineage-overlay");
+    return { inLineage: ov.contains(document.activeElement), activeId: document.activeElement?.id || document.activeElement?.tagName };
   })()`);
-  if (s2.queuedBefore.length !== 2 || !s2.afterFirst.seen.includes("first_leaf") || !s2.afterSecond.seen.includes("first_eye")) {
-    throw new Error(`S2 turning-point queue failed: ${JSON.stringify(s2)}`);
+  if (!linInitialFocus.inLineage) {
+    throw new Error(`S10 opening Lineage by keyboard left focus outside Lineage: ${JSON.stringify(linInitialFocus)}`);
   }
-  console.log("PASS S2 turning-point queue retained and delivered milestones sequentially across cooldown");
-
-  // --- S3: Time-based stepping stays ~150 steps/sec regardless of screen refresh rate ---
-  const s3 = await tab.eval(`(() => {
-    // Check identical stepping formula at 30 Hz, 60 Hz, and 144 Hz for 1.0 second at normal speedLevel=2.5 (150 steps/s)
-    function simHz(hz) {
-      let acc = 0, total = 0;
-      const dtMs = 1000 / hz;
-      for (let i = 0; i < hz; i++) {
-        const clamped = Math.min(dtMs, 34) * 0.001;
-        acc += clamped * (2.5 * 60);
-        const run = Math.min(5, Math.floor(acc));
-        acc -= run;
-        total += run;
-      }
-      return total;
+  for (let i = 0; i < 12; i++) {
+    await tab.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    await tab.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    const inLin = await tab.eval(`document.getElementById("lineage-overlay").contains(document.activeElement)`);
+    if (!inLin) {
+      const escaped = await tab.eval(`document.activeElement?.id || document.activeElement?.tagName`);
+      throw new Error(`S10 Tab #${i + 1} escaped Lineage overlay to ${escaped}`);
     }
-    return { hz30: simHz(30), hz60: simHz(60), hz144: simHz(144) };
-  })()`);
-  if (Math.abs(s3.hz30 - 150) > 2 || Math.abs(s3.hz60 - 150) > 2 || Math.abs(s3.hz144 - 150) > 2) {
-    throw new Error(`S3 stepping not refresh-independent: ${JSON.stringify(s3)}`);
   }
-  console.log(`PASS S3 time-based stepping refresh-independent (${JSON.stringify(s3)} steps/sec)`);
+  for (let i = 0; i < 3; i++) {
+    await tab.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, modifiers: 8 });
+    await tab.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, modifiers: 8 });
+    const inLin = await tab.eval(`document.getElementById("lineage-overlay").contains(document.activeElement)`);
+    if (!inLin) {
+      const escaped = await tab.eval(`document.activeElement?.id || document.activeElement?.tagName`);
+      throw new Error(`S10 Shift+Tab #${i + 1} escaped Lineage overlay to ${escaped}`);
+    }
+  }
+  await tab.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await tab.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await sleep(350);
+  const focusAfterLin = await tab.eval(`({
+    inCoil: document.getElementById("coil-root").contains(document.activeElement),
+    activeId: document.activeElement?.id || document.activeElement?.tagName
+  })`);
+  if (!focusAfterLin.inCoil) throw new Error(`S10 closing Lineage did not restore focus to coil: ${JSON.stringify(focusAfterLin)}`);
+  console.log(`PASS S10 & Hints (2/2) keyboard first-light/feed/meet, hidden close btn, hint retirement, lineage focus & Tab trap (${focusAfterLin.activeId})`);
 
   // --- S6 (hostile filter, blank stage, focus inert, coil self-check) + S7 (trial msg ignored) ---
   await tab.eval(`document.getElementById("game-frame").contentWindow.postMessage({ type: "evo:filter", filter: { field: "#FFFFFF", specimen: "#FFFFFF" } }, location.origin)`);
@@ -217,56 +275,137 @@ try {
     { id: "c3", title: "Indigo tide", note: "Twilight indigo.", url: "/game/?filter=indigo" },
   ];
   await tab.eval(`window.__evolutioFrame.openLitterForTest("wish-s12", ${JSON.stringify(litterCands)})`);
-  await sleep(400);
+  await waitFor(
+    "S12 all 3 litter dishes loaded",
+    () => tab.eval(`(() => {
+      const frames = Array.from(document.querySelectorAll("#litter-overlay .litter-lens iframe"));
+      return frames.length === 3 && frames.every((f) => (f.contentWindow?.__evolutioGame?.creatures || 0) >= 5);
+    })()`),
+    20000,
+  );
   for (const [w, vh] of [[640, 420], [360, 560]]) {
     await tab.setViewport(w, vh);
-    await sleep(300);
+    await sleep(350);
     const bounds = await tab.eval(`(() => {
       const btns = Array.from(document.querySelectorAll("#litter-overlay .litter-choose-btn")).map((b) => Math.round(b.getBoundingClientRect().bottom));
       const cancel = Math.round(document.getElementById("litter-cancel").getBoundingClientRect().bottom);
-      return { maxChooseBottom: Math.max(...btns), cancelBottom: cancel };
+      const visibleCounts = Array.from(document.querySelectorAll("#litter-overlay .litter-lens iframe"))
+        .map((f) => f.contentWindow?.__evolutioGame?.visibleCreatureCount?.() || 0);
+      return { maxChooseBottom: Math.max(...btns), cancelBottom: cancel, visibleCounts };
     })()`);
     if (bounds.maxChooseBottom > vh + 2 || bounds.cancelBottom > vh + 2) {
       throw new Error(`S12 litter cut off at ${w}x${vh}: ${JSON.stringify(bounds)}`);
+    }
+    if (bounds.visibleCounts.some((n) => n < 5)) {
+      throw new Error(`S12 small-window litter dish showed <5 creatures at ${w}x${vh}: ${JSON.stringify(bounds)}`);
     }
   }
   await tab.eval(`window.__evolutioFrame.closeLitter()`);
   console.log("PASS M4 & S12 huge suggestions stayed inside viewport and litter fit cleanly at 640x420 & 360x560");
 
-  // --- S11: Rules receive ctx.events without stealing events from game ---
+  // --- S11: Rules receive non-empty ctx.events without stealing events from game ---
   fs.writeFileSync(
     path.join(h.dataDir, "genome/game/rules/event_watcher.js"),
     `let seen = 0;\nexport default { name: "event-watcher", every: 1, apply(world, ctx) { if (ctx && Array.isArray(ctx.events)) seen += ctx.events.length; window.__r2EventsSeen = seen; world.events(); } };\n`,
   );
   await tab.setViewport(960, 600);
   await waitFor(
-    "S11 event-watcher rule loaded and received ctx.events",
+    "S11 event-watcher rule loaded and received real ctx.events",
     () => tab.eval(`(() => {
       const w = document.getElementById("game-frame")?.contentWindow;
-      return w && w.__evolutioGame?.activeRules.includes("event-watcher") && typeof w.__r2EventsSeen === "number";
+      return w && w.__evolutioGame?.activeRules.includes("event-watcher") && Number(w.__r2EventsSeen) > 0;
     })()`),
     20000,
   );
   fs.rmSync(path.join(h.dataDir, "genome/game/rules/event_watcher.js"), { force: true });
-  console.log("PASS S11 plug-in rules receive per-step ctx.events without stealing from game");
+  await sleep(600);
+  console.log("PASS S11 plug-in rules receive non-empty per-step ctx.events without stealing from game");
 
-  // --- M3: Rapid consecutive swaps 60 ms apart land on the newest URL ---
-  await tab.eval(`(async () => {
-    const mod = await import("/frame/transitions.js");
-    const st = new mod.StageTransitions();
-    const u1 = "/game/?filter=abyss&swap=1";
-    const u2 = "/game/?filter=indigo&swap=2";
-    st.swapTo(u1);
-    setTimeout(() => st.swapTo(u2), 60);
+  // --- M3: Rapid consecutive swaps 60 ms apart on the LIVE frame stage land on the newest URL ---
+  await tab.eval(`(() => {
+    window.__evolutioFrame.swapStageForTest("/game/?filter=abyss&swap=1");
+    setTimeout(() => window.__evolutioFrame.swapStageForTest("/game/?filter=indigo&swap=2"), 60);
   })()`);
   await waitFor(
-    "M3 rapid double swap landed on second URL",
-    () => tab.eval(`(document.getElementById("game-frame")?.getAttribute("src") || "").includes("swap=2")`),
-    6000,
+    "M3 live stage rapid double swap landed on second URL",
+    () => tab.eval(`(() => {
+      const activeSrc = document.getElementById("game-frame")?.getAttribute("src") || "";
+      const stagingSrc = document.getElementById("game-staging")?.getAttribute("src") || "";
+      return activeSrc.includes("swap=2") && stagingSrc === "about:blank";
+    })()`),
+    8000,
   );
-  console.log("PASS M3 rapid consecutive game swaps landed cleanly on the newest version");
+  console.log("PASS M3 rapid consecutive live stage swaps landed cleanly on the newest version");
 
-  console.log("SUITE_R2_UX PASSED (11/11).");
+  // --- S3 (part 2): 1,000-creature real world slows stepping gracefully without frame-time spiral ---
+  const wasmBytes = fs.readFileSync(path.join(repoRoot, "genome/engine/vita.wasm"));
+  const laws = JSON.parse(fs.readFileSync(path.join(repoRoot, "genome/game/laws.json"), "utf8"));
+  const heavyWorld = await Vita.create({ seed: 11, laws, wasm: wasmBytes });
+  heavyWorld.step(8000);
+  const genomes = [];
+  for (let i = 0; i < heavyWorld.creatures.count && genomes.length < 24; i += Math.max(1, Math.floor(heavyWorld.creatures.count / 24))) {
+    const info = heavyWorld.inspect(i);
+    if (info && info.genome) genomes.push(info.genome);
+  }
+  for (let k = 0; heavyWorld.creatures.count < 1020 && k < 2000 && genomes.length > 0; k++) {
+    heavyWorld.spawn(genomes[k % genomes.length], 45 + ((k * 97.3) % 1310), 45 + ((k * 61.7) % 810));
+  }
+  heavyWorld.step(2);
+  const heavySnap = heavyWorld.snapshot();
+  heavyWorld.destroy();
+
+  const curLifeHeavy = fs.readFileSync(path.join(h.dataDir, "current"), "utf8").trim();
+  const heavySaveDir = path.join(h.dataDir, "saves", curLifeHeavy);
+  fs.mkdirSync(heavySaveDir, { recursive: true });
+  await tab.eval(`(() => { const w = document.getElementById("game-frame")?.contentWindow; if (w) w.fetch = () => new Promise(() => {}); })()`).catch(() => {});
+  await tab.send("Page.navigate", { url: "about:blank" });
+  await sleep(250);
+  fs.writeFileSync(path.join(heavySaveDir, "latest.bin"), heavySnap);
+  await tab.setViewport(240, 160);
+  await tab.send("Page.navigate", { url: `${h.playOrigin}/frame/` });
+  await waitFor(
+    "S3 heavy 1000-creature world loaded",
+    () => tab.eval(`(document.getElementById("game-frame")?.contentWindow?.__evolutioGame?.creatures || 0) >= 950`),
+    25000,
+  );
+  await sleep(500);
+  const heavyStats = await tab.eval(`new Promise((resolve) => {
+    const w = document.getElementById("game-frame").contentWindow;
+    const g = w.__evolutioGame;
+    const t0 = g.time;
+    const win1 = [], win2 = [];
+    const stepMsSamples = [];
+    let prev = w.performance.now();
+    let count = 0;
+    function sample(now) {
+      const dt = now - prev;
+      prev = now;
+      stepMsSamples.push(g.lastStepMs || 0);
+      if (count < 20) win1.push(dt);
+      else win2.push(dt);
+      count++;
+      if (count < 40) w.requestAnimationFrame(sample);
+      else {
+        const avg = (arr) => arr.reduce((s, v) => s + v, 0) / Math.max(1, arr.length);
+        resolve({
+          creatures: g.creatures,
+          deltaSteps: g.time - t0,
+          win1AvgMs: Number(avg(win1).toFixed(1)),
+          win2AvgMs: Number(avg(win2).toFixed(1)),
+          maxStepMs: Number(Math.max(...stepMsSamples).toFixed(1)),
+          avgStepMs: Number(avg(stepMsSamples).toFixed(1)),
+          stepScale: Number((g.stepScale || 0).toFixed(2)),
+        });
+      }
+    }
+    w.requestAnimationFrame(sample);
+  })`);
+  if (heavyStats.deltaSteps <= 0 || heavyStats.win2AvgMs > Math.max(heavyStats.win1AvgMs * 1.9, heavyStats.win1AvgMs + 40)) {
+    throw new Error(`S3 1000-creature world spiraled or froze: ${JSON.stringify(heavyStats)}`);
+  }
+  console.log(`PASS S3 (2/2) 1,000-creature world slowed gracefully without spiral: ${JSON.stringify(heavyStats)}`);
+
+  console.log("SUITE_R2_UX PASSED (12/12).");
 } finally {
   await h.cleanup();
 }

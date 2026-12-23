@@ -42,6 +42,7 @@ export class CoilView {
     this.mindName = null;
     this.pendingWishText = "";
     this.keeperHint = "";
+    this.saveError = "";
 
     // Preserve focus and draft text across window resizes (M7).
     window.addEventListener("resize", () => this._handleResize());
@@ -134,9 +135,50 @@ export class CoilView {
     if (nextState === "open" || nextState === "asking") {
       requestAnimationFrame(() => {
         const input = this.root.querySelector("#wish-input");
-        if (input) { autoSizeTextarea(input); input.focus(); }
+        if (input) {
+          autoSizeTextarea(input);
+          if (!this.root.contains(document.activeElement) || document.activeElement === input) {
+            input.focus();
+          }
+        }
       });
     }
+  }
+
+  setSaveError(message) {
+    const next = String(message || "").trim();
+    if (next === this.saveError) return;
+    this.saveError = next;
+    this._syncSaveErrorEl();
+    if (next) this.announce(next);
+    this.handlers.onLayoutChange?.();
+  }
+
+  _syncSaveErrorEl() {
+    if (!this.root) return;
+    const scrim = this.root.querySelector(".coil-scrim") || this.root;
+    let el = this.root.querySelector("#save-error-note");
+    if (!this.saveError) {
+      if (el) el.remove();
+      if (scrim.classList?.contains("coil-scrim") && this.state === "resting") {
+        scrim.dataset.hasText = "false";
+      }
+      return;
+    }
+    if (scrim.classList?.contains("coil-scrim")) {
+      scrim.dataset.hasText = "true";
+    }
+    if (!el) {
+      el = document.createElement("p");
+      el.id = "save-error-note";
+      el.className = "coil-save-error";
+      el.setAttribute("role", "status");
+      el.setAttribute("aria-live", "polite");
+      scrim.appendChild(el);
+    } else if (el.parentElement !== scrim) {
+      scrim.appendChild(el);
+    }
+    el.textContent = this.saveError;
   }
 
   setMeta({ muted, speedLabel, mindName }) {
@@ -147,6 +189,14 @@ export class CoilView {
   }
 
   render() {
+    const hadFocus = Boolean(this.root && this.root.contains(document.activeElement));
+    const prevFocusId = hadFocus && document.activeElement?.id ? document.activeElement.id : "";
+    const preserveFocus = () => {
+      if (!hadFocus || !this.root || this.root.contains(document.activeElement)) return;
+      const target = (prevFocusId && this.root.querySelector(`#${CSS.escape(prevFocusId)}`))
+        || this.root.querySelector("#wish-input, #coil-open-btn, button");
+      if (target instanceof HTMLElement) target.focus();
+    };
     this.root.dataset.state = this.state;
     this.root.dataset.stage = this.stage;
     const width = this._coilWidth();
@@ -156,6 +206,8 @@ export class CoilView {
       this._wireForm((text) => this.handlers.onWish(text, 1));
       this.root.querySelector("#action-lineage")?.addEventListener("click", () => this.handlers.onOpenLineage());
       this.root.querySelector("#action-minds")?.addEventListener("click", () => this.handlers.onOpenKeeper("minds"));
+      this._syncSaveErrorEl();
+      preserveFocus();
       this.handlers.onLayoutChange?.();
       return;
     }
@@ -163,6 +215,8 @@ export class CoilView {
     if (this.state === "resting") {
       this.root.innerHTML = restingCoilHtml();
       this.root.querySelector("#coil-open-btn")?.addEventListener("click", () => this.handlers.onOpen());
+      this._syncSaveErrorEl();
+      preserveFocus();
       this.handlers.onLayoutChange?.();
       return;
     }
@@ -177,6 +231,8 @@ export class CoilView {
       });
       this.root.querySelector("#coil-open-btn")?.addEventListener("click", () => this.handlers.onOpen());
       this.root.querySelector("#action-dismiss")?.addEventListener("click", () => this.handlers.onDismiss());
+      this._syncSaveErrorEl();
+      preserveFocus();
       this.handlers.onLayoutChange?.();
       return;
     }
@@ -196,6 +252,7 @@ export class CoilView {
       this.root.querySelector("#action-slower")?.addEventListener("click", () => this.handlers.onChangeSpeed(-1));
       this.root.querySelector("#action-faster")?.addEventListener("click", () => this.handlers.onChangeSpeed(1));
       this.root.querySelector("#action-minds")?.addEventListener("click", () => this.handlers.onOpenKeeper("minds"));
+      this._syncSaveErrorEl();
       this.handlers.onLayoutChange?.();
       return;
     }
@@ -217,19 +274,29 @@ export class CoilView {
         if (val) this.handlers.onAnswer(val);
       });
       this.root.querySelector("#action-stop")?.addEventListener("click", () => this.handlers.onStop());
+      this._syncSaveErrorEl();
       this.handlers.onLayoutChange?.();
       return;
     }
 
     if (this.state === "save-held") {
+      const baseCost = "If you open the new version anyway, your world goes back to its last save.";
+      const rawReason = String(this.errorText || this.saveError || "").trim();
+      const hasCustomReason = rawReason
+        && !rawReason.toLowerCase().includes("could not save your world before opening")
+        && !rawReason.toLowerCase().includes("goes back to its last save");
+      const heldMsg = hasCustomReason
+        ? `Your world could not be saved just now (${rawReason.replace(/\.$/, "")}). ${baseCost}`
+        : `Your world could not be saved just now. ${baseCost}`;
       this.root.innerHTML = partialCoilHtml(
         width,
-        this.errorText || "Could not save your world before opening the new version.",
+        heldMsg,
         `<button type="button" class="quiet-btn" id="action-birth-retry">Try saving again</button>
          <button type="button" class="quiet-btn" id="action-birth-proceed">Open new version anyway</button>`,
       );
       this.root.querySelector("#action-birth-retry")?.addEventListener("click", () => this.handlers.onBirthRetry?.());
       this.root.querySelector("#action-birth-proceed")?.addEventListener("click", () => this.handlers.onBirthProceed?.());
+      this._syncSaveErrorEl();
       this.handlers.onLayoutChange?.();
       return;
     }
@@ -240,6 +307,7 @@ export class CoilView {
         : this.sayText || "Listening to your wish";
       this.root.innerHTML = partialCoilHtml(width, msg, `<button type="button" class="quiet-btn" id="action-stop">Stop</button>`);
       this.root.querySelector("#action-stop")?.addEventListener("click", () => this.handlers.onStop());
+      this._syncSaveErrorEl();
       this.handlers.onLayoutChange?.();
       return;
     }
@@ -253,6 +321,7 @@ export class CoilView {
       );
       this.root.querySelector("#action-limits")?.addEventListener("click", () => this.handlers.onOpenKeeper("limits"));
       this.root.querySelector("#action-dismiss")?.addEventListener("click", () => this.handlers.onDismiss());
+      this._syncSaveErrorEl();
       this.handlers.onLayoutChange?.();
       return;
     }
@@ -271,6 +340,7 @@ export class CoilView {
       );
       this.root.querySelector("#action-connect-mind")?.addEventListener("click", () => this.handlers.onOpenKeeper("minds"));
       this.root.querySelector("#action-dismiss")?.addEventListener("click", () => this.handlers.onClearPendingWish());
+      this._syncSaveErrorEl();
       this.handlers.onLayoutChange?.();
       return;
     }
@@ -283,6 +353,7 @@ export class CoilView {
     );
     this.root.querySelector("#action-retry")?.addEventListener("click", () => this.handlers.onRetry());
     this.root.querySelector("#action-dismiss")?.addEventListener("click", () => this.handlers.onDismiss());
+    this._syncSaveErrorEl();
     this.handlers.onLayoutChange?.();
   }
 
