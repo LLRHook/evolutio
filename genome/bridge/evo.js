@@ -25,6 +25,7 @@ let loadResolved = false;
 let saveBlocked = false;
 let cannotOpenReason = "";
 let extrasStore = {};
+let playerAway = false;
 
 function hasMagic(bytes, magic) {
   if (!bytes || bytes.byteLength < magic.length) return false;
@@ -192,6 +193,9 @@ window.addEventListener("message", (ev) => {
     void handleSaveRequest(ev.data.id || ev.data.request || "");
   } else if (ev.data.type === "evo:frame-space") {
     applyFrameSpace(ev.data.bottom);
+  } else if (ev.data.type === "evo:away" && Boolean(ev.data.away) !== playerAway) {
+    playerAway = Boolean(ev.data.away);
+    dispatch("away", { away: playerAway });
   } else if (ev.data.type === "evo:suggest" && isFromActiveGame(ev)) {
     dispatch("suggest", ev.data.wishes);
   } else if (ev.data.type === "evo:filter" && isFromLiveStage(ev)) {
@@ -251,6 +255,12 @@ export const evo = {
 
   get lifeId() {
     return knownLifeId;
+  },
+
+  // True while the player is typing a wish, answering a question or looking at earlier
+  // versions, so they cannot play. Suggestions and a working mind do not count.
+  get away() {
+    return playerAway;
   },
 
   ensureLifeId: ensureKnownLife,
@@ -378,7 +388,10 @@ export const evo = {
       body,
     });
     if (res.status === 409) {
-      // Stale outgoing page after a restored moment; do not overwrite the restored world or surface an error.
+      // Stale outgoing page after a restored moment or switch; reload so it cannot play on unsaved.
+      if (typeof location !== "undefined" && typeof location.reload === "function") {
+        location.reload();
+      }
       return;
     }
     if (!res.ok) throw new Error(`Save failed (${res.status})`);
@@ -457,6 +470,13 @@ export const evo = {
 
   async openKeeper(page = "minds") {
     return postJson("/api/keeper", { page });
+  },
+
+  async ackCoreFallback() {
+    await fetch("/api/core-fallback-ack", {
+      method: "POST",
+      credentials: "same-origin",
+    }).catch(() => {});
   },
 };
 

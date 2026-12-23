@@ -8,7 +8,7 @@ Import from `/bridge/evo.js` (or `../bridge/evo.js`):
 import { evo } from "/bridge/evo.js";
 
 await evo.wish(text, { litter: 1 });       // submit a wish (1 or 3); game-started wishes respect limits
-const unsub = evo.on(event, fn);           // events: status, say, action, trial, litter, born, stillborn, ask, failed, returned, hand, suggest, filter, frame-space
+const unsub = evo.on(event, fn);           // events: status, say, action, trial, litter, born, stillborn, ask, failed, returned, hand, suggest, filter, frame-space, away
 const lives = await evo.lives();           // [{id, parent, wish, title, note, by, at, fate, litter?}]
 await evo.goTo(lifeId);                    // return to an earlier life
 await evo.save(bytesOrJson);               // one save slot per life (refused until evo.load() resolves)
@@ -22,6 +22,7 @@ for await (const chunk of evo.ask(prompt, { system })) { /* streamed text from t
 evo.suggest(["Wish one", "Wish two"]);     // invite the player with wishes that fit what just happened
 evo.filter({ field: "#5B1033", specimen: "#B9F3DA" }); // tell the frame which Rheinberg colours to wear
 evo.frameSpace.bottom;                     // live px reserved at bottom by coil/suggestions (CSS `--evo-frame-bottom`)
+evo.away;                                  // true while the player types a wish or looks at earlier versions and cannot play
 evo.trial;                                 // true inside off-screen trials and litter previews
 ```
 

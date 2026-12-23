@@ -23,6 +23,10 @@ const canvas = document.getElementById("field");
 const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
 const params = new URLSearchParams(location.search);
 
+// Watching a world needs no pause. Set this to true once the player has a body, a score or
+// anything else to lose: the world then holds still while they type a wish (evo.away).
+const HOLD_WHILE_AWAY = false;
+
 function postToFrame(payload) {
   if (window.parent && window.parent !== window) {
     window.parent.postMessage(payload, location.origin);
@@ -292,7 +296,8 @@ async function boot() {
     const maxStepsPerFrame = Math.min(16, Math.max(6, Math.ceil((dtMs * 0.001) * targetStepsPerSec) + 2));
 
     let stepsToRun = 0;
-    if (holdView === "blank" || holdView === "first" || !firstLight.divisionStarted) stepsToRun = 0;
+    if (HOLD_WHILE_AWAY && evo.away) stepsToRun = 0;
+    else if (holdView === "blank" || holdView === "first" || !firstLight.divisionStarted) stepsToRun = 0;
     else if (!firstLight.done) stepsToRun = Math.min(8, Math.max(1, Math.round((dtMs / 16.67) * 4)));
     else if (evo.probeTrial) stepsToRun = 1;
     else {

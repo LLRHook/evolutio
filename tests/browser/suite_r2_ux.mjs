@@ -317,7 +317,12 @@ try {
     20000,
   );
   fs.rmSync(path.join(h.dataDir, "genome/game/rules/event_watcher.js"), { force: true });
-  await sleep(600);
+  // Removing the file is an edit too: let the game reload before the next check uses the coil.
+  await waitFor(
+    "S11 game reloaded without the removed rule",
+    () => tab.eval(`document.getElementById("game-frame")?.contentWindow?.__evolutioGame?.activeRules.includes("event-watcher") === false && window.__evolutioFrame.coilState === "resting"`),
+    20000,
+  );
   console.log("PASS S11 plug-in rules receive non-empty per-step ctx.events without stealing from game");
 
   // --- Suggestions nobody touches fold away by themselves; a pointer on them keeps them ---

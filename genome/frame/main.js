@@ -64,6 +64,7 @@ async function boot() {
   const syncGamePrefs = () => {
     stage.sendToGame({ type: "evo:speed", speed: SPEED_STEPS[speedIndex].value });
     stage.sendToGame({ type: "evo:mute", muted: soundMuted });
+    stage.tellAway();
     publishFrameSpace();
   };
 

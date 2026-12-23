@@ -69,6 +69,12 @@ export class StageTransitions {
     this.active.inert = Boolean(flag);
     if (flag) this.active.setAttribute("tabindex", "-1");
     else this.active.removeAttribute("tabindex");
+    this.tellAway();
+  }
+
+  // Lets a game hold still while the player types a wish or looks at earlier versions.
+  tellAway() {
+    this.sendToGame({ type: "evo:away", away: Boolean(this.active?.inert) });
   }
 
   async loadLaws() {

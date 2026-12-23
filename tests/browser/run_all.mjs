@@ -20,6 +20,7 @@ const suites = [
   { name: "suite_lineage_litter", file: path.join(here, "suite_lineage_litter.mjs") },
   { name: "suite_r2_safety", file: path.join(here, "suite_r2_safety.mjs") },
   { name: "suite_r2_ux", file: path.join(here, "suite_r2_ux.mjs") },
+  { name: "suite_away", file: path.join(here, "suite_away.mjs") },
   { name: "l1_e2e", file: path.join(here, "l1_e2e.mjs") },
   { name: "l5_keeper", file: path.join(here, "l5_keeper.mjs") },
   { name: "l5_trial_and_say", file: path.join(here, "l5_trial_and_say.mjs") },
