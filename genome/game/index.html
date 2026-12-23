@@ -5,34 +5,121 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Evolutio</title>
   <style>
-    html, body {
+    @font-face {
+      font-family: "Familjen Grotesk";
+      src: url("./FamiljenGrotesk.woff2") format("woff2");
+      font-weight: 400 700;
+      font-display: swap;
+    }
+
+    :root {
+      --field: #E6EBEA;
+      --field-center: #F1F5F4;
+      --field-edge: #D9E2E0;
+      --specimen: #17302F;
+    }
+
+    * {
+      box-sizing: border-box;
       margin: 0;
+    }
+
+    html, body {
       width: 100%;
       height: 100%;
       overflow: hidden;
-      background: #E6EBEA;
-      color: #17302F;
-      font-family: sans-serif;
+      background: var(--field-edge);
+      color: var(--specimen);
+      font-family: "Familjen Grotesk", sans-serif;
+      -webkit-font-smoothing: antialiased;
     }
-    canvas {
-      display: block;
+
+    #field {
+      position: fixed;
+      inset: 0;
       width: 100%;
       height: 100%;
+      display: block;
+      touch-action: none;
+      cursor: grab;
     }
-    #caption {
+
+    #field:active {
+      cursor: grabbing;
+    }
+
+    #creature-note {
       position: fixed;
-      left: 50%;
-      bottom: 5.5rem;
-      transform: translateX(-50%);
-      margin: 0;
-      font-size: 1rem;
+      top: clamp(14px, 2.6vh, 30px);
+      left: clamp(14px, 2.4vw, 32px);
+      max-width: min(410px, calc(100vw - 28px));
+      padding: 22px 34px 26px 24px;
+      color: var(--specimen);
       pointer-events: none;
+      opacity: 0;
+      transition: opacity 280ms ease-out;
+      z-index: 5;
+      background: radial-gradient(ellipse 68% 66% at 36% 44%, color-mix(in srgb, var(--field-edge) 74%, transparent) 0%, color-mix(in srgb, var(--field-edge) 30%, transparent) 52%, transparent 78%);
+    }
+
+    #creature-note.visible {
+      opacity: 1;
+    }
+
+    #creature-name {
+      font-size: clamp(1.15rem, 2.2vw, 1.45rem);
+      font-weight: 600;
+      line-height: 1.25;
+      margin-bottom: 4px;
+    }
+
+    #creature-body {
+      font-size: clamp(0.95rem, 1.5vw, 1.06rem);
+      font-weight: 400;
+      line-height: 1.45;
+      text-wrap: pretty;
+    }
+
+    #creature-close {
+      margin-top: 8px;
+      padding: 4px 0;
+      border: 0;
+      background: none;
+      color: inherit;
+      font: inherit;
+      font-size: 0.9rem;
+      opacity: 0.78;
+      cursor: pointer;
+      pointer-events: auto;
+      text-decoration: underline;
+      text-underline-offset: 4px;
+    }
+
+    #creature-close:hover {
+      opacity: 1;
+    }
+
+    #creature-close:focus-visible {
+      outline: 2px solid var(--specimen);
+      outline-offset: 4px;
+      border-radius: 4px;
+      opacity: 1;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      #creature-note {
+        transition: opacity 120ms linear;
+      }
     }
   </style>
 </head>
 <body>
-  <canvas id="field"></canvas>
-  <p id="caption">This is alive. What should it become?</p>
+  <canvas id="field" aria-label="Living water microscope view"></canvas>
+  <aside id="creature-note" aria-live="polite" aria-hidden="true">
+    <p id="creature-name"></p>
+    <p id="creature-body"></p>
+    <button id="creature-close" type="button">Stop following</button>
+  </aside>
   <script type="module" src="./main.js"></script>
 </body>
 </html>
