@@ -120,7 +120,7 @@ export class WishFlow {
       if (!ev || typeof ev !== "object") return;
       if (ev.life) this.currentLife = ev.life;
       if (ev.fresh === false) { this.isFresh = false; this.coil.lockLit(); }
-      if (ev.saveRequest) this.stage.sendToGame({ type: "evo:save-request", id: ev.saveRequestId || ev.wish || "" });
+      if (ev.saveRequest) this.stage.sendToGame({ type: "evo:save-request", id: ev.request || ev.saveRequestId || ev.wish || "" });
       if (ev.phase === "waiting-visible") this.coil.setState("waiting-hidden");
       if (ev.phase === "save-held") {
         this.coil.setState("save-held", {

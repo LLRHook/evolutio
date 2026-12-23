@@ -105,7 +105,7 @@ function ensureEventStream() {
       if (data && typeof data === "object") {
         if (name === "status" && data.life && !knownLifeId) knownLifeId = data.life;
         if (name === "status" && data.saveRequest && window.parent !== window) {
-          void handleSaveRequest(data.saveRequestId || data.wish || "");
+          void handleSaveRequest(data.request || data.saveRequestId || data.wish || "");
         }
       }
       dispatch(name, data);
@@ -159,7 +159,7 @@ async function handleSaveRequest(requestId = "") {
         await reportSaveReply({ status: "nothing", id: requestId });
         return;
       }
-      await evo.save(value);
+      await evo.save(value, { request: requestId });
       await reportSaveReply({ status: "saved", id: requestId });
     } catch (err) {
       const reason = (err && err.message) || "Save failed.";
@@ -178,15 +178,21 @@ function isFromActiveGame(ev) {
   return Boolean(active && ev.source === active.contentWindow);
 }
 
+function isFromLiveStage(ev) {
+  if (isFromActiveGame(ev)) return true;
+  const staging = document.getElementById("game-staging");
+  return Boolean(staging && ev.source === staging.contentWindow);
+}
+
 window.addEventListener("message", (ev) => {
   if (ev.origin !== location.origin || !ev.data || typeof ev.data !== "object") return;
   if (ev.data.type === "evo:save-request") {
-    void handleSaveRequest(ev.data.id || "");
+    void handleSaveRequest(ev.data.id || ev.data.request || "");
   } else if (ev.data.type === "evo:frame-space") {
     applyFrameSpace(ev.data.bottom);
   } else if (ev.data.type === "evo:suggest" && isFromActiveGame(ev)) {
     dispatch("suggest", ev.data.wishes);
-  } else if (ev.data.type === "evo:filter" && isFromActiveGame(ev)) {
+  } else if (ev.data.type === "evo:filter" && isFromLiveStage(ev)) {
     dispatch("filter", ev.data.filter);
   }
 });
@@ -329,7 +335,7 @@ export const evo = {
     }
   },
 
-  async save(bytesOrJson) {
+  async save(bytesOrJson, options = {}) {
     if (isTrial) return;
     if (saveBlocked) throw new Error(cannotOpenReason || "Save blocked because the world could not be opened.");
     if (!loadResolved) throw new Error("Cannot save before evo.load() has succeeded or confirmed no save exists.");
@@ -342,7 +348,8 @@ export const evo = {
     else payload = encoder.encode(JSON.stringify(bytesOrJson));
 
     const body = packExtrasEnvelope(payload);
-    const res = await fetch(`/api/save?life=${encodeURIComponent(lifeId)}`, {
+    const reqId = options && options.request ? `&request=${encodeURIComponent(options.request)}` : "";
+    const res = await fetch(`/api/save?life=${encodeURIComponent(lifeId)}${reqId}`, {
       method: "PUT",
       credentials: "same-origin",
       headers: { "content-type": "application/octet-stream" },
