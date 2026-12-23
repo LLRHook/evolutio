@@ -1,9 +1,10 @@
 // The coil: the entire living interface drawn as a single 2px fern-tip line.
-// Manages state transitions, screen-reader announcements, auto-growing wrapping input,
-// and event wiring; templates live in `./coil-templates.js`.
+// Manages state transitions (including save-held births), screen-reader announcements,
+// focus-preserving resizes, auto-growing wrapping input, and event wiring.
 // Safe to change: state transitions or keyboard submit rules.
 
 import {
+  blankCoilHtml,
   buildCoilPath,
   escapeHtml,
   inputRowHtml,
@@ -27,8 +28,9 @@ export class CoilView {
     this.liveRegion = liveRegionEl;
     this.handlers = handlers;
 
-    this.state = "blank";
-    this.stage = "blank";
+    this.state = "resting";
+    this.stage = "lit";
+    this.litLocked = false;
     this.sayText = "";
     this.questionText = "";
     this.errorText = "";
@@ -41,19 +43,55 @@ export class CoilView {
     this.pendingWishText = "";
     this.keeperHint = "";
 
-    window.addEventListener("resize", () => this.render());
+    // Preserve focus and draft text across window resizes (M7).
+    window.addEventListener("resize", () => this._handleResize());
+  }
+
+  _coilWidth() {
+    return Math.max(240, Math.min(632, (this.root.clientWidth || 640) - 48));
+  }
+
+  _handleResize() {
+    const input = this.root.querySelector("#wish-input");
+    if (input && (this.state === "open" || this.state === "asking" || this.state === "blank")) {
+      const width = this._coilWidth();
+      const svg = this.root.querySelector(".coil-input-row .coil-svg");
+      const path = svg?.querySelector(".coil-path");
+      if (svg && path) {
+        svg.setAttribute("viewBox", `0 0 ${width} 58`);
+        path.setAttribute("d", buildCoilPath(width - 20, 36, 18, 2, "L0 54"));
+      }
+      autoSizeTextarea(input);
+      this.handlers.onLayoutChange?.();
+      return;
+    }
+    this.render();
   }
 
   announce(text) {
     if (!this.liveRegion || !text) return;
     this.liveRegion.textContent = "";
-    requestAnimationFrame(() => {
-      if (this.liveRegion) this.liveRegion.textContent = text;
-    });
+    requestAnimationFrame(() => { if (this.liveRegion) this.liveRegion.textContent = text; });
+  }
+
+  lockLit() {
+    this.litLocked = true;
+    this.stage = "lit";
+    this.root.dataset.stage = "lit";
+    this.root.style.opacity = "1";
+    if (this.state === "blank") {
+      this.state = "resting";
+      this.render();
+    }
   }
 
   setStage(stage) {
-    this.stage = stage === "blank" ? "blank" : stage === "dividing" ? "dividing" : "lit";
+    const next = stage === "blank" ? "blank" : stage === "dividing" ? "dividing" : "lit";
+    // Once lit, never allow a game to force the frame back to blank (S6).
+    if (next === "blank" && this.litLocked) return;
+    if (next === "lit") this.litLocked = true;
+
+    this.stage = next;
     this.root.dataset.stage = this.stage;
     if (this.stage === "dividing" && (this.state === "blank" || this.state === "resting")) {
       this.root.style.opacity = "0";
@@ -80,23 +118,22 @@ export class CoilView {
     if (data.draft !== undefined) this.draft = data.draft;
 
     this.render();
+    const isModal = nextState === "open" || nextState === "asking" || nextState === "save-held";
+    this.handlers.onCoilActiveChange?.(isModal);
 
     if (nextState === "working" && this.sayText) this.announce(this.sayText);
     if (nextState === "asking" && this.questionText) this.announce(this.questionText);
     if (nextState === "waiting-hidden") {
       this.announce("Waiting for the window to come back into view before trying this change.");
     }
-    if ((nextState === "failed" || nextState === "limit" || nextState === "no-mind") && this.errorText) {
+    if ((nextState === "failed" || nextState === "limit" || nextState === "no-mind" || nextState === "save-held") && this.errorText) {
       this.announce(this.errorText);
     }
 
     if (nextState === "open" || nextState === "asking") {
       requestAnimationFrame(() => {
         const input = this.root.querySelector("#wish-input");
-        if (input) {
-          autoSizeTextarea(input);
-          input.focus();
-        }
+        if (input) { autoSizeTextarea(input); input.focus(); }
       });
     }
   }
@@ -111,16 +148,13 @@ export class CoilView {
   render() {
     this.root.dataset.state = this.state;
     this.root.dataset.stage = this.stage;
-    const width = Math.max(240, Math.min(632, (this.root.clientWidth || 640) - 48));
+    const width = this._coilWidth();
 
     if (this.state === "blank") {
-      this.root.innerHTML = `
-        <div class="coil-scrim" data-has-text="true">
-          <p class="coil-prompt">This is alive. What should it become?</p>
-          ${inputRowHtml(width, { ariaLabel: "Your wish", placeholder: "" })}
-        </div>
-      `;
+      this.root.innerHTML = blankCoilHtml(width);
       this._wireForm((text) => this.handlers.onWish(text, 1));
+      this.root.querySelector("#action-lineage")?.addEventListener("click", () => this.handlers.onOpenLineage());
+      this.root.querySelector("#action-minds")?.addEventListener("click", () => this.handlers.onOpenKeeper("minds"));
       this.handlers.onLayoutChange?.();
       return;
     }
@@ -149,26 +183,12 @@ export class CoilView {
     if (this.state === "open") {
       this.root.innerHTML = openCoilHtml(width, { muted: this.muted, litterMode: this.litterMode });
       const input = this.root.querySelector("#wish-input");
-      if (input && this.draft) {
-        input.value = this.draft;
-        autoSizeTextarea(input);
-      }
-      this._wireForm((text) => {
-        const litter = this.litterMode;
-        this.litterMode = 1;
-        this.handlers.onWish(text, litter);
-      });
+      if (input && this.draft) { input.value = this.draft; autoSizeTextarea(input); }
+      this._wireForm((text) => { const litter = this.litterMode; this.litterMode = 1; this.handlers.onWish(text, litter); });
       this.root.querySelector("#action-litter")?.addEventListener("click", () => {
         const val = (this.root.querySelector("#wish-input")?.value || "").trim();
-        if (val) {
-          this.litterMode = 1;
-          this.draft = "";
-          this.handlers.onWish(val, 3);
-        } else {
-          this.litterMode = this.litterMode === 3 ? 1 : 3;
-          this.render();
-          this.root.querySelector("#wish-input")?.focus();
-        }
+        if (val) { this.litterMode = 1; this.draft = ""; this.handlers.onWish(val, 3); }
+        else { this.litterMode = this.litterMode === 3 ? 1 : 3; this.render(); this.root.querySelector("#wish-input")?.focus(); }
       });
       this.root.querySelector("#action-lineage")?.addEventListener("click", () => this.handlers.onOpenLineage());
       this.root.querySelector("#action-sound")?.addEventListener("click", () => this.handlers.onToggleSound());
@@ -200,11 +220,23 @@ export class CoilView {
       return;
     }
 
+    if (this.state === "save-held") {
+      this.root.innerHTML = partialCoilHtml(
+        width,
+        this.errorText || "Could not save your world before opening the new version.",
+        `<button type="button" class="quiet-btn" id="action-birth-retry">Try saving again</button>
+         <button type="button" class="quiet-btn" id="action-birth-proceed">Open new version anyway</button>`,
+      );
+      this.root.querySelector("#action-birth-retry")?.addEventListener("click", () => this.handlers.onBirthRetry?.());
+      this.root.querySelector("#action-birth-proceed")?.addEventListener("click", () => this.handlers.onBirthProceed?.());
+      this.handlers.onLayoutChange?.();
+      return;
+    }
+
     if (this.state === "working" || this.state === "waiting-hidden") {
-      const msg =
-        this.state === "waiting-hidden"
-          ? "Waiting for the window to come back into view before trying this change."
-          : this.sayText || "Listening to your wish";
+      const msg = this.state === "waiting-hidden"
+        ? "Waiting for the window to come back into view before trying this change."
+        : this.sayText || "Listening to your wish";
       this.root.innerHTML = partialCoilHtml(width, msg, `<button type="button" class="quiet-btn" id="action-stop">Stop</button>`);
       this.root.querySelector("#action-stop")?.addEventListener("click", () => this.handlers.onStop());
       this.handlers.onLayoutChange?.();
@@ -257,7 +289,6 @@ export class CoilView {
     const form = this.root.querySelector("#coil-form");
     const input = this.root.querySelector("#wish-input");
     if (!form || !input) return;
-
     const doSubmit = () => {
       const text = input.value.trim();
       if (!text) return;
@@ -266,21 +297,8 @@ export class CoilView {
       autoSizeTextarea(input);
       onSubmit(text);
     };
-
-    input.addEventListener("input", () => {
-      this.draft = input.value;
-      autoSizeTextarea(input);
-      this.handlers.onLayoutChange?.();
-    });
-    input.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" && !ev.shiftKey) {
-        ev.preventDefault();
-        doSubmit();
-      }
-    });
-    form.addEventListener("submit", (ev) => {
-      ev.preventDefault();
-      doSubmit();
-    });
+    input.addEventListener("input", () => { this.draft = input.value; autoSizeTextarea(input); this.handlers.onLayoutChange?.(); });
+    input.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); doSubmit(); } });
+    form.addEventListener("submit", (ev) => { ev.preventDefault(); doSubmit(); });
   }
 }

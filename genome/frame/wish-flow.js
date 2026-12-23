@@ -1,28 +1,8 @@
-// Wish lifecycle, pending no-mind wish persistence, and SSE event routing.
-// Connects kernel events (say, ask, trial, litter, born, returned, hand, failed, status)
-// to the coil, lineage, litter, trials, and stage transitions.
+// Wish lifecycle, kernel held-wish persistence (S4), held-birth recovery (B2),
+// fresh first-light determination (B3), and SSE event routing.
 // Safe to change: status messages or error classification.
 
 import { evo } from "/bridge/evo.js";
-
-const PENDING_WISH_KEY = "evolutio_pending_wish";
-
-function readPendingWish() {
-  try {
-    const raw = sessionStorage.getItem(PENDING_WISH_KEY);
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
-}
-
-function savePendingWish(text, litter) {
-  try { sessionStorage.setItem(PENDING_WISH_KEY, JSON.stringify({ text, litter })); } catch {}
-}
-
-function clearPendingWish() {
-  try { sessionStorage.removeItem(PENDING_WISH_KEY); } catch {}
-}
 
 const isLimitError = (msg) => {
   const s = String(msg || "").toLowerCase();
@@ -47,17 +27,18 @@ export class WishFlow {
     this.mindConnected = false;
     this.mindName = null;
     this.lastRealSayAt = 0;
+    this.isFresh = false;
   }
 
   wireEvents() {
     evo.on("say", (ev) => {
       if (!ev || !ev.text) return;
       if (this.coil.state === "waiting-hidden" && ev.text.toLowerCase().includes("visible")) return;
-      if (ev.auto && this.lastRealSayAt > 0 && Date.now() - this.lastRealSayAt < 20000) {
-        return;
-      }
+      if (ev.auto && this.lastRealSayAt > 0 && Date.now() - this.lastRealSayAt < 20000) return;
       if (!ev.auto) this.lastRealSayAt = Date.now();
-      if (this.coil.state !== "asking") this.coil.setState("working", { sayText: ev.text });
+      if (this.coil.state !== "asking" && this.coil.state !== "save-held") {
+        this.coil.setState("working", { sayText: ev.text });
+      }
     });
 
     evo.on("ask", (ev) => {
@@ -66,9 +47,7 @@ export class WishFlow {
       this.coil.setState("asking", { questionText: ev.text || "The mind has a question for you." });
     });
 
-    evo.on("trial", (ev) => {
-      if (ev && ev.url) this.trials.run(ev.url);
-    });
+    evo.on("trial", (ev) => { if (ev && ev.url) this.trials.run(ev.url); });
 
     evo.on("litter", (ev) => {
       this.trials.clear();
@@ -82,6 +61,8 @@ export class WishFlow {
       this.litter.close();
       this.activeWishId = "";
       this.lastRealSayAt = 0;
+      this.isFresh = false;
+      this.coil.lockLit();
       if (ev && ev.life) this.currentLife = ev.life;
       if (ev && ev.note) this.coil.announce(ev.note);
       if (ev && ev.reloadFrame) { location.reload(); return; }
@@ -94,6 +75,8 @@ export class WishFlow {
       this.litter.close();
       this.lineage.close();
       this.activeWishId = "";
+      this.isFresh = false;
+      this.coil.lockLit();
       if (ev && ev.life) this.currentLife = ev.life;
       if (ev && ev.reason) this.coil.setState("failed", { errorText: ev.reason });
       else this.coil.setState("resting");
@@ -105,6 +88,8 @@ export class WishFlow {
       this.trials.clear();
       if (ev && ev.ok) {
         if (ev.life) this.currentLife = ev.life;
+        this.isFresh = false;
+        this.coil.lockLit();
         this.coil.announce("Loaded your file changes.");
         if (ev.reloadFrame) { location.reload(); return; }
         this.coil.setState("resting");
@@ -124,7 +109,7 @@ export class WishFlow {
       else if (isLimitError(reason)) this.coil.setState("limit", { errorText: reason });
       else if (isNoMindError(reason)) {
         this.mindConnected = false;
-        if (this.lastWishText) savePendingWish(this.lastWishText, this.lastWishLitter);
+        if (this.lastWishText) void evo.setHeldWish(this.lastWishText, this.lastWishLitter);
         this.coil.setState("no-mind", { pendingWishText: this.lastWishText, errorText: reason });
       } else {
         this.coil.setState("failed", { errorText: reason });
@@ -134,8 +119,14 @@ export class WishFlow {
     evo.on("status", (ev) => {
       if (!ev || typeof ev !== "object") return;
       if (ev.life) this.currentLife = ev.life;
-      if (ev.saveRequest) this.stage.sendToGame({ type: "evo:save-request" });
+      if (ev.fresh === false) { this.isFresh = false; this.coil.lockLit(); }
+      if (ev.saveRequest) this.stage.sendToGame({ type: "evo:save-request", id: ev.saveRequestId || ev.wish || "" });
       if (ev.phase === "waiting-visible") this.coil.setState("waiting-hidden");
+      if (ev.phase === "save-held") {
+        this.coil.setState("save-held", {
+          errorText: ev.reason || "Could not save your world before opening the new version.",
+        });
+      }
       if ("mind" in ev) {
         const wasConnected = this.mindConnected;
         this.mindConnected = Boolean(ev.mind && ev.mind.name);
@@ -155,6 +146,19 @@ export class WishFlow {
     evo.on("filter", (pair) => this.stage.applyFilter(pair));
   }
 
+  async resolveHeldBirth(action) {
+    this.coil.setState("working", {
+      sayText: action === "retry" ? "Trying to save your world again" : "Opening the new version",
+    });
+    try {
+      await evo.birth(action);
+    } catch (err) {
+      this.coil.setState("save-held", {
+        errorText: (err && err.message) || "Could not complete that birth yet.",
+      });
+    }
+  }
+
   async submitWish(text, litterCount = 1, { continueLast = false } = {}) {
     const clean = String(text || "").trim();
     if (!clean) return;
@@ -164,13 +168,13 @@ export class WishFlow {
 
     if (this.coil.stage === "blank") {
       this.stage.sendToGame({ type: "evo:first-light" });
-      this.coil.setStage("lit");
+      this.coil.lockLit();
     }
 
     if (!this.mindConnected) await this.refreshStatus();
 
     if (!this.mindConnected) {
-      savePendingWish(clean, this.lastWishLitter);
+      await evo.setHeldWish(clean, this.lastWishLitter);
       this.coil.setState("no-mind", {
         pendingWishText: clean,
         keeperHint: "",
@@ -189,13 +193,13 @@ export class WishFlow {
     try {
       const res = await evo.wish(clean, { litter: this.lastWishLitter, continueLast });
       this.activeWishId = res.wish || "";
-      clearPendingWish();
+      await evo.clearHeldWish();
     } catch (err) {
       const msg = (err && err.message) || "Could not send that wish.";
       if (isLimitError(msg)) this.coil.setState("limit", { errorText: msg });
       else if (isNoMindError(msg)) {
         this.mindConnected = false;
-        savePendingWish(clean, this.lastWishLitter);
+        await evo.setHeldWish(clean, this.lastWishLitter);
         this.coil.setState("no-mind", { pendingWishText: clean, errorText: msg });
       } else {
         this.coil.setState("failed", { errorText: msg });
@@ -224,16 +228,16 @@ export class WishFlow {
     }
   }
 
-  clearPending() {
-    clearPendingWish();
+  async clearPending() {
+    await evo.clearHeldWish();
     this.coil.setState(this.coil.stage === "blank" ? "blank" : "resting", { pendingWishText: "" });
   }
 
   async maybeFlushPending() {
     if (!this.mindConnected || this.activeWishId) return;
-    const pending = readPendingWish();
+    const pending = await evo.getHeldWish();
     if (!pending || !pending.text) return;
-    clearPendingWish();
+    await evo.clearHeldWish();
     await this.submitWish(pending.text, pending.litter || 1);
   }
 
@@ -246,26 +250,54 @@ export class WishFlow {
       this.mindName = this.mindConnected ? st.mind.name : null;
       if (this.mindConnected && !hadMind) void this.maybeFlushPending();
       return st;
+    } catch { return null; }
+  }
+
+  async _detectFresh(st) {
+    if (st && typeof st.fresh === "boolean") return st.fresh;
+    // Stand-in until kernel sets st.fresh: fresh only when 1 life exists and no save exists.
+    try {
+      const [lives, saveRes] = await Promise.all([
+        evo.lives(),
+        fetch("/api/save", { credentials: "same-origin", cache: "no-store" }),
+      ]);
+      const hasSave = saveRes.ok && saveRes.status !== 204 && (await saveRes.arrayBuffer()).byteLength > 0;
+      return Array.isArray(lives) && lives.length <= 1 && !hasSave;
     } catch {
-      return null;
+      return false;
     }
   }
 
   async recoverAfterBoot() {
     const st = await this.refreshStatus();
+    const viewParam = new URLSearchParams(location.search).get("view") || "";
+    this.isFresh = viewParam === "blank" ? true : viewParam === "first" ? false : await this._detectFresh(st);
+
+    if (this.isFresh) {
+      this.coil.setStage("blank");
+      this.coil.setState("blank");
+    } else {
+      this.coil.lockLit();
+      this.coil.setState("resting");
+    }
+
     if (st && st.wish) {
       this.activeWishId = st.wish.id || "";
       if (st.wish.phase === "choosing" && Array.isArray(st.wish.candidates) && st.wish.candidates.length) {
         this.litter.open(this.activeWishId, st.wish.candidates);
       } else if (st.wish.phase === "asking" && st.wish.ask) {
         this.coil.setState("asking", { questionText: st.wish.ask });
+      } else if (st.wish.phase === "save-held") {
+        this.coil.setState("save-held", {
+          errorText: st.wish.reason || "Could not save your world before opening the new version.",
+        });
       } else if (st.wish.phase === "waiting-visible") {
         this.coil.setState("waiting-hidden");
       } else if (st.wish.phase) {
         this.coil.setState("working", { sayText: "Carrying out your wish" });
       }
     } else {
-      const pending = readPendingWish();
+      const pending = await evo.getHeldWish();
       if (pending && pending.text) {
         if (this.mindConnected) void this.maybeFlushPending();
         else this.coil.setState("no-mind", { pendingWishText: pending.text });

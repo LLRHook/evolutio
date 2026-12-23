@@ -69,7 +69,8 @@
   text-wrap: balance;
 }
 
-/* Compact bottom suggestion strip so suggestions stay tucked near the coil at 900x600 and 420x800. */
+/* Compact bottom suggestion strip so suggestions stay tucked near the coil at 900x600 and 420x800,
+ * and long text never overflows the top of the viewport (M4). */
 .coil-suggestions {
   display: flex;
   flex-wrap: wrap;
@@ -77,6 +78,8 @@
   align-items: center;
   gap: 4px 18px;
   margin-bottom: 6px;
+  max-height: 28vh;
+  overflow-y: auto;
   pointer-events: auto;
 }
 
@@ -88,6 +91,11 @@
   font-size: clamp(0.86rem, 1.25vw, 0.98rem);
   line-height: 1.3;
   padding: 3px 8px;
+  max-width: min(320px, 88vw);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
   cursor: pointer;
   opacity: 0.94;
   transition: opacity 220ms ease-out, transform 220ms ease-out;
@@ -258,7 +266,8 @@
   }
 
   .coil-actions {
-    gap: 6px 14px;
+    gap: 5px 10px;
+    font-size: 0.88rem;
   }
 }
 

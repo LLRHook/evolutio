@@ -140,9 +140,10 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
-  padding: clamp(16px, 3vh, 32px) clamp(14px, 2.5vw, 32px);
-  gap: clamp(16px, 3vh, 32px);
+  justify-content: safe center;
+  overflow-y: auto;
+  padding: clamp(12px, 2.6vh, 32px) clamp(12px, 2.5vw, 32px);
+  gap: clamp(10px, 2.4vh, 30px);
 }
 
 .litter-heading {
@@ -220,24 +221,80 @@
 
 #trial-host iframe { width: 320px; height: 320px; border: 0; }
 
+/* ---------------- Second-Window Lock Overlay (S8) ---------------- */
+
+.window-lock-overlay {
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  padding: 28px 24px;
+  text-align: center;
+}
+
+.window-lock-msg {
+  max-width: 40ch;
+  font-size: clamp(1.12rem, 2.1vw, 1.44rem);
+  font-weight: 500;
+  line-height: 1.4;
+  text-wrap: balance;
+}
+
+.window-lock-btn {
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 1.04rem;
+  font-weight: 600;
+  padding: 6px 12px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 5px;
+  text-decoration-thickness: 1.5px;
+}
+
+.window-lock-btn:focus-visible { outline: 2px solid var(--specimen); outline-offset: 4px; border-radius: 999px; }
+
+/* Small landscape windows (e.g. 640x420): keep all three dishes and Keep current version inside the viewport (S12). */
+@media (max-height: 540px) {
+  .litter-overlay { padding: 10px 12px; gap: 8px; }
+  .litter-heading { font-size: 1.02rem; }
+  .litter-dishes { flex-wrap: nowrap; gap: 14px; }
+  .litter-dish { width: min(192px, 30vw); gap: 5px; }
+  .litter-lens { width: clamp(104px, 30vh, 148px); height: clamp(104px, 30vh, 148px); }
+  .litter-dish-title { font-size: 0.92rem; }
+  .litter-dish-note { font-size: 0.78rem; line-height: 1.25; }
+  .litter-choose-btn { font-size: 0.86rem; padding: 2px 6px; }
+}
+
 @media (max-width: 680px) {
   .lineage-node-label { width: 145px; }
 
-  .litter-overlay { justify-content: center; padding: 18px 12px 20px; gap: 14px; }
+  .litter-overlay { justify-content: safe center; padding: 12px 10px 14px; gap: 10px; }
   .litter-dishes {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     justify-items: center;
     align-items: start;
-    gap: 14px 12px;
+    gap: 10px 10px;
     max-width: 396px;
   }
-  .litter-dish { width: 100%; max-width: 186px; gap: 5px; }
+  .litter-dish { width: 100%; max-width: 184px; gap: 4px; }
   .litter-dish:nth-child(3) { grid-column: 1 / -1; }
-  .litter-lens { width: 148px; height: 148px; }
-  .litter-dish-title { font-size: 0.96rem; }
-  .litter-dish-note { font-size: 0.82rem; }
-  .litter-choose-btn { font-size: 0.9rem; padding: 3px 6px; }
+  .litter-lens { width: clamp(106px, 21vh, 148px); height: clamp(106px, 21vh, 148px); }
+  .litter-dish-title { font-size: 0.94rem; }
+  .litter-dish-note { font-size: 0.8rem; line-height: 1.25; }
+  .litter-choose-btn { font-size: 0.88rem; padding: 2px 6px; }
+}
+
+@media (max-width: 680px) and (max-height: 620px) {
+  .litter-overlay { padding: 8px 10px; gap: 6px; }
+  .litter-heading { font-size: 0.98rem; }
+  .litter-lens { width: 102px; height: 102px; }
+  .litter-dish-note { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {

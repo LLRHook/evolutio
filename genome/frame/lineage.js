@@ -62,6 +62,7 @@ export class LineageView {
   }
 
   open(lives, currentId) {
+    this._prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.allLives = Array.isArray(lives) ? lives : [];
     this.currentId = currentId || "";
     this.isOpen = true;
@@ -78,6 +79,15 @@ export class LineageView {
       if (!this.isOpen) this.el.hidden = true;
     }, 260);
     this.onClose();
+    requestAnimationFrame(() => {
+      const fallback = document.getElementById("coil-open-btn") || document.getElementById("wish-input");
+      if (this._prevFocus && this._prevFocus.isConnected && !this.el.contains(this._prevFocus)) {
+        this._prevFocus.focus();
+      } else if (fallback) {
+        fallback.focus();
+      }
+      this._prevFocus = null;
+    });
   }
 
   render() {

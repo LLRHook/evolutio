@@ -1,5 +1,6 @@
 // Evolutio frame entry point — a short table of contents wiring the game stage,
-// coil, lineage tree, litter dishes, silent trials, wish flow, heartbeats, and shortcuts.
+// single-window lock, coil, lineage tree, litter dishes, silent trials, wish flow,
+// self-protection checks, heartbeats, and global shortcuts.
 // Safe to change: keyboard shortcuts or simulation speed presets.
 
 import { evo } from "/bridge/evo.js";
@@ -9,6 +10,7 @@ import { LitterView } from "./litter.js";
 import { TrialRunner } from "./trial.js";
 import { StageTransitions } from "./transitions.js";
 import { WishFlow } from "./wish-flow.js";
+import { WindowLock } from "./window-lock.js";
 
 const SPEED_STEPS = [
   { value: 0.75, label: "Slow" },
@@ -22,8 +24,25 @@ const SPEED_STEPS = [
 function frameTick() { requestAnimationFrame(frameTick); }
 requestAnimationFrame(frameTick);
 
+function closestSpeedIndex(val) {
+  let best = 2, bestDiff = Infinity;
+  for (let i = 0; i < SPEED_STEPS.length; i++) {
+    const d = Math.abs(SPEED_STEPS[i].value - val);
+    if (d < bestDiff) { bestDiff = d; best = i; }
+  }
+  return best;
+}
+
 async function boot() {
-  const stage = new StageTransitions();
+  let soundMuted = false;
+  let speedIndex = 2; // 2.5 -> 150 steps/sec default
+
+  let toggleCoil = () => {};
+  let handleEscape = () => {};
+  const stage = new StageTransitions({
+    onToggleCoil: () => toggleCoil(),
+    onEscape: () => handleEscape(),
+  });
 
   if (evo.trial) {
     const match = location.pathname.match(/^\/at\/([^/]+)\/frame\//);
@@ -31,14 +50,10 @@ async function boot() {
     return;
   }
 
-  if (location.search && stage.active) {
-    stage.active.src = `/game/${location.search}`;
-  }
-
-  let soundMuted = false;
-  let speedIndex = 2; // 2.5 steps/frame default
-
+  const gameUrl = location.search ? `/game/${location.search}` : "/game/";
   const coilRoot = document.getElementById("coil-root");
+  const liveRegion = document.getElementById("live-region");
+
   const publishFrameSpace = () => {
     if (!coilRoot) return;
     const rect = coilRoot.getBoundingClientRect();
@@ -72,54 +87,64 @@ async function boot() {
       try { await evo.goTo(lifeId); }
       catch (err) { coil.setState("failed", { errorText: err.message }); }
     },
-    onClose: () => { if (coil.state === "open") coil.setState("resting"); },
+    onClose: () => {
+      stage.setGameInert(false);
+      if (coil.state === "open") coil.setState("resting");
+    },
   });
 
-  const coil = new CoilView(
-    document.getElementById("coil-root"),
-    document.getElementById("live-region"),
-    {
-      onOpen: () => {
-        coil.setMeta({ muted: soundMuted, speedLabel: SPEED_STEPS[speedIndex].label, mindName: flow.mindName });
-        coil.setState("open");
-      },
-      onWish: (text, litterCount) => void flow.submitWish(text, litterCount),
-      onAnswer: async (text) => {
-        coil.setState("working", { sayText: "Continuing with your answer" });
-        try { await evo.answer(flow.activeWishId, text); }
-        catch (err) { coil.setState("failed", { errorText: err.message }); }
-      },
-      onStop: async () => {
-        await evo.stop(flow.activeWishId);
-        flow.activeWishId = "";
-        coil.setState("resting");
-      },
-      onDismiss: () => coil.setState(coil.stage === "blank" ? "blank" : "resting"),
-      onClearPendingWish: () => flow.clearPending(),
-      onRetry: () => {
-        if (flow.lastWishText) void flow.retryLastWish();
-        else coil.setState("open");
-      },
-      onOpenLineage: async () => {
-        try { lineage.open(await evo.lives(), flow.currentLife); }
-        catch (err) { coil.setState("failed", { errorText: err.message }); }
-      },
-      onToggleSound: () => {
-        soundMuted = !soundMuted;
-        syncGamePrefs();
-        coil.setMeta({ muted: soundMuted });
-        coil.announce(soundMuted ? "Sound off" : "Sound on");
-      },
-      onChangeSpeed: (delta) => {
-        speedIndex = Math.max(0, Math.min(SPEED_STEPS.length - 1, speedIndex + delta));
-        syncGamePrefs();
-        coil.setMeta({ speedLabel: SPEED_STEPS[speedIndex].label });
-        coil.announce(`World speed: ${SPEED_STEPS[speedIndex].label}`);
-      },
-      onOpenKeeper: (page) => void flow.openKeeper(page),
-      onLayoutChange: () => requestAnimationFrame(publishFrameSpace),
+  const coil = new CoilView(coilRoot, liveRegion, {
+    onOpen: () => {
+      coil.setMeta({ muted: soundMuted, speedLabel: SPEED_STEPS[speedIndex].label, mindName: flow.mindName });
+      coil.setState("open");
     },
-  );
+    onWish: (text, litterCount) => void flow.submitWish(text, litterCount),
+    onAnswer: async (text) => {
+      coil.setState("working", { sayText: "Continuing with your answer" });
+      try { await evo.answer(flow.activeWishId, text); }
+      catch (err) { coil.setState("failed", { errorText: err.message }); }
+    },
+    onStop: async () => {
+      await evo.stop(flow.activeWishId);
+      flow.activeWishId = "";
+      coil.setState("resting");
+    },
+    onBirthRetry: () => void flow.resolveHeldBirth("retry"),
+    onBirthProceed: () => void flow.resolveHeldBirth("proceed"),
+    onDismiss: () => coil.setState(coil.stage === "blank" ? "blank" : "resting"),
+    onClearPendingWish: () => void flow.clearPending(),
+    onRetry: () => {
+      if (flow.lastWishText) void flow.retryLastWish();
+      else coil.setState("open");
+    },
+    onOpenLineage: async () => {
+      try {
+        stage.setGameInert(true);
+        lineage.open(await evo.lives(), flow.currentLife);
+      } catch (err) {
+        stage.setGameInert(false);
+        coil.setState("failed", { errorText: err.message });
+      }
+    },
+    onToggleSound: () => {
+      soundMuted = !soundMuted;
+      syncGamePrefs();
+      coil.setMeta({ muted: soundMuted });
+      coil.announce(soundMuted ? "Sound off" : "Sound on");
+    },
+    onChangeSpeed: (delta) => {
+      speedIndex = Math.max(0, Math.min(SPEED_STEPS.length - 1, speedIndex + delta));
+      syncGamePrefs();
+      coil.setMeta({ speedLabel: SPEED_STEPS[speedIndex].label });
+      coil.announce(`World speed: ${SPEED_STEPS[speedIndex].label}`);
+    },
+    onOpenKeeper: (page) => void flow.openKeeper(page),
+    onLayoutChange: () => requestAnimationFrame(publishFrameSpace),
+    onCoilActiveChange: (isModal) => {
+      stage.setGameInert(isModal || lineage.isOpen || litter.isOpen);
+      stage.sendToGame({ type: "evo:coil-active", active: isModal });
+    },
+  });
 
   if (coilRoot && typeof ResizeObserver !== "undefined") {
     new ResizeObserver(publishFrameSpace).observe(coilRoot);
@@ -130,19 +155,40 @@ async function boot() {
   flow.wireEvents();
   coil.render();
 
-  const toggleCoil = () => {
+  toggleCoil = () => {
     if (lineage.isOpen) lineage.close();
-    else if (coil.state === "resting" || coil.state === "stirring") coil.setState("open");
-    else if (coil.state === "open") coil.setState("resting");
+    else if (coil.state === "blank") {
+      coil.setMeta({ muted: soundMuted, speedLabel: SPEED_STEPS[speedIndex].label, mindName: flow.mindName });
+      coil.setState("open");
+    } else if (coil.state === "resting" || coil.state === "stirring" || coil.state === "no-mind") {
+      coil.setMeta({ muted: soundMuted, speedLabel: SPEED_STEPS[speedIndex].label, mindName: flow.mindName });
+      coil.setState("open");
+    } else if (coil.state === "open") {
+      coil.setState(coil.stage === "blank" ? "blank" : "resting");
+    }
   };
 
+  handleEscape = () => {
+    if (lineage.isOpen) lineage.close();
+    else if (["open", "stirring", "failed", "limit", "no-mind"].includes(coil.state)) {
+      coil.setState(coil.stage === "blank" ? "blank" : "resting");
+    }
+  };
+
+  // Accept game messages ONLY from the currently active game iframe (S7).
   window.addEventListener("message", (ev) => {
     if (ev.origin !== location.origin || !ev.data || typeof ev.data !== "object") return;
+    if (!stage.active || ev.source !== stage.active.contentWindow) return;
     if (ev.data.type === "evo:stage") coil.setStage(ev.data.stage);
     else if (ev.data.type === "evo:game-ready") {
       coil.setStage(ev.data.lifeStage);
       publishFrameSpace();
+    } else if (ev.data.type === "evo:prefs-sync") {
+      if (typeof ev.data.muted === "boolean") soundMuted = ev.data.muted;
+      if (Number.isFinite(ev.data.speedLevel)) speedIndex = closestSpeedIndex(ev.data.speedLevel);
+      coil.setMeta({ muted: soundMuted, speedLabel: SPEED_STEPS[speedIndex].label });
     } else if (ev.data.type === "evo:toggle-coil") toggleCoil();
+    else if (ev.data.type === "evo:escape") handleEscape();
   });
 
   window.addEventListener("keydown", (ev) => {
@@ -150,12 +196,21 @@ async function boot() {
       ev.preventDefault();
       toggleCoil();
     } else if (ev.key === "Escape") {
-      if (lineage.isOpen) lineage.close();
-      else if (["open", "stirring", "failed", "limit"].includes(coil.state)) {
-        coil.setState(coil.stage === "blank" ? "blank" : "resting");
-      }
+      handleEscape();
     }
   });
+
+  // Frame self-check: restore #coil-root if a hostile script removes or hides it (S6).
+  setInterval(() => {
+    if (!coilRoot.isConnected) {
+      document.body.appendChild(coilRoot);
+      coil.render();
+    }
+    if (coil.stage !== "dividing" && getComputedStyle(coilRoot).display === "none") {
+      coilRoot.style.display = "";
+      coil.render();
+    }
+  }, 1500);
 
   const recheckIfPending = () => { if (!flow.mindConnected) void flow.refreshStatus(); };
   window.addEventListener("focus", recheckIfPending);
@@ -163,20 +218,43 @@ async function boot() {
     if (document.visibilityState === "visible") recheckIfPending();
   });
 
+  const windowLock = new WindowLock(document.getElementById("window-lock-overlay"), {
+    onActivate: () => {
+      if (stage.active && stage.active.getAttribute("src") !== gameUrl) {
+        stage.active.src = gameUrl;
+      }
+      stage.setGameInert(false);
+    },
+    onPauseForYield: async () => {
+      stage.sendToGame({ type: "evo:save-request" });
+      await new Promise((r) => setTimeout(r, 400));
+      if (stage.active) stage.active.src = "about:blank";
+      stage.setGameInert(true);
+    },
+    onYielded: () => {
+      if (stage.active) stage.active.src = "about:blank";
+      stage.setGameInert(true);
+    },
+  });
+
   window.__evolutioFrame = {
     get coilState() { return coil.state; },
     get stage() { return coil.stage; },
     get currentLife() { return flow.currentLife; },
     get mindConnected() { return flow.mindConnected; },
+    get windowActive() { return windowLock.active; },
     setCoilStateForTest(state, data) { coil.setState(state, data); },
     openLineageWithLives(lives, curId) { lineage.open(lives, curId || flow.currentLife); },
     closeLineage() { lineage.close(); },
     openLitterForTest(wishId, candidates) { litter.open(wishId, candidates); },
     closeLitter() { litter.close(); },
+    showWindowLockForTest(msg) { windowLock.showOverlay(msg || "This world is already open in another window."); },
+    hideWindowLockForTest() { windowLock.hideOverlay(); },
   };
 
   await stage.loadLaws();
   await flow.recoverAfterBoot();
+  await windowLock.start();
 
   const sendHeartbeat = () =>
     fetch("/api/alive", {

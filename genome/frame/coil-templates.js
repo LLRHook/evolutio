@@ -54,6 +54,19 @@ export function partialCoilHtml(width, statusText, actionsHtml) {
   `;
 }
 
+export function blankCoilHtml(width) {
+  return `
+    <div class="coil-scrim" data-has-text="true">
+      <p class="coil-prompt">This is alive. What should it become?</p>
+      ${inputRowHtml(width, { ariaLabel: "Your wish", placeholder: "" })}
+      <div class="coil-actions" role="toolbar" aria-label="World actions">
+        <button type="button" class="quiet-btn" id="action-lineage">Lineage</button>
+        <button type="button" class="quiet-btn" id="action-minds">Minds</button>
+      </div>
+    </div>
+  `;
+}
+
 export function restingCoilHtml() {
   return `
     <div class="coil-scrim" data-has-text="false">
