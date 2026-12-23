@@ -41,7 +41,19 @@ else:
 );
 
 // Local fake OpenAI-compatible server for testing expert/HTTP failures and successes without calling any real AI.
+const askedWith = [];
 const fakeServer = http.createServer((req, res) => {
+  if (req.url.startsWith("/needs-key/")) {
+    let body = "";
+    req.on("data", (d) => (body += d));
+    req.on("end", () => {
+      const key = (req.headers.authorization || "").replace("Bearer ", "");
+      askedWith.push(`${body ? JSON.parse(body).model : "models"} ${key}`);
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Incorrect API key provided" } }));
+    });
+    return;
+  }
   if (req.url === "/badkey/models" || req.url === "/badkey/chat/completions") {
     res.writeHead(401, { "content-type": "application/json" });
     res.end(JSON.stringify({ error: { message: "Incorrect API key provided" } }));
@@ -316,6 +328,44 @@ try {
   );
   await snapBoth(keeper, "09-other-fail");
   console.log("PASS 09 Other advanced failure shows actionable next step");
+
+  // Correct the key and the address in the form, then "Test again": it must test what the form says now.
+  await keeper.eval(`(() => {
+    document.getElementById("mind-url").value = "http://127.0.0.1:${fakePort}/needs-key";
+    document.getElementById("other-load-models-btn").click();
+  })()`);
+  await waitFor("Load models still has the typed key", () => askedWith.at(-1) === "models FAKE_WRONG_KEY", 5000);
+  await keeper.eval(`(() => {
+    document.getElementById("mind-key").value = "FAKE_RIGHT_KEY";
+    document.getElementById("mind-model").value = "fake-model-2";
+    document.getElementById("other-retest-btn").click();
+  })()`);
+  await waitFor("Test again uses the corrected details", () => askedWith.at(-1) === "fake-model-2 FAKE_RIGHT_KEY", 5000);
+  await waitFor("failure shown again", () =>
+    keeper.eval(`document.getElementById("other-feedback").classList.contains("error") && !document.getElementById("other-retest-btn").disabled`), 5000);
+  console.log("PASS Test again and Load models use what the form says now");
+
+  // The same on the guided path most players take.
+  await keeper.eval(`document.getElementById("other-back-btn").click()`);
+  await keeper.eval(`document.querySelector('[data-choice-id="local"]').click()`);
+  await keeper.eval(`(() => {
+    document.getElementById("setup-model").value = "no-such-model";
+    document.getElementById("setup-form").requestSubmit();
+  })()`);
+  await waitFor("local failure", () =>
+    keeper.eval(`!document.getElementById("setup-retest-btn").classList.contains("hidden") && !document.getElementById("setup-retest-btn").disabled`), 10000);
+  await keeper.eval(`(() => {
+    document.getElementById("setup-model").value = "corrected-model";
+    document.getElementById("setup-retest-btn").click();
+  })()`);
+  await waitFor("guided Test again saves the corrected model", async () => {
+    const minds = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "minds.json"), "utf8")).minds;
+    return minds.some((m) => m.model === "corrected-model");
+  }, 10000);
+  await waitFor("guided test over", () => keeper.eval(`!document.getElementById("setup-retest-btn").disabled`), 10000);
+  await keeper.eval(`document.getElementById("setup-back-btn").click()`);
+  await keeper.eval(`document.getElementById("open-other-btn").click()`);
+  console.log("PASS guided Test again uses the corrected model");
 
   // Back (removes failed draft) -> connect working scripted mind via Other -> auto-test succeeds -> held wish fires on play tab!
   await keeper.eval(`document.getElementById("other-back-btn").click()`);

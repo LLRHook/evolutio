@@ -75,7 +75,7 @@ Because an AI writes code that runs inside your game, Evolutio separates the gam
 
 - **Lineage**: Open the coil and choose **Lineage** to see every version of your game as a growing tree of round portraits. Click any earlier version to return to it and branch in a new direction. Nothing later is erased.
 - **Emergency recovery**: Press **Ctrl+Shift+Backspace** (**Cmd+Shift+Backspace** on macOS) at any time, even if a change broke the screen or froze the game, or launch **Recover Evolutio** (Linux desktop action) / **Evolutio Recovery** (Windows Start menu) / `evolutio --recover`. In **Recovery** you can return to any earlier version or bring back an earlier saved moment of your world (the moment you replace is kept too).
-- **Seeds**: Open **Seeds** in the Keeper to export your game as a single `.evolutio` file (with or without your living world; your personal notes in `memory/player.md` are never exported unless you explicitly check the box) or grow a seed someone shared with you.
+- **Seeds**: Open **Seeds** in the Keeper to export your game as a single `.evolutio` file, saved in your Downloads folder (with or without your living world; your personal notes in `memory/player.md` are never exported unless you explicitly check the box) or grow a seed someone shared with you.
 
 ---
 

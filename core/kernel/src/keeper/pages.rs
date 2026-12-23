@@ -38,25 +38,21 @@ pub async fn serve_font() -> Response {
 }
 
 pub async fn serve_font_license() -> Response {
-    (
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; charset=utf-8"),
-        )],
-        FONT_LICENSE,
-    )
-        .into_response()
+    licence_page("SIL Open Font Licence", FONT_LICENSE)
 }
 
 pub async fn serve_third_party_licenses() -> Response {
-    (
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; charset=utf-8"),
-        )],
-        THIRD_PARTY_LICENSES,
-    )
-        .into_response()
+    licence_page("Third-party licences", THIRD_PARTY_LICENSES)
+}
+
+/// A page like the others, because the app window has no Back button to leave a bare text with.
+fn licence_page(title: &str, text: &str) -> Response {
+    let text = text
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let body = format!(r#"<h1>{title}</h1><pre class="licence">{text}</pre>"#);
+    render_shell("licences", title, &body).into_response()
 }
 
 fn render_shell(active_page: &str, title: &str, body_html: &str) -> Html<String> {

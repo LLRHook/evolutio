@@ -4,7 +4,7 @@ use std::io::Write;
 use evolutio::embed::embedded_initial_tree;
 use evolutio::seeds::{
     ExportSeedOptions, MAX_SEED_COMPRESSED_BYTES, export_current_seed, grow_seed_into_store,
-    parse_untrusted_seed,
+    parse_untrusted_seed, save_seed_file,
 };
 use evolutio::store::{Fate, Life, Store, now_iso8601};
 use flate2::Compression;
@@ -31,6 +31,48 @@ fn build_raw_tar_gz(entries: &[(&str, tar::EntryType, &[u8], Option<&str>)]) -> 
     }
     let enc = builder.into_inner().unwrap();
     enc.finish().unwrap()
+}
+
+#[test]
+fn a_saved_seed_never_replaces_a_file_and_never_claims_a_file_that_is_not_there() {
+    let tmp = TempDir::new().unwrap();
+    let downloads = tmp.path().join("downloads");
+    let home = tmp.path().join("home");
+    fs::create_dir(&downloads).unwrap();
+    fs::create_dir(&home).unwrap();
+    let gone = tmp.path().join("gone");
+    let folders = [
+        (downloads.clone(), "Downloads folder"),
+        (home.clone(), "home folder"),
+    ];
+
+    fs::write(downloads.join("reef.evolutio"), b"mine").unwrap();
+    let saved = |bytes: &[u8]| save_seed_file(bytes, "reef.evolutio", &folders).unwrap();
+    assert_eq!(
+        saved(b"one"),
+        ("reef (2).evolutio".into(), "Downloads folder")
+    );
+    assert_eq!(
+        saved(b"two"),
+        ("reef (3).evolutio".into(), "Downloads folder")
+    );
+    assert_eq!(fs::read(downloads.join("reef.evolutio")).unwrap(), b"mine");
+    assert_eq!(
+        fs::read(downloads.join("reef (3).evolutio")).unwrap(),
+        b"two"
+    );
+
+    // A folder that takes no files: the next one is used, and named.
+    let folders = [
+        (gone.clone(), "Downloads folder"),
+        (home.clone(), "home folder"),
+    ];
+    assert_eq!(
+        save_seed_file(b"one", "reef.evolutio", &folders).unwrap(),
+        ("reef.evolutio".into(), "home folder")
+    );
+    assert_eq!(fs::read(home.join("reef.evolutio")).unwrap(), b"one");
+    assert!(save_seed_file(b"one", "reef.evolutio", &[(gone, "Downloads folder")]).is_err());
 }
 
 #[test]

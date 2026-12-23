@@ -22,6 +22,10 @@
     statusEl.classList.toggle("error", Boolean(isError));
   }
 
+  function countOf(n, word) {
+    return `${n} ${word}${n === 1 ? "" : "s"}`;
+  }
+
   async function api(path, opts = {}) {
     const res = await fetch(path, {
       credentials: "omit",
@@ -468,7 +472,7 @@
         const models = res.models || [];
         populateModelDatalist(setupModelOptions, setupModel, models);
         if (models.length > 0) {
-          setStatus(`Found ${models.length} models ready.`);
+          setStatus(`Found ${countOf(models.length, "model")} ready.`);
         } else {
           renderFeedback(setupFeedback, {
             isError: true,
@@ -572,6 +576,7 @@
       }
 
       setupSubmitBtn.disabled = true;
+      setupRetestBtn.disabled = true;
       try {
         if (!draftMindId) {
           const added = await api("/api/minds/add", {
@@ -601,14 +606,15 @@
             }),
           });
         }
-        setupKey.value = "";
-        await testAndActivateMind(
+        const connected = await testAndActivateMind(
           draftMindId,
           label,
           setupFeedback,
           setupRetestBtn,
           currentChoice.mode
         );
+        // Until it works, the key stays in its field for Load models and Test again.
+        if (connected) setupKey.value = "";
       } catch (err) {
         renderFeedback(
           setupFeedback,
@@ -616,25 +622,12 @@
         );
       } finally {
         setupSubmitBtn.disabled = false;
-      }
-    });
-
-    setupRetestBtn.addEventListener("click", async () => {
-      if (!draftMindId || !currentChoice) return;
-      const label = setupName.value.trim() || currentChoice.defaultName || currentChoice.title;
-      setupRetestBtn.disabled = true;
-      try {
-        await testAndActivateMind(
-          draftMindId,
-          label,
-          setupFeedback,
-          setupRetestBtn,
-          currentChoice.mode
-        );
-      } finally {
         setupRetestBtn.disabled = false;
       }
     });
+
+    // Tests what the form says now, not what was saved before the player corrected it.
+    setupRetestBtn.addEventListener("click", () => setupForm.requestSubmit(setupSubmitBtn));
 
     setupBackBtn.addEventListener("click", async () => {
       if (draftMindId) {
@@ -683,6 +676,7 @@
       otherDraftMindId = null;
       clearFeedback(otherFeedback);
       otherRetestBtn.classList.add("hidden");
+      otherKey.value = "";
       selectOtherKind("openai");
       showStep("other");
       otherName.focus();
@@ -715,7 +709,7 @@
           }),
         });
         populateModelDatalist(otherModelOptions, otherModel, res.models || []);
-        setStatus(`Found ${(res.models || []).length} models.`);
+        setStatus(`Found ${countOf((res.models || []).length, "model")}.`);
       } catch (err) {
         setStatus("");
         renderFeedback(
@@ -732,6 +726,7 @@
       const label = otherName.value.trim();
       const args = parseArgsLines(otherArgs.value);
       otherSubmitBtn.disabled = true;
+      otherRetestBtn.disabled = true;
       try {
         if (!otherDraftMindId) {
           const added = await api("/api/minds/add", {
@@ -754,6 +749,7 @@
             body: JSON.stringify({
               id: otherDraftMindId,
               name: label,
+              kind,
               base_url: otherUrl.value.trim(),
               model: otherModel.value.trim(),
               command: otherCommand.value.trim(),
@@ -762,14 +758,14 @@
             }),
           });
         }
-        otherKey.value = "";
-        await testAndActivateMind(
+        const connected = await testAndActivateMind(
           otherDraftMindId,
           label,
           otherFeedback,
           otherRetestBtn,
           kind === "command" ? "installed" : "other"
         );
+        if (connected) otherKey.value = "";
       } catch (err) {
         renderFeedback(
           otherFeedback,
@@ -777,24 +773,11 @@
         );
       } finally {
         otherSubmitBtn.disabled = false;
-      }
-    });
-
-    otherRetestBtn.addEventListener("click", async () => {
-      if (!otherDraftMindId) return;
-      otherRetestBtn.disabled = true;
-      try {
-        await testAndActivateMind(
-          otherDraftMindId,
-          otherName.value.trim() || "Mind",
-          otherFeedback,
-          otherRetestBtn,
-          "other"
-        );
-      } finally {
         otherRetestBtn.disabled = false;
       }
     });
+
+    otherRetestBtn.addEventListener("click", () => otherForm.requestSubmit(otherSubmitBtn));
 
     async function loadMinds() {
       const data = await api("/api/minds");
@@ -914,7 +897,7 @@
             mode = "local";
             cost = "Free and private on your computer";
             detail = item.models && item.models.length
-              ? `Running on this computer with ${item.models.length} models ready. No account or key needed.`
+              ? `Running on this computer with ${countOf(item.models.length, "model")} ready. No account or key needed.`
               : "Running on this computer. No account or key needed.";
           } else if (item.source === "command") {
             mode = "installed";
@@ -1515,8 +1498,14 @@
           const errData = await res.json().catch(() => ({}));
           throw new Error(errData.error || `Export failed (${res.status})`);
         }
-        const filename = res.headers.get("x-evolutio-seed-filename") || "evolutio-seed.evolutio";
         const worldOmitted = res.headers.get("x-evolutio-seed-world-omitted") || "";
+        // In its own window Evolutio has already written the file and says where.
+        if ((res.headers.get("content-type") || "").includes("json")) {
+          const { saved, folder } = await res.json();
+          setStatus(`Saved ${saved} in your ${folder}. ${worldOmitted}`.trim());
+          return;
+        }
+        const filename = res.headers.get("x-evolutio-seed-filename") || "evolutio-seed.evolutio";
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");

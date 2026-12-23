@@ -236,6 +236,10 @@ async function boot() {
     if (document.visibilityState === "visible") recheckIfPending();
   });
 
+  // Going back from Keeper can bring this page out of the browser's memory with a game that was
+  // already taken down. Load it anew.
+  window.addEventListener("pageshow", (ev) => { if (ev.persisted) location.reload(); });
+
   const windowLock = new WindowLock(document.getElementById("window-lock-overlay"), {
     onActivate: () => {
       if (stage.active && stage.active.getAttribute("src") !== gameUrl) {

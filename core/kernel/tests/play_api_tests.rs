@@ -256,6 +256,10 @@ async fn portrait_put_stores_png_for_known_life_and_rejects_trial_and_bad_bytes(
             && lic_text.contains("SIL OPEN FONT LICENSE"),
         "Keeper /third-party-licenses must serve full bundled third-party licence texts"
     );
+    assert!(
+        lic_text.contains(r#"href="/minds""#) && lic_text.contains("done-btn"),
+        "the app window has no Back button, so a licence page needs a way out"
+    );
     let minds_html = client
         .get(format!("{keeper_origin}/minds"))
         .send()

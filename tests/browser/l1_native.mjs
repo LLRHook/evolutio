@@ -53,6 +53,7 @@ async function runNativeCase({ name, disp, beforeOpen, setupGenome, afterBoot })
     HOME: homeDir,
     XDG_DATA_HOME: path.join(homeDir, "xdg-data"),
     XDG_CACHE_HOME: path.join(homeDir, "xdg-cache"),
+    XDG_CONFIG_HOME: path.join(homeDir, "xdg-config"),
     GDK_BACKEND: "broadway",
     BROADWAY_DISPLAY: `:${disp}`,
     EVOLUTIO_NO_KEYCHAIN: "1",
@@ -151,15 +152,17 @@ async function sendBroadwayShortcut(bwPort, evidenceDir) {
   });
 }
 
-// Keeper's Done button is the sixth thing the Tab key reaches: five sections come before it.
-async function pressDone(bwPort, evidenceDir) {
+// Presses the nth thing in Keeper that the Tab key reaches. Five sections come first, then Done.
+const DONE = 6;
+const EXPORT_SEED = 9;
+async function pressInKeeper(nth, bwPort, evidenceDir) {
   await onDisplay(bwPort, evidenceDir, async ({ send, press }) => {
     // The blank margin of the page: gives the window the keyboard.
     for (const type of ["mousePressed", "mouseReleased"]) {
       await send("Input.dispatchMouseEvent", { type, x: 250, y: 200, button: "left", clickCount: 1 });
     }
     await sleep(300);
-    for (let i = 0; i < 6; i++) await press("Tab", 9);
+    for (let i = 0; i < nth; i++) await press("Tab", 9);
     await press("Enter", 13);
   });
 }
@@ -262,7 +265,7 @@ if (!evo.trial) {
   });
   async function doneBringsTheGame(what, bwPort, logs) {
     const before = beats(logs);
-    await pressDone(bwPort, EVIDENCE_DIR);
+    await pressInKeeper(DONE, bwPort, EVIDENCE_DIR);
     await waitFor(`${what}: the game after Done`, () => beats(logs) > before, 10000);
     console.log(`PASS native Done brings the game back (${what})`);
   }
@@ -292,7 +295,7 @@ if (!evo.trial) {
       spawnSync("timeout", ["-s", "INT", "3", BIN, "serve", "--data", dataDir], { env, stdio: "ignore" });
       const game = `
 import { evo } from "/bridge/evo.js";
-if (!evo.trial) setTimeout(() => evo.openKeeper("minds"), 4000);
+if (!evo.trial) setTimeout(() => evo.openKeeper("seeds"), 4000);
 `;
       const sha = crypto.createHash("sha256").update(game).digest("hex");
       fs.writeFileSync(path.join(dataDir, "objects", sha), game);
@@ -302,8 +305,17 @@ if (!evo.trial) setTimeout(() => evo.openKeeper("minds"), 4000);
       fs.writeFileSync(lives, JSON.stringify(first) + "\n");
       fs.rmSync(path.join(dataDir, "genome"), { recursive: true });
     },
-    afterBoot: async ({ logs, bwPort }) => {
+    afterBoot: async ({ logs, bwPort, homeDir }) => {
       await staysInKeeper("Keeper opened from the game", logs);
+      const downloads = path.join(homeDir, "Downloads");
+      fs.mkdirSync(downloads);
+      await pressInKeeper(EXPORT_SEED, bwPort, EVIDENCE_DIR);
+      const seed = await waitFor("the exported seed in the Downloads folder", () => fs.readdirSync(downloads)[0], 10000);
+      const bytes = fs.readFileSync(path.join(downloads, seed));
+      if (!seed.endsWith(".evolutio") || bytes[0] !== 0x1f || bytes[1] !== 0x8b) {
+        throw new Error(`the exported file is no seed: ${seed}`);
+      }
+      console.log("PASS native Export puts a seed in the Downloads folder");
       await doneBringsTheGame("Keeper opened from the game", bwPort, logs);
       console.log("PASS native Keeper opened from the game stays open while the player types");
     },
@@ -688,7 +700,7 @@ ${targetId ? `if (!evo.trial) setTimeout(() => evo.goTo(${JSON.stringify(targetI
     }
   }
 
-  console.log("L1_NATIVE_ADAPTED PASSED (11/11).");
+  console.log("L1_NATIVE_ADAPTED PASSED (12/12).");
 } finally {
   sink.srv.close();
 }

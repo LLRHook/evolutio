@@ -11,7 +11,6 @@ use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::AppState;
 use crate::core_rebuild::{
     activate_existing_core, core_binary_path, detect_build_capabilities, detect_toolchain,
     dismiss_upgrade_notice, install_private_toolchain, load_core_state, revert_to_builtin_core,
@@ -23,9 +22,10 @@ use crate::minds::{
 use crate::security::random_hex;
 use crate::seeds::{
     ExportSeedOptions, current_export_info, export_current_seed, grow_seed_into_store_with_options,
-    parse_untrusted_seed,
+    parse_untrusted_seed, save_seed_file, seed_folders,
 };
 use crate::store::{Limits, MindConfig, MindKind};
+use crate::{AppState, RunMode};
 
 /// Fixed allowlist of documentation/provider links the keeper may open directly in the system browser.
 const ALLOWED_EXTERNAL_PREFIXES: &[&str] = &[
@@ -257,6 +257,8 @@ pub struct UpdateMindReq {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
+    kind: Option<MindKind>,
+    #[serde(default)]
     base_url: Option<String>,
     #[serde(default)]
     model: Option<String>,
@@ -285,6 +287,9 @@ pub async fn api_minds_update(
         };
         if let Some(n) = req.name {
             m.name = n.trim().to_string();
+        }
+        if let Some(kind) = req.kind {
+            m.kind = kind;
         }
         if let Some(u) = req.base_url {
             let next_u = u.trim().to_string();
@@ -837,21 +842,35 @@ pub async fn api_seeds_export(
     };
     match res {
         Ok((bytes, filename, manifest)) => {
-            let disp = format!("attachment; filename=\"{filename}\"");
-            let mut resp = (
-                [
-                    (
+            let mut resp = if state.mode == RunMode::Window {
+                // The app window cannot download, so the file is written here.
+                match save_seed_file(&bytes, &filename, &seed_folders()) {
+                    Ok((saved, folder)) => {
+                        Json(serde_json::json!({"saved": saved, "folder": folder})).into_response()
+                    }
+                    Err(e) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({"error": e})),
+                    )
+                        .into_response(),
+                }
+            } else {
+                let mut resp = (
+                    [(
                         header::CONTENT_TYPE,
                         HeaderValue::from_static("application/octet-stream"),
-                    ),
-                    (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-                ],
-                bytes,
-            )
-                .into_response();
-            if let Ok(hv) = HeaderValue::from_str(&disp) {
-                resp.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
-            }
+                    )],
+                    bytes,
+                )
+                    .into_response();
+                let disp = format!("attachment; filename=\"{filename}\"");
+                if let Ok(hv) = HeaderValue::from_str(&disp) {
+                    resp.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
+                }
+                resp
+            };
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             if let Ok(hv) = HeaderValue::from_str(&filename) {
                 resp.headers_mut().insert(
                     header::HeaderName::from_static("x-evolutio-seed-filename"),

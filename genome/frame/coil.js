@@ -436,7 +436,8 @@ export class CoilView {
 
   /** Before the first light, typing anywhere writes the wish. Returns true when it took the key. */
   typeFirst(ev) {
-    if (this.state !== "blank" || ev.key.length !== 1 || ev.key === " ") return false;
+    if (this.state !== "blank" || this.stage !== "blank" || this.root.inert) return false;
+    if (ev.key.length !== 1 || ev.key === " ") return false;
     if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.isComposing) return false;
     const input = this.root.querySelector("#wish-input");
     if (!input || ev.target === input) return false;

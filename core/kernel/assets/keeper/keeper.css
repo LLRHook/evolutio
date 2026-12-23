@@ -144,6 +144,23 @@ p {
   font-weight: 500;
 }
 
+/* Stays in view when the button that caused the message is far down the page. */
+.status-line:not(:empty) {
+  position: sticky;
+  top: 0.6rem;
+  z-index: 2;
+  padding: 0.45rem 0.95rem;
+  border-radius: 1rem;
+  background: var(--field-center);
+}
+
+.licence {
+  margin: 0;
+  font-size: 0.85rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .status-line.error {
   color: var(--danger-ink);
 }

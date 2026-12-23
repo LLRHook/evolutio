@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Cursor, Read};
+use std::fs::{self, OpenOptions};
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
 
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -12,7 +14,7 @@ use crate::core_rebuild::sync_core_for_life;
 use crate::embed::embedded_initial_tree;
 use crate::paths::{is_ignored_worktree_name, normalize_genome_path};
 use crate::security::random_hex;
-use crate::store::{Fate, Life, Store, now_iso8601, plain_disk_error};
+use crate::store::{Fate, Life, Store, is_disk_full_error, now_iso8601, plain_disk_error};
 
 pub const MAX_SEED_COMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_SEED_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
@@ -302,6 +304,62 @@ pub fn export_current_seed(
 
     let filename = format!("{}.evolutio", slugify_filename(&manifest.title));
     Ok((archive_bytes, filename, manifest))
+}
+
+/// Where an exported seed may go, best first, each with the name a player knows it by.
+pub fn seed_folders() -> Vec<(PathBuf, &'static str)> {
+    let home = dirs::home_dir();
+    let downloads = dirs::download_dir().or_else(|| Some(home.as_ref()?.join("Downloads")));
+    [(downloads, "Downloads folder"), (home, "home folder")]
+        .into_iter()
+        .filter_map(|(dir, name)| Some((dir?, name)))
+        .filter(|(dir, _)| dir.is_dir())
+        .collect()
+}
+
+/// Saves a seed in the first folder that takes it, never over a file that is already there.
+/// Returns the file's name and the folder's.
+pub fn save_seed_file(
+    bytes: &[u8],
+    filename: &str,
+    folders: &[(PathBuf, &'static str)],
+) -> Result<(String, &'static str), String> {
+    for (dir, folder) in folders {
+        match write_new_file(dir, filename, bytes) {
+            Ok(name) => return Ok((name, folder)),
+            Err(e) if is_disk_full_error(&e.to_string()) => {
+                return Err(plain_disk_error(&e.to_string()));
+            }
+            Err(e) => tracing::warn!("seed not saved in the {folder}: {e}"),
+        }
+    }
+    Err("Evolutio could not save the seed in your Downloads folder or your home folder. Check that new files are allowed there and try again.".to_string())
+}
+
+fn write_new_file(dir: &Path, filename: &str, bytes: &[u8]) -> std::io::Result<String> {
+    let (stem, ending) = filename.rsplit_once('.').unwrap_or((filename, "evolutio"));
+    let mut n = 1;
+    let (name, mut file) = loop {
+        let name = match n {
+            1 => filename.to_string(),
+            _ => format!("{stem} ({n}).{ending}"),
+        };
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(&name))
+        {
+            Ok(file) => break (name, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 10_000 => n += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(dir.join(&name));
+        return Err(e);
+    }
+    Ok(name)
 }
 
 fn append_tar_file<W: std::io::Write>(
