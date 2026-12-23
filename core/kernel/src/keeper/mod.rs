@@ -4,7 +4,7 @@ mod pages;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -12,6 +12,7 @@ use axum::routing::{get, post};
 
 use crate::AppState;
 use crate::security::OriginGuard;
+use crate::seeds::MAX_SEED_COMPRESSED_BYTES;
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     let api_router = Router::new()
@@ -43,6 +44,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(api::api_core_install_toolchain),
         )
         .route("/core/revert", post(api::api_core_revert))
+        .route("/seeds/info", get(api::api_seeds_info))
+        .route("/seeds/export", post(api::api_seeds_export))
+        .route(
+            "/seeds/inspect",
+            post(api::api_seeds_inspect)
+                .layer(DefaultBodyLimit::max(MAX_SEED_COMPRESSED_BYTES + 1024)),
+        )
+        .route(
+            "/seeds/grow",
+            post(api::api_seeds_grow)
+                .layer(DefaultBodyLimit::max(MAX_SEED_COMPRESSED_BYTES + 1024)),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             keeper_api_auth_middleware,

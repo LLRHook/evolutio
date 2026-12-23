@@ -3,8 +3,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use serde::Deserialize;
@@ -20,6 +20,10 @@ use crate::minds::{
     ChatMessage, MessageRole, MindRequest, discover_minds, list_models, stream_mind_with_limits,
 };
 use crate::security::random_hex;
+use crate::seeds::{
+    ExportSeedOptions, current_export_info, export_current_seed, grow_seed_into_store,
+    parse_untrusted_seed,
+};
 use crate::store::{Limits, MindConfig, MindKind};
 
 /// Fixed allowlist of documentation/provider links the keeper may open directly in the system browser.
@@ -744,6 +748,126 @@ pub async fn api_core_revert(State(state): State<Arc<AppState>>) -> Response {
         });
     }
     Json(serde_json::json!({"ok": true, "relaunching": had_rebuilt})).into_response()
+}
+
+pub async fn api_seeds_info(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let info = {
+        let store = state.store.lock().unwrap();
+        current_export_info(&store)
+    };
+    Json(serde_json::to_value(info).unwrap_or_default())
+}
+
+pub async fn api_seeds_export(
+    State(state): State<Arc<AppState>>,
+    Json(opts): Json<ExportSeedOptions>,
+) -> Response {
+    let res = {
+        let store = state.store.lock().unwrap();
+        export_current_seed(&store, &opts)
+    };
+    match res {
+        Ok((bytes, filename, _manifest)) => {
+            let disp = format!("attachment; filename=\"{filename}\"");
+            let mut resp = (
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/octet-stream"),
+                    ),
+                    (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                ],
+                bytes,
+            )
+                .into_response();
+            if let Ok(hv) = HeaderValue::from_str(&disp) {
+                resp.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
+            }
+            if let Ok(hv) = HeaderValue::from_str(&filename) {
+                resp.headers_mut().insert(
+                    header::HeaderName::from_static("x-evolutio-seed-filename"),
+                    hv,
+                );
+            }
+            resp
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e})),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn api_seeds_inspect(body: axum::body::Bytes) -> Response {
+    match parse_untrusted_seed(&body) {
+        Ok(parsed) => Json(parsed.inspection).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct GrowSeedQuery {
+    #[serde(default, rename = "allowCoreCode")]
+    allow_core_code: bool,
+}
+
+pub async fn api_seeds_grow(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<GrowSeedQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    let parsed = match parse_untrusted_seed(&body) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": e})),
+            )
+                .into_response();
+        }
+    };
+
+    let res = {
+        let mut store = state.store.lock().unwrap();
+        grow_seed_into_store(&mut store, parsed, q.allow_core_code)
+    };
+    match res {
+        Ok(grown) => {
+            {
+                let mut coord = state.wish_coord.lock().await;
+                coord.last_failed_attempt = None;
+            }
+            state.set_save_error(None);
+            state.bump_frame_generation();
+            state.emit(
+                "returned",
+                serde_json::json!({
+                    "life": grown.life,
+                    "reloadFrame": true,
+                    "restartCore": grown.restart_core
+                }),
+            );
+            if grown.restart_core {
+                state.relaunch_requested.store(true, Ordering::SeqCst);
+                let shutdown = state.shutdown.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    shutdown.cancel();
+                });
+            }
+            Json(grown).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e})),
+        )
+            .into_response(),
+    }
 }
 
 fn resolve_input_key(explicit: &str, import_env: &str) -> Option<String> {

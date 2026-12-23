@@ -76,6 +76,8 @@
     initLimits();
   } else if (page === "recovery") {
     initRecovery();
+  } else if (page === "seeds") {
+    initSeeds();
   } else if (page === "core") {
     initCore();
   }
@@ -1333,5 +1335,163 @@
     });
 
     refresh().catch((err) => setStatus(err.message, true));
+  }
+
+  function initSeeds() {
+    const infoEl = document.getElementById("seed-current-info");
+    const includeWorldEl = document.getElementById("seed-include-world");
+    const includeMemoryEl = document.getElementById("seed-include-memory");
+    const exportBtn = document.getElementById("seed-export-btn");
+    const fileInput = document.getElementById("seed-file");
+    const inspectSection = document.getElementById("seed-inspect-section");
+    const inspectTitle = document.getElementById("seed-inspect-title");
+    const inspectNote = document.getElementById("seed-inspect-note");
+    const inspectMeta = document.getElementById("seed-inspect-meta");
+    const coreWarning = document.getElementById("seed-core-warning");
+    const coreFilesList = document.getElementById("seed-core-files");
+    const allowCoreEl = document.getElementById("seed-allow-core");
+    const growBtn = document.getElementById("seed-grow-btn");
+
+    let pendingBytes = null;
+
+    async function loadExportInfo() {
+      const info = await api("/api/seeds/info");
+      const parts = [`Current version: "${info.title || "Untitled"}"`];
+      parts.push(info.hasWorldSave ? "has a living world save" : "no world save yet");
+      if (info.coreChangedFiles && info.coreChangedFiles.length > 0) {
+        parts.push(`${info.coreChangedFiles.length} changed core file(s)`);
+      }
+      infoEl.textContent = parts.join(" — ") + ".";
+      includeWorldEl.checked = Boolean(info.hasWorldSave);
+      includeMemoryEl.checked = false;
+    }
+
+    exportBtn.addEventListener("click", async () => {
+      exportBtn.disabled = true;
+      setStatus("Packing your seed...");
+      try {
+        const res = await fetch("/api/seeds/export", {
+          method: "POST",
+          credentials: "omit",
+          headers: {
+            "content-type": "application/json",
+            "x-evolutio-keeper": keeperToken(),
+          },
+          body: JSON.stringify({
+            includeWorld: Boolean(includeWorldEl.checked),
+            includePlayerMemory: Boolean(includeMemoryEl.checked),
+          }),
+        });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          throw new Error(errData.error || `Export failed (${res.status})`);
+        }
+        const filename = res.headers.get("x-evolutio-seed-filename") || "evolutio-seed.evolutio";
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        setStatus(`Exported ${filename}.`);
+      } catch (err) {
+        setStatus(err.message, true);
+      } finally {
+        exportBtn.disabled = false;
+      }
+    });
+
+    fileInput.addEventListener("change", async () => {
+      const file = fileInput.files && fileInput.files[0];
+      pendingBytes = null;
+      inspectSection.classList.add("hidden");
+      coreWarning.classList.add("hidden");
+      allowCoreEl.checked = false;
+      if (!file) return;
+
+      setStatus("Inspecting seed safely...");
+      try {
+        const bytes = await file.arrayBuffer();
+        const res = await fetch("/api/seeds/inspect", {
+          method: "POST",
+          credentials: "omit",
+          headers: {
+            "content-type": "application/octet-stream",
+            "x-evolutio-keeper": keeperToken(),
+          },
+          body: bytes,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || `Inspection failed (${res.status})`);
+        }
+        pendingBytes = bytes;
+        inspectTitle.textContent = data.title || "Shared seed";
+        inspectNote.textContent = data.note || "";
+        const kb = Math.max(1, Math.round((data.totalBytes || 0) / 1024));
+        const bits = [`${data.fileCount} files (${kb} KB)`];
+        bits.push(data.includesWorld ? "includes a living world" : "starts from a fresh cell");
+        if (data.appVersion) bits.push(`Evolutio ${data.appVersion}`);
+        inspectMeta.textContent = bits.join(" — ");
+
+        coreFilesList.innerHTML = "";
+        if (data.includesCoreChanges && Array.isArray(data.coreChangedFiles) && data.coreChangedFiles.length > 0) {
+          for (const f of data.coreChangedFiles) {
+            const li = document.createElement("li");
+            li.textContent = f;
+            coreFilesList.appendChild(li);
+          }
+          allowCoreEl.checked = false;
+          coreWarning.classList.remove("hidden");
+        } else {
+          coreWarning.classList.add("hidden");
+        }
+        inspectSection.classList.remove("hidden");
+        setStatus("Seed inspected cleanly. Review the details below before growing it.");
+      } catch (err) {
+        setStatus(err.message, true);
+      }
+    });
+
+    growBtn.addEventListener("click", async () => {
+      if (!pendingBytes) return;
+      growBtn.disabled = true;
+      setStatus("Growing seed as a new tree...");
+      try {
+        const allowCore = allowCoreEl.checked ? "true" : "false";
+        const res = await fetch(`/api/seeds/grow?allowCoreCode=${allowCore}`, {
+          method: "POST",
+          credentials: "omit",
+          headers: {
+            "content-type": "application/octet-stream",
+            "x-evolutio-keeper": keeperToken(),
+          },
+          body: pendingBytes,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || `Could not grow seed (${res.status})`);
+        }
+        const extra = data.coreCodeStripped
+          ? " Foreign core files were left out."
+          : data.coreCodeIncluded
+            ? " Core files were kept in the tree without compiling them."
+            : "";
+        setStatus(`Grew "${data.title}" as a new tree. Your own game is untouched in Recovery.${extra}`);
+        pendingBytes = null;
+        fileInput.value = "";
+        inspectSection.classList.add("hidden");
+        await loadExportInfo();
+      } catch (err) {
+        setStatus(err.message, true);
+      } finally {
+        growBtn.disabled = false;
+      }
+    });
+
+    loadExportInfo().catch((err) => setStatus(err.message, true));
   }
 })();

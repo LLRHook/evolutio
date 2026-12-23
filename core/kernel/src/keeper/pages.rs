@@ -56,10 +56,11 @@ fn render_shell(active_page: &str, title: &str, body_html: &str) -> Html<String>
         }
     };
     let nav = format!(
-        "{}{}{}{}",
+        "{}{}{}{}{}",
         nav_item("minds", "Minds"),
         nav_item("limits", "Limits"),
         nav_item("recovery", "Recovery"),
+        nav_item("seeds", "Seeds"),
         nav_item("core", "Core"),
     );
     Html(format!(
@@ -298,8 +299,50 @@ pub async fn page_seeds() -> Html<String> {
         "seeds",
         "Seeds",
         r#"<h1>Seeds</h1>
-<p class="lead">Exporting and growing shared seeds will arrive in a later update.</p>
-<p><a href="/recovery">View your versions in Recovery</a></p>"#,
+<p class="lead">Export your current version as a single <code>.evolutio</code> file to share, or grow a seed someone shared with you. Growing a seed always starts a separate tree so your own game and worlds are never replaced.</p>
+
+<h2>Export your current game</h2>
+<p id="seed-current-info" class="note"></p>
+<div class="stack">
+  <label class="inline-check">
+    <input type="checkbox" id="seed-include-world" checked>
+    <span>Include the current living world</span>
+  </label>
+  <label class="inline-check">
+    <input type="checkbox" id="seed-include-memory">
+    <span>Include personal notes about you (<code>memory/player.md</code>) — off by default for privacy</span>
+  </label>
+  <div>
+    <button type="button" id="seed-export-btn" class="primary">Export .evolutio seed</button>
+  </div>
+</div>
+
+<h2>Grow a shared seed</h2>
+<p class="note">Seeds from other people are inspected first. Any changed Rust core files are stripped unless you explicitly allow them below, and core code is never compiled automatically.</p>
+<div class="stack">
+  <div class="field">
+    <label for="seed-file">Choose a .evolutio seed file</label>
+    <input type="file" id="seed-file" accept=".evolutio,application/octet-stream">
+  </div>
+</div>
+
+<section id="seed-inspect-section" class="guide-block hidden">
+  <h2 id="seed-inspect-title" style="margin-top:0"></h2>
+  <p id="seed-inspect-note" class="note"></p>
+  <p id="seed-inspect-meta" class="note"></p>
+  <div id="seed-core-warning" class="feedback hidden">
+    <p><strong>This seed contains modified Rust core code:</strong></p>
+    <ul id="seed-core-files"></ul>
+    <p>Leave the box below unchecked to grow only the browser game safely with the built-in core.</p>
+    <label class="inline-check">
+      <input type="checkbox" id="seed-allow-core">
+      <span>Keep these Rust core files in the new tree (still never compiled without your permission in Core)</span>
+    </label>
+  </div>
+  <div class="inline-actions" style="margin-top:0.85rem">
+    <button type="button" id="seed-grow-btn" class="primary">Grow this seed as a new tree</button>
+  </div>
+</section>"#,
     )
 }
 
