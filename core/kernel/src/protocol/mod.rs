@@ -130,6 +130,16 @@ impl ProtocolParser {
         }
     }
 
+    /// If the parser is currently inside an open `<write path="...">` or `<change path="...">` block,
+    /// returns `Some((kind, path))` so the wish loop can announce the action as soon as its tag arrives.
+    pub fn active_block(&self) -> Option<(&'static str, &str)> {
+        match &self.state {
+            State::InWrite { path, .. } => Some(("write", path.as_str())),
+            State::InChange { path, .. } => Some(("change", path.as_str())),
+            _ => None,
+        }
+    }
+
     /// Feeds arbitrary bytes (even splitting multi-byte UTF-8 characters across chunks).
     pub fn feed_bytes(&mut self, bytes: &[u8]) -> Vec<ProtocolEvent> {
         let mut out = Vec::new();

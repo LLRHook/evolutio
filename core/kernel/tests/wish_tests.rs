@@ -730,3 +730,411 @@ async fn b12_vendor_stop_and_percent_refusal_and_b13_unified_hourly_limit() {
     let _ = stop_wish(&running.state, "none").await;
     running.shutdown.cancel();
 }
+
+#[tokio::test]
+async fn l5_live_actions_file_map_network_retry_and_unified_keeper_limit() {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use evolutio::security::KEEPER_TOKEN_HEADER;
+
+    // --- Part A: Live actions arrive during streaming (not batched at end) + useful 1-line file map ---
+    let tmp = TempDir::new().unwrap();
+    let captured_prompt = tmp.path().join("prompt.txt");
+    let script = write_script(
+        &tmp,
+        "live_stream.py",
+        &format!(
+            r#"
+import sys, time
+prompt = sys.stdin.read()
+open({prompt_file:?}, "w").write(prompt)
+sys.stdout.write('<write path="game/glow.js">\n')
+sys.stdout.flush()
+time.sleep(0.45)
+sys.stdout.write('// glowing helper\nexport const glow = true;\n</write>\n<done title="Glow">Added glow.</done>\n')
+sys.stdout.flush()
+"#,
+            prompt_file = captured_prompt.to_string_lossy()
+        ),
+    );
+
+    let running = start_servers(
+        make_cfg(&tmp, Duration::from_secs(5), Duration::from_secs(2)),
+        Arc::new(ServeWindowController),
+    )
+    .await
+    .unwrap();
+    configure_command_mind(&running.state, &script);
+    let init_life = running
+        .state
+        .store
+        .lock()
+        .unwrap()
+        .current_life_id()
+        .to_string();
+    running.state.record_frame_alive(Some(&init_life));
+
+    let ps = running.state.clone();
+    tokio::spawn(async move {
+        let mut rx = ps.events_tx.subscribe();
+        while let Ok(ev) = rx.recv().await {
+            if ev.event == "trial" {
+                deliver_probe_report(
+                    &ps,
+                    ok_probe(
+                        ev.data["trialId"].as_str().unwrap().into(),
+                        ev.data["candidate"].as_str().unwrap().into(),
+                        ev.data["kind"].as_str().unwrap().into(),
+                    ),
+                )
+                .await;
+            }
+        }
+    });
+
+    let mut events = running.state.events_tx.subscribe();
+    let t0 = std::time::Instant::now();
+    let w = enqueue_wish(&running.state, "add glow".into(), 1).await;
+
+    let mut write_action_ms = None;
+    let mut trial_ms = None;
+    let mut write_summary = String::new();
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let ev = events.recv().await.unwrap();
+            if ev.event == "action" && ev.data["wish"] == w && ev.data["kind"] == "write" {
+                assert!(
+                    write_action_ms.is_none(),
+                    "write action must not be emitted twice"
+                );
+                write_action_ms = Some(t0.elapsed().as_millis());
+                write_summary = ev.data["summary"].as_str().unwrap_or("").to_string();
+            }
+            if ev.event == "trial" && ev.data["wish"] == w {
+                trial_ms = Some(t0.elapsed().as_millis());
+            }
+            if ev.event == "born" && ev.data["wish"] == w {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("live-streamed wish must succeed");
+
+    assert!(
+        write_action_ms.unwrap() + 200 < trial_ms.unwrap(),
+        "write action ({write_action_ms:?}ms) must be announced when tag opens, well before reply finishes ({trial_ms:?}ms)"
+    );
+    assert!(
+        !write_summary.is_empty() && !write_summary.contains(".js"),
+        "action summary must be plain words with no filename: {write_summary}"
+    );
+
+    // Verify file map has one-line descriptions & line counts and puts Genome files before Wish.
+    let prompt_text = fs::read_to_string(&captured_prompt).unwrap();
+    let files_pos = prompt_text
+        .find("## Genome files")
+        .expect("file map section");
+    let wish_pos = prompt_text.find("## Wish").expect("wish section");
+    assert!(
+        files_pos < wish_pos,
+        "unchanging file map must come before wish"
+    );
+    assert!(
+        prompt_text.contains("game/main.js (") && prompt_text.contains("lines) — "),
+        "file map must include line counts and one-line descriptions"
+    );
+    assert!(
+        prompt_text.contains("(binary,"),
+        "binary assets must be labelled binary in the file map"
+    );
+
+    // --- Part B: Network fault retries once automatically before failing ---
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_c = attempts.clone();
+    let app = Router::new().route(
+        "/flaky/chat/completions",
+        post(move || {
+            let att = attempts_c.clone();
+            async move {
+                let n = att.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Drop stream without [DONE] to simulate mid-stream network cut!
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"<say>Half\"}}]}\n\n";
+                    (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
+                } else {
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"<write path=\\\"game/retry.txt\\\">\\nok\\n</write>\\n<done title=\\\"Retried\\\">Recovered.</done>\\n\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let flaky_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    {
+        let store = running.state.store.lock().unwrap();
+        store
+            .save_minds(&MindsFile {
+                active: Some("flaky".into()),
+                minds: vec![MindConfig {
+                    id: "flaky".into(),
+                    name: "Flaky HTTP".into(),
+                    kind: MindKind::Openai,
+                    base_url: format!("http://127.0.0.1:{flaky_port}/flaky"),
+                    model: "fake".into(),
+                    command: String::new(),
+                    args: vec![],
+                    timeout_secs: 0,
+                }],
+            })
+            .unwrap();
+    }
+
+    let w_retry = enqueue_wish(&running.state, "retry network fault".into(), 1).await;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let ev = events.recv().await.unwrap();
+            if ev.event == "born" && ev.data["wish"] == w_retry {
+                assert_eq!(ev.data["title"], serde_json::json!("Retried"));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("wish must succeed on second attempt after network drop");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    // --- Part C: Keeper -> Limits time limit actually reaches a wish, and gives plain error ---
+    let sleep_script = write_script(
+        &tmp,
+        "slow_silent.py",
+        "import sys, time; sys.stdin.read(); time.sleep(10); print('<done title=\"Late\">Late</done>')\n",
+    );
+    {
+        // Legacy saved mind with timeout_secs: 120 must follow the Keeper -> Limits value (5s)!
+        let store = running.state.store.lock().unwrap();
+        store
+            .save_minds(&MindsFile {
+                active: Some("legacy".into()),
+                minds: vec![MindConfig {
+                    id: "legacy".into(),
+                    name: "Legacy Mind".into(),
+                    kind: MindKind::Command,
+                    base_url: String::new(),
+                    model: String::new(),
+                    command: "python3".into(),
+                    args: vec![sleep_script],
+                    timeout_secs: 120,
+                }],
+            })
+            .unwrap();
+    }
+
+    let http = reqwest::Client::new();
+    let keeper_origin = format!("http://localhost:{}", running.keeper_addr.port());
+    let token = running.state.keeper_guard.keeper_api_token();
+    let lim_resp = http
+        .post(format!("{keeper_origin}/api/limits"))
+        .header("origin", &keeper_origin)
+        .header(KEEPER_TOKEN_HEADER, token)
+        .json(&Limits {
+            mind_calls_per_hour: 200,
+            rounds_per_wish: 24,
+            ask_per_hour: 60,
+            ask_max_chars: 8000,
+            command_timeout_secs: 5,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lim_resp.status(), 200);
+
+    let start_to = std::time::Instant::now();
+    let w_to = enqueue_wish(&running.state, "silent timeout check".into(), 1).await;
+    let fail_reason = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            let ev = events.recv().await.unwrap();
+            if ev.event == "failed" && ev.data["wish"] == w_to {
+                break ev.data["reason"].as_str().unwrap().to_string();
+            }
+        }
+    })
+    .await
+    .expect("5s keeper limit must take effect on wish");
+    let elapsed_to = start_to.elapsed();
+    assert!(
+        elapsed_to >= Duration::from_secs(4) && elapsed_to < Duration::from_secs(8),
+        "timeout should fire near 5s, fired at {elapsed_to:?}"
+    );
+    assert!(
+        !fail_reason.contains("Command mind timed out"),
+        "must not show old jargon: {fail_reason}"
+    );
+    assert!(
+        fail_reason.contains("Keeper -> Limits"),
+        "timeout error must tell player what to do next: {fail_reason}"
+    );
+
+    running.shutdown.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn l5_keeper_limit_above_120s_reaches_wish_and_emits_thinking_sign_of_life() {
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use evolutio::security::KEEPER_TOKEN_HEADER;
+
+    let clock_cancel = CancellationToken::new();
+    let clock_c = clock_cancel.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                _ = clock_c.cancelled() => break,
+                _ = tick.tick() => {}
+            }
+        }
+    });
+
+    // Fake provider thinks silently for 200 simulated seconds (> old 120s ceiling!), then replies.
+    let app = Router::new().route(
+        "/longthink/chat/completions",
+        post(|| async {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(8);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(200)).await;
+                let _ = tx
+                    .send(Ok("data: {\"choices\":[{\"delta\":{\"content\":\"<write path=\\\"game/long.txt\\\">\\nwaited\\n</write>\\n<done title=\\\"Patient\\\">Done after long think.</done>\\n\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into()))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            });
+            let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(axum::body::Body::from_stream(stream))
+                .unwrap()
+        }),
+    );
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let running = start_servers(
+        make_cfg(&tmp, Duration::from_secs(5), Duration::from_secs(2)),
+        Arc::new(ServeWindowController),
+    )
+    .await
+    .unwrap();
+    {
+        let store = running.state.store.lock().unwrap();
+        store
+            .save_minds(&MindsFile {
+                active: Some("patient".into()),
+                minds: vec![MindConfig {
+                    id: "patient".into(),
+                    name: "Patient HTTP".into(),
+                    kind: MindKind::Openai,
+                    base_url: format!("http://127.0.0.1:{port}/longthink"),
+                    model: "fake".into(),
+                    command: String::new(),
+                    args: vec![],
+                    timeout_secs: 120,
+                }],
+            })
+            .unwrap();
+    }
+
+    // Set 900s via Keeper -> Limits API (must NOT be clamped to 120s!).
+    let http = reqwest::Client::new();
+    let keeper_origin = format!("http://localhost:{}", running.keeper_addr.port());
+    let token = running.state.keeper_guard.keeper_api_token();
+    let r = http
+        .post(format!("{keeper_origin}/api/limits"))
+        .header("origin", &keeper_origin)
+        .header(KEEPER_TOKEN_HEADER, token)
+        .json(&Limits {
+            mind_calls_per_hour: 200,
+            rounds_per_wish: 24,
+            ask_per_hour: 60,
+            ask_max_chars: 8000,
+            command_timeout_secs: 900,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+
+    let init_life = running
+        .state
+        .store
+        .lock()
+        .unwrap()
+        .current_life_id()
+        .to_string();
+    running.state.record_frame_alive(Some(&init_life));
+
+    let ps = running.state.clone();
+    tokio::spawn(async move {
+        let mut rx = ps.events_tx.subscribe();
+        while let Ok(ev) = rx.recv().await {
+            if ev.event == "trial" {
+                deliver_probe_report(
+                    &ps,
+                    ok_probe(
+                        ev.data["trialId"].as_str().unwrap().into(),
+                        ev.data["candidate"].as_str().unwrap().into(),
+                        ev.data["kind"].as_str().unwrap().into(),
+                    ),
+                )
+                .await;
+            }
+        }
+    });
+
+    let mut events = running.state.events_tx.subscribe();
+    let w = enqueue_wish(&running.state, "think for 200s".into(), 1).await;
+
+    let mut thinking_pulses = 0usize;
+    let mut saw_trying = false;
+    loop {
+        let ev = events.recv().await.unwrap();
+        if ev.event == "say" && ev.data["wish"] == w {
+            let txt = ev.data["text"].as_str().unwrap_or("");
+            if txt.contains("Thinking") || txt.contains("Still") {
+                thinking_pulses += 1;
+            }
+            if txt.contains("Trying out") {
+                saw_trying = true;
+            }
+        }
+        if ev.event == "failed" && ev.data["wish"] == w {
+            panic!(
+                "200s thinking wish must NOT fail under 900s limit: {}",
+                ev.data
+            );
+        }
+        if ev.event == "born" && ev.data["wish"] == w {
+            break;
+        }
+    }
+    assert!(
+        thinking_pulses >= 3,
+        "expected honest thinking sign-of-life pulses during 200s think, got {thinking_pulses}"
+    );
+    assert!(
+        saw_trying,
+        "expected plain-words trying status before birth"
+    );
+
+    clock_cancel.cancel();
+    running.shutdown.cancel();
+}

@@ -178,7 +178,7 @@ pub async fn api_minds_add(
         model: req.model.trim().to_string(),
         command: req.command.trim().to_string(),
         args: req.args,
-        timeout_secs: req.timeout_secs.unwrap_or(120),
+        timeout_secs: req.timeout_secs.unwrap_or(0),
     };
 
     if let Some(key) = resolve_input_key(&req.api_key, &req.import_env)
@@ -407,8 +407,10 @@ pub async fn api_minds_test(
     };
     let (tx, mut rx) = mpsc::channel::<String>(32);
     let client = state.http_client.clone();
+    let reply_timeout = Duration::from_secs(cmd_timeout.max(5));
     let mut sl = state.mind_limits;
-    sl.command_timeout = Duration::from_secs(cmd_timeout.max(5));
+    sl.command_timeout = reply_timeout;
+    sl.idle_timeout = reply_timeout;
     let handle = tokio::spawn(async move {
         stream_mind_with_limits(
             &client,

@@ -165,10 +165,19 @@ pub struct AppState {
     pub wish_tx: mpsc::UnboundedSender<WishCommand>,
     pub trial_timeout: Duration,
     pub watchdog_timeout: Duration,
+    pub thinking_pulse_interval: Duration,
     pub shutdown: CancellationToken,
 }
 
 impl AppState {
+    /// Returns true if a trial or litter candidate iframe is currently live in the browser.
+    pub async fn is_candidate_active(&self) -> bool {
+        if self.trial_mutex.try_lock().is_err() {
+            return true;
+        }
+        let coord = self.wish_coord.lock().await;
+        coord.active.as_ref().is_some_and(|w| w.phase == "choosing")
+    }
     pub fn emit(&self, event: &str, data: serde_json::Value) {
         let _ = self.events_tx.send(SseEvent {
             event: event.to_string(),
@@ -388,6 +397,7 @@ pub async fn start_servers(
         wish_tx,
         trial_timeout: cfg.trial_timeout,
         watchdog_timeout: cfg.watchdog_timeout,
+        thinking_pulse_interval: Duration::from_secs(15),
         shutdown: shutdown.clone(),
     });
 

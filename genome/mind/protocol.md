@@ -19,7 +19,7 @@ Speak in plain text with line-oriented XML-style tags. Text outside tags is priv
 
 ## Turn order
 
-Prefer reading first, applying edits in the next reply, and checking the results before sending `<done>`. If any action in a reply fails, a `<done>` or `<try/>` in that same reply is ignored and the error results are returned to you.
+Use the one-line file map in the prompt to pick only the 2–4 files relevant to the wish, rather than reading every file. Use `<find>` or `<read path="..." lines="1-120"/>` to inspect specific sections of larger files. Apply edits in the next reply, and check the results before sending `<done>`. If any action in a reply fails, a `<done>` or `<try/>` in that same reply is ignored and the error results are returned to you.
 
 ## Short worked example
 

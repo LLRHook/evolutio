@@ -178,6 +178,32 @@ async fn portrait_put_stores_png_for_known_life_and_rejects_trial_and_bad_bytes(
         .unwrap();
     assert_eq!(from_trial.status(), 403);
 
+    // Rejects browser fetch that suppresses Referer (`sec-fetch-mode` present without Referer).
+    let suppressed_ref = client
+        .put(format!("{base}/api/portrait?life={life_id}"))
+        .header(COOKIE, &cookie)
+        .header(ORIGIN, &base)
+        .header("sec-fetch-mode", "cors")
+        .body(png_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(suppressed_ref.status(), 403);
+
+    // Rejects portrait upload while a trial is active (even with no Referer!).
+    {
+        let _trial_guard = srv.state.trial_mutex.lock().await;
+        let during_trial = client
+            .put(format!("{base}/api/portrait?life={life_id}"))
+            .header(COOKIE, &cookie)
+            .header(ORIGIN, &base)
+            .body(png_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(during_trial.status(), 403);
+    }
+
     // Rejects invalid image bytes.
     let bad = client
         .put(format!("{base}/api/portrait?life={life_id}"))

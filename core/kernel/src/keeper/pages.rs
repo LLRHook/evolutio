@@ -190,8 +190,8 @@ pub async fn page_limits() -> Html<String> {
     <input type="number" id="ask-max-chars" min="100" max="200000" required>
   </div>
   <div class="field">
-    <label for="command-timeout-secs">Time limit for a command mind reply, in seconds</label>
-    <span class="hint">Default is 120 seconds.</span>
+    <label for="command-timeout-secs">Time limit for a mind to answer, in seconds</label>
+    <span class="hint">Default is 600 seconds (10 minutes). Thinking does not count as silence, and Stop is always available.</span>
     <input type="number" id="command-timeout-secs" min="5" max="1800" required>
   </div>
   <div>

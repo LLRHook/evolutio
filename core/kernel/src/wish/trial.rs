@@ -124,6 +124,29 @@ async fn run_single_probe(
     let sse_started = state.sse_clients.load(Ordering::Relaxed) > 0;
     let url = format!("/at/{candidate_id}/{kind}/?trialId={trial_id}");
 
+    if wish_id != "hand" {
+        state.emit(
+            "status",
+            serde_json::json!({
+                "wish": wish_id,
+                "phase": "trying"
+            }),
+        );
+        state.emit(
+            "say",
+            serde_json::json!({
+                "wish": wish_id,
+                "candidate": candidate_id,
+                "text": if kind == "frame" {
+                    "Trying out the updated interface"
+                } else {
+                    "Trying out the new version"
+                },
+                "auto": true
+            }),
+        );
+    }
+
     state.emit(
         "trial",
         serde_json::json!({
@@ -148,7 +171,7 @@ async fn run_single_probe(
             }
             msg = rx.recv() => {
                 match msg {
-                    None => break Err(TrialFailure::Fatal("Trial probe channel closed.".to_string())),
+                    None => break Err(TrialFailure::Fatal("The game window disconnected before the new version could be tested.".to_string())),
                     Some(rep) if rep.status.as_deref() == Some("hidden") => {
                         if !is_hidden {
                             is_hidden = true;
@@ -214,9 +237,9 @@ async fn run_single_probe(
                                 .to_string(),
                         ));
                     }
-                    break Err(TrialFailure::Retryable(format!(
-                        "Trial timed out waiting for {kind} probe report."
-                    )));
+                    break Err(TrialFailure::Retryable(
+                        "The new version took too long to appear during testing.".to_string(),
+                    ));
                 }
             }
         }

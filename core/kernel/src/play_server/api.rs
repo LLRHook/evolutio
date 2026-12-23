@@ -237,20 +237,46 @@ pub async fn api_portrait(
     }
 }
 
-/// Uploads a live portrait (WebP or PNG, up to 512 KiB) for a known life id,
-/// refusing trial candidate iframes (`/at/`).
+/// Uploads a live portrait (WebP or PNG, up to 512 KiB) for the current life only.
+/// Refuses trial/litter candidates even when the page suppresses `Referer`.
 pub async fn api_portrait_put(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(q): Query<SaveQuery>,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Some(referer) = headers.get(header::REFERER).and_then(|v| v.to_str().ok())
-        && referer.contains("/at/")
-    {
+    if let Some(referer) = headers.get(header::REFERER).and_then(|v| v.to_str().ok()) {
+        if referer.contains("/at/") {
+            return (
+                StatusCode::FORBIDDEN,
+                "Trial candidates cannot overwrite live portraits.",
+            )
+                .into_response();
+        }
+        let expected_origin = state.play_guard.expected_origin();
+        let allowed_referer = referer.starts_with(&format!("{expected_origin}/game/"))
+            || referer.starts_with(&format!("{expected_origin}/frame/"));
+        if !allowed_referer {
+            return (
+                StatusCode::FORBIDDEN,
+                "Portraits may only be uploaded from the live game.",
+            )
+                .into_response();
+        }
+    } else if headers.contains_key("sec-fetch-mode") || headers.contains_key("sec-fetch-dest") {
+        // Browser requests that strip Referer (e.g. referrerPolicy: "no-referrer") are refused
+        // so a trial candidate cannot bypass the /at/ check by suppressing Referer.
         return (
             StatusCode::FORBIDDEN,
-            "Trial candidates cannot overwrite live portraits.",
+            "Portraits may only be uploaded from the live game.",
+        )
+            .into_response();
+    }
+
+    if state.is_candidate_active().await {
+        return (
+            StatusCode::FORBIDDEN,
+            "Portraits cannot be updated while a candidate is being tried or chosen.",
         )
             .into_response();
     }
@@ -287,6 +313,13 @@ pub async fn api_portrait_put(
         let store = state.store.lock().unwrap();
         if !store.has_life(&life_id) {
             return (StatusCode::BAD_REQUEST, "Unknown life id.").into_response();
+        }
+        if store.current_life_id() != life_id {
+            return (
+                StatusCode::FORBIDDEN,
+                "Only the currently living version's portrait can be updated.",
+            )
+                .into_response();
         }
         store.save_portrait(&life_id, &body, ext)
     };
@@ -442,8 +475,10 @@ pub async fn api_ask(State(state): State<Arc<AppState>>, Json(body): Json<AskBod
 
     let (chunk_tx, chunk_rx) = mpsc::channel::<String>(32);
     let client = state.http_client.clone();
+    let reply_timeout = Duration::from_secs(limits.command_timeout_secs.max(5));
     let mut sl = state.mind_limits;
-    sl.command_timeout = Duration::from_secs(limits.command_timeout_secs.max(1));
+    sl.command_timeout = reply_timeout;
+    sl.idle_timeout = reply_timeout;
     let req = MindRequest {
         system: body.system,
         messages: vec![ChatMessage {

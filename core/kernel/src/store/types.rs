@@ -78,12 +78,14 @@ pub struct MindConfig {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
-    #[serde(default = "default_command_timeout_secs")]
+    /// Legacy per-mind timeout field kept only so older `minds.json` files still load.
+    /// Ignored at runtime: the single time limit in `limits.json` governs every mind.
+    #[serde(default, skip_serializing)]
     pub timeout_secs: u64,
 }
 
-fn default_command_timeout_secs() -> u64 {
-    120
+fn default_reply_timeout_secs() -> u64 {
+    600
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -102,7 +104,7 @@ pub struct Limits {
     pub ask_per_hour: u32,
     #[serde(default = "default_ask_max_chars")]
     pub ask_max_chars: usize,
-    #[serde(default = "default_command_timeout_secs")]
+    #[serde(default = "default_reply_timeout_secs", alias = "reply_timeout_secs")]
     pub command_timeout_secs: u64,
 }
 
@@ -126,7 +128,7 @@ impl Default for Limits {
             rounds_per_wish: default_rounds_per_wish(),
             ask_per_hour: default_ask_per_hour(),
             ask_max_chars: default_ask_max_chars(),
-            command_timeout_secs: default_command_timeout_secs(),
+            command_timeout_secs: default_reply_timeout_secs(),
         }
     }
 }

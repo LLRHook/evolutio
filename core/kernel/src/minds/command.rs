@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -9,25 +9,33 @@ use tokio_util::sync::CancellationToken;
 use crate::security::random_hex;
 use crate::store::MindConfig;
 
-use super::{MessageRole, MindRequest, StreamLimits, StreamOutcome, find_on_path};
+use super::{
+    MessageRole, MindError, MindEvent, MindRequest, StreamLimits, StreamOutcome, find_on_path,
+};
 
 pub(crate) async fn stream_command(
     cfg: &MindConfig,
     req: &MindRequest,
     limits: StreamLimits,
     cancel: CancellationToken,
-    tx: mpsc::Sender<String>,
-) -> Result<StreamOutcome, String> {
+    tx: mpsc::Sender<MindEvent>,
+) -> Result<StreamOutcome, MindError> {
     if cfg.command.trim().is_empty() {
-        return Err("Command mind has no program configured.".to_string());
+        return Err(MindError::fatal(
+            "This AI tool has no program set. Open Keeper -> Minds to set it up again.",
+        ));
     }
 
     // Resolve full path (including `.cmd`/`.bat`/`.exe` on Windows) so npm shims run cleanly.
     let program = resolve_command_program(&cfg.command);
+    let is_claude = is_claude_program(&program, &cfg.command);
+    let args = effective_command_args(is_claude, &cfg.args);
+    let stream_json = uses_stream_json(&args);
 
     let tmp_dir = std::env::temp_dir().join(format!("evolutio-cmd-{}", random_hex(8)));
-    std::fs::create_dir_all(&tmp_dir)
-        .map_err(|e| format!("Failed creating command working folder: {e}"))?;
+    std::fs::create_dir_all(&tmp_dir).map_err(|_| {
+        MindError::fatal("Could not prepare a clean working folder for the AI tool.")
+    })?;
 
     let mut prompt = String::new();
     if !req.system.is_empty() {
@@ -43,12 +51,21 @@ pub(crate) async fn stream_command(
     }
 
     let mut cmd = tokio::process::Command::new(&program);
-    cmd.args(&cfg.args)
+    cmd.args(&args)
         .current_dir(&tmp_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+
+    // Strip nested Claude session variables when launching Claude so it runs cleanly.
+    if is_claude {
+        for (k, _) in std::env::vars() {
+            if k == "CLAUDECODE" || k.starts_with("CLAUDE_CODE") {
+                cmd.env_remove(&k);
+            }
+        }
+    }
 
     #[cfg(target_os = "windows")]
     {
@@ -58,9 +75,11 @@ pub(crate) async fn stream_command(
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => {
+        Err(_) => {
             let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err(format!("Failed starting command '{}': {e}", cfg.command));
+            return Err(MindError::fatal(
+                "Could not start the AI tool on this computer. Check that it is still installed in Keeper -> Minds.",
+            ));
         }
     };
 
@@ -75,7 +94,7 @@ pub(crate) async fn stream_command(
     let mut stdout = child
         .stdout
         .take()
-        .ok_or_else(|| "Command stdout unavailable.".to_string())?;
+        .ok_or_else(|| MindError::fatal("Could not read the answer from the AI tool."))?;
     let stderr_handle = child.stderr.take().map(|mut err| {
         tokio::spawn(async move {
             let mut buf = Vec::new();
@@ -90,91 +109,117 @@ pub(crate) async fn stream_command(
         })
     });
 
-    let effective_timeout = if cfg.timeout_secs > 0 {
-        Duration::from_secs(cfg.timeout_secs.max(1))
-            .min(limits.command_timeout.max(Duration::from_secs(1)))
-    } else {
-        limits.command_timeout.max(Duration::from_secs(1))
-    };
-    let deadline = tokio::time::sleep(effective_timeout);
-    tokio::pin!(deadline);
+    // One time limit (never capped by any legacy per-mind timeout_secs):
+    // silence limit resets whenever output or thinking arrives; thinking is not silence.
+    let idle_limit = limits
+        .idle_timeout
+        .min(limits.command_timeout)
+        .max(Duration::from_millis(50));
 
     let mut buf = [0u8; 4096];
     let mut pending_utf8 = Vec::new();
+    let mut line_buf = String::new();
     let mut total_bytes = 0usize;
+    let mut json_state = StreamJsonState::default();
 
     let result = loop {
         tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
-                break Err("Stopped.".to_string());
+                break Err(MindError::fatal("Stopped."));
             }
-            _ = &mut deadline => {
+            _ = tokio::time::sleep(idle_limit) => {
                 let _ = child.kill().await;
-                break Err("Command mind timed out.".to_string());
-            }
-            _ = tokio::time::sleep(limits.idle_timeout) => {
-                let _ = child.kill().await;
-                break Err("Command mind stopped producing output.".to_string());
+                break Err(MindError::fatal(
+                    "The mind took too long to answer. Try again, or raise the time limit in Keeper -> Limits.",
+                ));
             }
             read_res = stdout.read(&mut buf) => {
                 match read_res {
                     Ok(0) => {
                         if !pending_utf8.is_empty() {
                             let s = String::from_utf8_lossy(&pending_utf8).into_owned();
-                            let _ = tx.send(s).await;
+                            if stream_json {
+                                line_buf.push_str(&s);
+                            } else {
+                                let _ = tx.send(MindEvent::Text(s)).await;
+                            }
                         }
-                        let status = child.wait().await.map_err(|e| e.to_string());
+                        if stream_json && !line_buf.trim().is_empty() {
+                            let tail = std::mem::take(&mut line_buf);
+                            if let Err(err) = handle_stream_json_line(&tail, &mut json_state, &tx).await {
+                                let _ = child.kill().await;
+                                break Err(err);
+                            }
+                        }
+                        let status = child.wait().await;
                         break match status {
-                            Ok(st) if st.success() => Ok(StreamOutcome::Complete),
+                            Ok(st) if st.success() => {
+                                if json_state.truncated {
+                                    Ok(StreamOutcome::Truncated(
+                                        "Your reply hit the output length limit and was cut off. Make smaller changes per step."
+                                            .to_string(),
+                                    ))
+                                } else {
+                                    Ok(StreamOutcome::Complete)
+                                }
+                            }
                             Ok(st) => {
                                 let err_text = match stderr_handle {
                                     Some(h) => h.await.unwrap_or_default(),
                                     None => String::new(),
                                 };
-                                let clean: String = err_text.trim().chars().take(240).collect();
-                                Err(format!(
-                                    "Command exited with status {}: {clean}",
-                                    st.code().unwrap_or(-1)
-                                ))
+                                Err(classify_command_exit(st.code(), &err_text, &json_state))
                             }
-                            Err(e) => Err(e),
+                            Err(_) => Err(MindError::fatal(
+                                "The AI tool stopped unexpectedly. Try again or test it in Keeper -> Minds.",
+                            )),
                         };
                     }
                     Ok(n) => {
                         total_bytes += n;
                         if total_bytes > limits.max_reply_bytes {
                             let _ = child.kill().await;
-                            break Err("Command reply exceeded the maximum size limit.".to_string());
+                            break Err(MindError::fatal(
+                                "The mind's reply was too large (size limit). Try asking for a smaller change.",
+                            ));
                         }
                         pending_utf8.extend_from_slice(&buf[..n]);
-                        match std::str::from_utf8(&pending_utf8) {
-                            Ok(valid) => {
-                                let s = valid.to_string();
-                                pending_utf8.clear();
-                                if tx.send(s).await.is_err() {
-                                    let _ = child.kill().await;
-                                    break Ok(StreamOutcome::Complete);
+                        let valid_chunk = extract_valid_utf8(&mut pending_utf8);
+                        if valid_chunk.is_empty() {
+                            continue;
+                        }
+
+                        if stream_json {
+                            line_buf.push_str(&valid_chunk);
+                            let mut failed: Option<MindError> = None;
+                            while let Some(nl) = line_buf.find('\n') {
+                                let line: String = line_buf.drain(..=nl).collect();
+                                if let Err(err) = handle_stream_json_line(&line, &mut json_state, &tx).await {
+                                    failed = Some(err);
+                                    break;
                                 }
                             }
-                            Err(e) => {
-                                let valid_up_to = e.valid_up_to();
-                                if valid_up_to > 0 {
-                                    let s = std::str::from_utf8(&pending_utf8[..valid_up_to])
-                                        .unwrap()
-                                        .to_string();
-                                    pending_utf8.drain(..valid_up_to);
-                                    if tx.send(s).await.is_err() {
-                                        let _ = child.kill().await;
-                                        break Ok(StreamOutcome::Complete);
-                                    }
-                                }
+                            if let Some(err) = failed {
+                                let _ = child.kill().await;
+                                break Err(err);
+                            }
+                        } else {
+                            let is_ws_only = valid_chunk.bytes().all(|b| b.is_ascii_whitespace());
+                            if is_ws_only {
+                                let _ = tx.try_send(MindEvent::Thinking);
+                            }
+                            if tx.send(MindEvent::Text(valid_chunk)).await.is_err() {
+                                let _ = child.kill().await;
+                                break Ok(StreamOutcome::Complete);
                             }
                         }
                     }
-                    Err(e) => {
+                    Err(_) => {
                         let _ = child.kill().await;
-                        break Err(format!("Failed reading command output: {e}"));
+                        break Err(MindError::network(
+                            "Lost the connection to the AI tool before it finished. Try again.",
+                        ));
                     }
                 }
             }
@@ -183,6 +228,274 @@ pub(crate) async fn stream_command(
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
     result
+}
+
+#[derive(Default)]
+struct StreamJsonState {
+    saw_stream_text: bool,
+    truncated: bool,
+    last_error: Option<String>,
+}
+
+async fn handle_stream_json_line(
+    raw_line: &str,
+    state: &mut StreamJsonState,
+    tx: &mpsc::Sender<MindEvent>,
+) -> Result<(), MindError> {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        let _ = tx.try_send(MindEvent::Thinking);
+        return Ok(());
+    };
+
+    let kind = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    match kind {
+        "stream_event" => {
+            let Some(ev) = val.get("event") else {
+                let _ = tx.try_send(MindEvent::Thinking);
+                return Ok(());
+            };
+            let ev_type = ev.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            match ev_type {
+                "content_block_delta" => {
+                    let delta = ev.get("delta");
+                    let delta_type = delta
+                        .and_then(|d| d.get("type"))
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("");
+                    if delta_type == "text_delta" {
+                        if let Some(text) =
+                            delta.and_then(|d| d.get("text")).and_then(|s| s.as_str())
+                            && !text.is_empty()
+                        {
+                            state.saw_stream_text = true;
+                            let _ = tx.send(MindEvent::Text(text.to_string())).await;
+                        }
+                    } else {
+                        let _ = tx.try_send(MindEvent::Thinking);
+                    }
+                }
+                "message_delta" => {
+                    if let Some(reason) = ev
+                        .get("delta")
+                        .and_then(|d| d.get("stop_reason"))
+                        .and_then(|s| s.as_str())
+                    {
+                        match reason {
+                            "max_tokens" => state.truncated = true,
+                            "refusal" => {
+                                return Err(MindError::fatal(
+                                    "The AI chose not to make that change. Try phrasing your wish differently.",
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let _ = tx.try_send(MindEvent::Thinking);
+                }
+                "error" => {
+                    let msg = ev
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("The AI tool ran into an error while answering.");
+                    let formatted = format!("The mind reported an error: {msg}");
+                    state.last_error = Some(formatted.clone());
+                    return Err(MindError::fatal(formatted));
+                }
+                _ => {
+                    let _ = tx.try_send(MindEvent::Thinking);
+                }
+            }
+        }
+        "assistant" => {
+            if !state.saw_stream_text
+                && let Some(blocks) = val
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_array())
+            {
+                for b in blocks {
+                    let btype = b.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    if btype == "text" {
+                        if let Some(text) = b.get("text").and_then(|t| t.as_str())
+                            && !text.is_empty()
+                        {
+                            state.saw_stream_text = true;
+                            let _ = tx.send(MindEvent::Text(text.to_string())).await;
+                        }
+                    } else if btype == "thinking" {
+                        let _ = tx.try_send(MindEvent::Thinking);
+                    }
+                }
+            } else {
+                let _ = tx.try_send(MindEvent::Thinking);
+            }
+        }
+        "result" => {
+            if val.get("stop_reason").and_then(|s| s.as_str()) == Some("max_tokens") {
+                state.truncated = true;
+            }
+            if val.get("is_error").and_then(|b| b.as_bool()) == Some(true) {
+                let raw_err = val
+                    .get("result")
+                    .and_then(|r| r.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let msg = format_command_error_text(raw_err.unwrap_or(""));
+                state.last_error = Some(msg.clone());
+                let retryable = is_network_like_message(&msg);
+                return Err(if retryable {
+                    MindError::network(msg)
+                } else {
+                    MindError::fatal(msg)
+                });
+            }
+            if !state.saw_stream_text
+                && let Some(text) = val.get("result").and_then(|r| r.as_str())
+                && !text.is_empty()
+            {
+                state.saw_stream_text = true;
+                let _ = tx.send(MindEvent::Text(text.to_string())).await;
+            }
+        }
+        _ => {
+            let _ = tx.try_send(MindEvent::Thinking);
+        }
+    }
+    Ok(())
+}
+
+fn classify_command_exit(
+    _code: Option<i32>,
+    stderr: &str,
+    json_state: &StreamJsonState,
+) -> MindError {
+    if let Some(ref err) = json_state.last_error {
+        return if is_network_like_message(err) {
+            MindError::network(err.clone())
+        } else {
+            MindError::fatal(err.clone())
+        };
+    }
+    let clean = stderr.trim();
+    let msg = format_command_error_text(clean);
+    if is_network_like_message(clean) {
+        MindError::network(msg)
+    } else {
+        MindError::fatal(msg)
+    }
+}
+
+fn format_command_error_text(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("not logged in")
+        || lower.contains("sign in")
+        || lower.contains("login")
+        || lower.contains("unauthorized")
+        || lower.contains("authentication")
+        || lower.contains("invalid api key")
+    {
+        return "The AI tool needs you to sign in first. Sign in to it on this computer, then try again."
+            .to_string();
+    }
+    if lower.contains("rate limit") || lower.contains("429") || lower.contains("overloaded") {
+        return "The AI service is busy right now. Wait a moment and try again.".to_string();
+    }
+    if is_network_like_message(raw) {
+        return "The connection to the AI service dropped before it finished. Try again."
+            .to_string();
+    }
+    let short: String = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect();
+    if short.is_empty() {
+        "The AI tool stopped unexpectedly. Open Keeper -> Minds to test the connection.".to_string()
+    } else {
+        format!("The AI tool stopped unexpectedly: {short}")
+    }
+}
+
+fn is_network_like_message(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("econnreset")
+        || lower.contains("etimedout")
+        || lower.contains("econnrefused")
+        || lower.contains("enotfound")
+        || lower.contains("network")
+        || lower.contains("socket hang up")
+        || lower.contains("connection reset")
+        || lower.contains("connection closed")
+        || lower.contains("fetch failed")
+}
+
+fn extract_valid_utf8(pending: &mut Vec<u8>) -> String {
+    match std::str::from_utf8(pending) {
+        Ok(valid) => {
+            let s = valid.to_string();
+            pending.clear();
+            s
+        }
+        Err(e) => {
+            let valid_up_to = e.valid_up_to();
+            if valid_up_to > 0 {
+                let s = std::str::from_utf8(&pending[..valid_up_to])
+                    .unwrap()
+                    .to_string();
+                pending.drain(..valid_up_to);
+                s
+            } else if let Some(err_len) = e.error_len() {
+                pending.drain(..err_len);
+                "\u{FFFD}".to_string()
+            } else {
+                String::new()
+            }
+        }
+    }
+}
+
+fn is_claude_program(resolved: &Path, raw: &str) -> bool {
+    let check_stem = |p: &Path| {
+        p.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("claude"))
+    };
+    check_stem(resolved) || check_stem(Path::new(raw))
+}
+
+fn effective_command_args(is_claude: bool, configured: &[String]) -> Vec<String> {
+    let mut args = configured.to_vec();
+    let has_output_format = args
+        .iter()
+        .any(|a| a == "--output-format" || a.starts_with("--output-format="));
+    // Automatically upgrade previously saved Evolutio Claude presets to stream-json.
+    if is_claude
+        && !has_output_format
+        && args.iter().any(|a| a == "--print")
+        && args.iter().any(|a| a == "--strict-mcp-config")
+    {
+        args.extend([
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--include-partial-messages".to_string(),
+            "--verbose".to_string(),
+        ]);
+    }
+    args
+}
+
+fn uses_stream_json(args: &[String]) -> bool {
+    args.windows(2)
+        .any(|w| w[0] == "--output-format" && w[1] == "stream-json")
+        || args.iter().any(|a| a == "--output-format=stream-json")
 }
 
 fn resolve_command_program(raw: &str) -> PathBuf {

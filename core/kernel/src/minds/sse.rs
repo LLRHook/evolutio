@@ -6,7 +6,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::store::MindKind;
 
-use super::{StreamLimits, format_provider_error};
+use super::{
+    MindError, MindEvent, StreamLimits, format_network_error, format_provider_error,
+    is_transient_http_status,
+};
 
 pub const ANTHROPIC_DEFAULT_BASE: &str = "https://api.anthropic.com";
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -29,16 +32,16 @@ pub async fn list_models(
             if let Some(k) = api_key.filter(|k| !k.is_empty()) {
                 rb = rb.bearer_auth(k);
             }
-            let resp = rb
-                .send()
-                .await
-                .map_err(|e| format!("Could not reach the server: {e}"))?;
+            let resp = rb.send().await.map_err(|e| format_network_error(&e))?;
             if !resp.status().is_success() {
                 let code = resp.status().as_u16();
                 let body = resp.text().await.unwrap_or_default();
                 return Err(format_provider_error(code, &body));
             }
-            let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+            let val: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|_| "The AI service returned an unreadable model list.".to_string())?;
             let mut models: Vec<String> = val
                 .get("data")
                 .and_then(|d| d.as_array())
@@ -68,16 +71,16 @@ pub async fn list_models(
             if let Some(k) = api_key.filter(|k| !k.is_empty()) {
                 rb = rb.header("x-api-key", k);
             }
-            let resp = rb
-                .send()
-                .await
-                .map_err(|e| format!("Could not reach the server: {e}"))?;
+            let resp = rb.send().await.map_err(|e| format_network_error(&e))?;
             if !resp.status().is_success() {
                 let code = resp.status().as_u16();
                 let body = resp.text().await.unwrap_or_default();
                 return Err(format_provider_error(code, &body));
             }
-            let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+            let val: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|_| "The AI service returned an unreadable model list.".to_string())?;
             let mut models: Vec<String> = val
                 .get("data")
                 .and_then(|d| d.as_array())
@@ -104,16 +107,16 @@ pub async fn list_models(
             if let Some(k) = api_key.filter(|k| !k.is_empty()) {
                 rb = rb.header("x-goog-api-key", k);
             }
-            let resp = rb
-                .send()
-                .await
-                .map_err(|e| format!("Could not reach the server: {e}"))?;
+            let resp = rb.send().await.map_err(|e| format_network_error(&e))?;
             if !resp.status().is_success() {
                 let code = resp.status().as_u16();
                 let body = resp.text().await.unwrap_or_default();
                 return Err(format_provider_error(code, &body));
             }
-            let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+            let val: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|_| "The AI service returned an unreadable model list.".to_string())?;
             let mut models: Vec<String> = val
                 .get("models")
                 .and_then(|d| d.as_array())
@@ -143,26 +146,34 @@ pub async fn list_models(
 
 pub(crate) async fn send_with_timeout(
     rb: reqwest::RequestBuilder,
-    idle_timeout: Duration,
+    wait_limit: Duration,
     cancel: &CancellationToken,
-) -> Result<reqwest::Response, String> {
+) -> Result<reqwest::Response, MindError> {
     let resp = tokio::select! {
-        _ = cancel.cancelled() => return Err("Stopped.".to_string()),
-        _ = tokio::time::sleep(idle_timeout) => {
-            return Err("The mind did not answer before the idle timeout.".to_string());
+        _ = cancel.cancelled() => return Err(MindError::fatal("Stopped.")),
+        _ = tokio::time::sleep(wait_limit) => {
+            return Err(MindError::fatal(
+                "The mind took too long to answer. Try again, or raise the time limit in Keeper -> Limits.",
+            ));
         }
-        r = rb.send() => r.map_err(|e| format!("Could not reach the mind: {e}"))?,
+        r = rb.send() => r.map_err(|e| MindError::network(format_network_error(&e)))?,
     };
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
         let detail = resp.text().await.unwrap_or_default();
-        return Err(format_provider_error(code, &detail));
+        let msg = format_provider_error(code, &detail);
+        return if is_transient_http_status(code) {
+            Err(MindError::network(msg))
+        } else {
+            Err(MindError::fatal(msg))
+        };
     }
     Ok(resp)
 }
 
 pub(crate) enum SseAction {
     Continue,
+    Thinking,
     Emit(String),
     Stop,
 }
@@ -172,10 +183,10 @@ pub(crate) async fn consume_sse_stream<F>(
     limits: StreamLimits,
     cancel: CancellationToken,
     mut handle_data: F,
-    tx: mpsc::Sender<String>,
-) -> Result<(), String>
+    tx: mpsc::Sender<MindEvent>,
+) -> Result<(), MindError>
 where
-    F: FnMut(&str) -> Result<SseAction, String>,
+    F: FnMut(&str) -> Result<SseAction, MindError>,
 {
     let mut stream = resp.bytes_stream();
     let mut buf = Vec::<u8>::new();
@@ -184,9 +195,11 @@ where
 
     loop {
         let next_chunk = tokio::select! {
-            _ = cancel.cancelled() => return Err("Stopped.".to_string()),
+            _ = cancel.cancelled() => return Err(MindError::fatal("Stopped.")),
             _ = tokio::time::sleep(limits.idle_timeout) => {
-                return Err("The mind stopped sending data before finishing.".to_string());
+                return Err(MindError::fatal(
+                    "The mind stopped responding before finishing. Try again, or raise the time limit in Keeper -> Limits.",
+                ));
             }
             c = stream.next() => c,
         };
@@ -208,11 +221,14 @@ where
                     SseAction::Emit(text) => {
                         emitted_bytes += text.len();
                         if emitted_bytes > limits.max_reply_bytes {
-                            return Err(
-                                "The mind reply exceeded the maximum size limit.".to_string()
-                            );
+                            return Err(MindError::fatal(
+                                "The mind's reply was too large (size limit). Try asking for a smaller change.",
+                            ));
                         }
-                        let _ = tx.send(text).await;
+                        let _ = tx.send(MindEvent::Text(text)).await;
+                    }
+                    SseAction::Thinking => {
+                        let _ = tx.try_send(MindEvent::Thinking);
                     }
                     SseAction::Continue | SseAction::Stop => {}
                 }
@@ -220,9 +236,15 @@ where
             return Ok(());
         };
 
-        let chunk = chunk_res.map_err(|e| format!("Stream interrupted: {e}"))?;
+        let chunk = chunk_res.map_err(|_| {
+            MindError::network(
+                "The connection to the AI service dropped before the reply finished. Try again.",
+            )
+        })?;
         if buf.len() + chunk.len() > limits.max_reply_bytes + 1024 * 1024 {
-            return Err("The mind reply exceeded the maximum size limit.".to_string());
+            return Err(MindError::fatal(
+                "The mind's reply was too large (size limit). Try asking for a smaller change.",
+            ));
         }
         buf.extend_from_slice(&chunk);
 
@@ -236,20 +258,26 @@ where
                     let payload = std::mem::take(&mut data_lines).join("\n");
                     match handle_data(&payload)? {
                         SseAction::Continue => {}
+                        SseAction::Thinking => {
+                            let _ = tx.try_send(MindEvent::Thinking);
+                        }
                         SseAction::Emit(text) => {
                             emitted_bytes += text.len();
                             if emitted_bytes > limits.max_reply_bytes {
-                                return Err(
-                                    "The mind reply exceeded the maximum size limit.".to_string()
-                                );
+                                return Err(MindError::fatal(
+                                    "The mind's reply was too large (size limit). Try asking for a smaller change.",
+                                ));
                             }
-                            if tx.send(text).await.is_err() {
+                            if tx.send(MindEvent::Text(text)).await.is_err() {
                                 return Ok(());
                             }
                         }
                         SseAction::Stop => return Ok(()),
                     }
                 }
+            } else if line.starts_with(':') {
+                // SSE keep-alive comment (e.g. `: keep-alive` or `: OPENROUTER PROCESSING`).
+                let _ = tx.try_send(MindEvent::Thinking);
             } else if let Some(rest) = line.strip_prefix("data:") {
                 let trimmed = rest.strip_prefix(' ').unwrap_or(rest);
                 data_lines.push(trimmed.to_string());

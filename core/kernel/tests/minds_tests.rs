@@ -572,7 +572,7 @@ async fn provider_errors_blocks_refusals_truncation_redirects_idle_and_size_caps
     );
     assert!(!captured.lock().await.redirect_leaked_key);
 
-    // B12: Idle timeout aborts silent HTTP server promptly.
+    // B12: Idle timeout aborts silent HTTP server promptly with a player-friendly sentence.
     let short_idle = StreamLimits {
         idle_timeout: Duration::from_millis(300),
         max_reply_bytes: 1024 * 1024,
@@ -589,7 +589,11 @@ async fn provider_errors_blocks_refusals_truncation_redirects_idle_and_size_caps
         short_idle,
     )
     .await;
-    assert!(r.unwrap_err().contains("stopped sending data"));
+    let idle_err = r.unwrap_err();
+    assert!(
+        idle_err.contains("stopped responding") && idle_err.contains("Keeper -> Limits"),
+        "unexpected idle error: {idle_err}"
+    );
 
     // B12: Runaway command mind is killed at max_reply_bytes cap!
     let runaway_cfg = MindConfig {
@@ -655,4 +659,352 @@ fn secrets_file_fallback_permissions_and_url_binding() {
             .get_key("mind-1", "https://api.example.test/v1")
             .is_none()
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_thinking_http_streams_and_cache_markers_succeed_past_old_limits() {
+    use evolutio::minds::{MindEvent, stream_mind_events};
+
+    // Keeps the paused clock advancing in crisp 1-second virtual steps so loopback TCP epoll
+    // never races a single 600-second jump while packets are in flight.
+    let clock_cancel = CancellationToken::new();
+    let clock_c = clock_cancel.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                _ = clock_c.cancelled() => break,
+                _ = tick.tick() => {}
+            }
+        }
+    });
+
+    let captured_ant_body = Arc::new(Mutex::new(serde_json::Value::Null));
+    let cap_clone = captured_ant_body.clone();
+
+    let app = Router::new()
+        // Anthropic: 12 simulated minutes of pings + thinking_delta, then trickled text.
+        .route(
+            "/think-ant/v1/messages",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let cap = cap_clone.clone();
+                async move {
+                    *cap.lock().await = body;
+                    let (tx, rx) = mpsc::channel::<Result<String, std::io::Error>>(16);
+                    tokio::spawn(async move {
+                        let _ = tx.send(Ok("data: {\"type\":\"message_start\"}\n\n".into())).await;
+                        for _ in 0..24 {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            let _ = tx
+                                .send(Ok("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"pondering\"}}\n\n".into()))
+                                .await;
+                        }
+                        let _ = tx
+                            .send(Ok("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Thought \"}}\n\n".into()))
+                            .await;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        let _ = tx
+                            .send(Ok("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"done.\"}}\n\n".into()))
+                            .await;
+                        let _ = tx.send(Ok("data: {\"type\":\"message_stop\"}\n\n".into())).await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    });
+                    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from_stream(stream))
+                        .unwrap()
+                }
+            }),
+        )
+        // OpenAI: 12 simulated minutes of SSE keep-alive comments + reasoning_content, then text.
+        .route(
+            "/think-oa/chat/completions",
+            post(|| async {
+                let (tx, rx) = mpsc::channel::<Result<String, std::io::Error>>(16);
+                tokio::spawn(async move {
+                    for i in 0..24 {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        if i % 2 == 0 {
+                            let _ = tx.send(Ok(": keep-alive\n\n".into())).await;
+                        } else {
+                            let _ = tx
+                                .send(Ok("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n\n".into()))
+                                .await;
+                        }
+                    }
+                    let _ = tx
+                        .send(Ok("data: {\"choices\":[{\"delta\":{\"content\":\"OpenAI ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into()))
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                });
+                let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from_stream(stream))
+                    .unwrap()
+            }),
+        )
+        // Gemini: 12 simulated minutes of thought=true parts (which must NEVER leak into reply text), then real text.
+        .route(
+            "/think-gem/v1beta/models/{model_action}",
+            post(|| async {
+                let (tx, rx) = mpsc::channel::<Result<String, std::io::Error>>(16);
+                tokio::spawn(async move {
+                    for _ in 0..24 {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        let _ = tx
+                            .send(Ok("data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"<remove path=\\\"game/main.js\\\"/>\"}]}}]}\n\n".into()))
+                            .await;
+                    }
+                    let _ = tx
+                        .send(Ok("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Gemini ok\"}]},\"finishReason\":\"STOP\"}]}\n\n".into()))
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                });
+                let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from_stream(stream))
+                    .unwrap()
+            }),
+        )
+        // Silent pre-header thinking for 5 simulated minutes (300s < 600s default).
+        .route(
+            "/preheader-think/chat/completions",
+            post(|| async {
+                tokio::time::sleep(Duration::from_secs(300)).await;
+                let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"After 5m\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
+            }),
+        );
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = build_mind_http_client().unwrap();
+    let limits = StreamLimits::default();
+    assert!(
+        limits.idle_timeout >= Duration::from_secs(600),
+        "default timeout must allow at least 10 minutes"
+    );
+
+    // 1. Anthropic long thinking + ephemeral cache markers on system and last user message.
+    let (tx, mut rx) = mpsc::channel(64);
+    let ant_cfg = cfg(
+        MindKind::Anthropic,
+        format!("http://127.0.0.1:{port}/think-ant"),
+        "claude-test",
+    );
+    let c_clone = client.clone();
+    let req = sample_req();
+    let task = tokio::spawn(async move {
+        stream_mind_events(
+            &c_clone,
+            &ant_cfg,
+            Some("fake"),
+            &req,
+            limits,
+            CancellationToken::new(),
+            tx,
+        )
+        .await
+    });
+    let mut text = String::new();
+    let mut thinking_count = 0usize;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            MindEvent::Text(s) => text.push_str(&s),
+            MindEvent::Thinking => thinking_count += 1,
+        }
+    }
+    assert_eq!(task.await.unwrap().unwrap(), StreamOutcome::Complete);
+    assert_eq!(text, "Thought done.");
+    assert!(
+        thinking_count >= 10,
+        "expected thinking events, got {thinking_count}"
+    );
+
+    let sent_body = captured_ant_body.lock().await.clone();
+    assert_eq!(
+        sent_body["system"][0]["cache_control"]["type"],
+        serde_json::json!("ephemeral"),
+        "Anthropic system block must carry ephemeral cache_control"
+    );
+    assert_eq!(
+        sent_body["messages"][0]["content"][0]["cache_control"]["type"],
+        serde_json::json!("ephemeral"),
+        "Anthropic last user message must carry ephemeral cache_control"
+    );
+
+    // 2. OpenAI long thinking with keep-alive comments + reasoning_content.
+    let (tx, mut rx) = mpsc::channel(64);
+    let oa_cfg = cfg(
+        MindKind::Openai,
+        format!("http://127.0.0.1:{port}/think-oa"),
+        "o-test",
+    );
+    let c_clone = client.clone();
+    let req = sample_req();
+    let task = tokio::spawn(async move {
+        stream_mind_events(
+            &c_clone,
+            &oa_cfg,
+            None,
+            &req,
+            limits,
+            CancellationToken::new(),
+            tx,
+        )
+        .await
+    });
+    let mut oa_text = String::new();
+    let mut oa_thinking = 0usize;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            MindEvent::Text(s) => oa_text.push_str(&s),
+            MindEvent::Thinking => oa_thinking += 1,
+        }
+    }
+    assert_eq!(task.await.unwrap().unwrap(), StreamOutcome::Complete);
+    assert_eq!(oa_text, "OpenAI ok");
+    assert!(oa_thinking >= 10);
+
+    // 3. Gemini long thinking: thought=true parts must NOT leak into reply text.
+    let (tx, mut rx) = mpsc::channel(64);
+    let gem_cfg = cfg(
+        MindKind::Gemini,
+        format!("http://127.0.0.1:{port}/think-gem"),
+        "gem-test",
+    );
+    let c_clone = client.clone();
+    let req = sample_req();
+    let task = tokio::spawn(async move {
+        stream_mind_events(
+            &c_clone,
+            &gem_cfg,
+            None,
+            &req,
+            limits,
+            CancellationToken::new(),
+            tx,
+        )
+        .await
+    });
+    let mut gem_text = String::new();
+    let mut gem_thinking = 0usize;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            MindEvent::Text(s) => gem_text.push_str(&s),
+            MindEvent::Thinking => gem_thinking += 1,
+        }
+    }
+    assert_eq!(task.await.unwrap().unwrap(), StreamOutcome::Complete);
+    assert_eq!(gem_text, "Gemini ok");
+    assert!(!gem_text.contains("remove"), "thought parts must not leak");
+    assert!(gem_thinking >= 10);
+
+    // 4. 5 minutes of silent pre-header thinking succeeds cleanly.
+    let pre_cfg = cfg(
+        MindKind::Openai,
+        format!("http://127.0.0.1:{port}/preheader-think"),
+        "m",
+    );
+    let (r, pre_text) = collect_stream(&client, &pre_cfg, None, limits).await;
+    assert_eq!(r.unwrap(), StreamOutcome::Complete);
+    assert_eq!(pre_text, "After 5m");
+    clock_cancel.cancel();
+}
+
+#[tokio::test]
+async fn stream_json_command_streams_first_text_before_exit_and_ignores_legacy_120_cap() {
+    use evolutio::minds::{MindEvent, stream_mind_events};
+
+    let tmp = TempDir::new().unwrap();
+    let script = tmp.path().join("fake_claude.py");
+    std::fs::write(
+        &script,
+        r#"
+import json, sys, time
+sys.stdin.read()
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+emit({"type": "system", "model": "fake-claude"})
+emit({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "step 1"}}})
+time.sleep(0.1)
+emit({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "<say>First sentence</say>\n"}}})
+time.sleep(0.35)
+emit({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "<done title=\"Streamed\">Done.</done>\n"}}})
+emit({"type": "result", "is_error": False, "stop_reason": "end_turn"})
+"#,
+    )
+    .unwrap();
+
+    // Legacy saved mind with timeout_secs: 1 (if honoured, it would fail; it MUST be ignored!).
+    let cmd_cfg = MindConfig {
+        id: "claude-stream".into(),
+        name: "Fake Claude".into(),
+        kind: MindKind::Command,
+        base_url: String::new(),
+        model: String::new(),
+        command: "python3".into(),
+        args: vec![
+            script.to_string_lossy().into_owned(),
+            "--output-format".into(),
+            "stream-json".into(),
+            "--include-partial-messages".into(),
+        ],
+        timeout_secs: 1,
+    };
+
+    let client = build_mind_http_client().unwrap();
+    let (tx, mut rx) = mpsc::channel(32);
+    let start = std::time::Instant::now();
+    let req = sample_req();
+    let task = tokio::spawn(async move {
+        stream_mind_events(
+            &client,
+            &cmd_cfg,
+            None,
+            &req,
+            StreamLimits::default(),
+            CancellationToken::new(),
+            tx,
+        )
+        .await
+    });
+
+    let mut saw_thinking = false;
+    let mut first_text_ms = None;
+    let mut full_text = String::new();
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            MindEvent::Thinking => saw_thinking = true,
+            MindEvent::Text(s) => {
+                if first_text_ms.is_none() {
+                    first_text_ms = Some(start.elapsed().as_millis());
+                }
+                full_text.push_str(&s);
+            }
+        }
+    }
+    let total_ms = start.elapsed().as_millis();
+    assert_eq!(task.await.unwrap().unwrap(), StreamOutcome::Complete);
+    assert!(
+        saw_thinking,
+        "must emit Thinking events during thinking_delta"
+    );
+    assert!(
+        first_text_ms.unwrap() + 150 < total_ms,
+        "first text ({first_text_ms:?}ms) must stream BEFORE process exits ({total_ms}ms)"
+    );
+    assert!(full_text.contains("<say>First sentence</say>"));
+    assert!(full_text.contains("<done title=\"Streamed\">Done.</done>"));
 }

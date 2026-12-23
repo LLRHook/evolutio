@@ -7,7 +7,7 @@ use super::sse::{
     ANTHROPIC_DEFAULT_BASE, ANTHROPIC_MAX_TOKENS, ANTHROPIC_VERSION, GEMINI_DEFAULT_BASE,
     OPENAI_DEFAULT_BASE, SseAction, consume_sse_stream, effective_base, send_with_timeout,
 };
-use super::{MessageRole, MindRequest, StreamLimits, StreamOutcome};
+use super::{MessageRole, MindError, MindEvent, MindRequest, StreamLimits, StreamOutcome};
 
 pub(crate) async fn stream_openai(
     client: &reqwest::Client,
@@ -16,8 +16,8 @@ pub(crate) async fn stream_openai(
     req: &MindRequest,
     limits: StreamLimits,
     cancel: CancellationToken,
-    tx: mpsc::Sender<String>,
-) -> Result<StreamOutcome, String> {
+    tx: mpsc::Sender<MindEvent>,
+) -> Result<StreamOutcome, MindError> {
     let base = effective_base(&cfg.base_url, OPENAI_DEFAULT_BASE);
     let url = if base.ends_with("/chat/completions") {
         base
@@ -25,6 +25,7 @@ pub(crate) async fn stream_openai(
         format!("{base}/chat/completions")
     };
 
+    // Unchanging system prompt first, followed by byte-identical turn history for automatic prefix caching.
     let mut messages = Vec::with_capacity(req.messages.len() + 1);
     if !req.system.is_empty() {
         messages.push(serde_json::json!({"role": "system", "content": req.system}));
@@ -71,40 +72,53 @@ pub(crate) async fn stream_openai(
                     .get("message")
                     .and_then(|m| m.as_str())
                     .or_else(|| err_obj.as_str())
-                    .unwrap_or("The mind returned an error mid-stream.");
-                return Err(format!("The mind reported an error: {msg}"));
+                    .unwrap_or("The AI service returned an error mid-reply.");
+                return Err(MindError::fatal(format!(
+                    "The mind reported an error: {msg}"
+                )));
             }
             if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
-                if let Some(refusal) = choice
-                    .get("delta")
+                let delta = choice.get("delta");
+                if let Some(refusal) = delta
                     .and_then(|d| d.get("refusal"))
                     .and_then(|s| s.as_str())
                     && !refusal.is_empty()
                 {
-                    return Err(format!("The mind refused to answer: {refusal}"));
+                    return Err(MindError::fatal(format!(
+                        "The AI chose not to make that change: {refusal}"
+                    )));
                 }
                 if let Some(reason) = choice.get("finish_reason").and_then(|r| r.as_str()) {
                     saw_end = true;
                     match reason {
                         "length" => truncated = true,
                         "content_filter" => {
-                            return Err(
-                                "The mind blocked this reply under its content policy.".to_string()
-                            );
+                            return Err(MindError::fatal(
+                                "The AI service blocked that reply under its content rules. Try phrasing your wish differently.",
+                            ));
                         }
                         "error" => {
-                            return Err("The mind stopped due to a provider error.".to_string());
+                            return Err(MindError::fatal(
+                                "The AI service ran into an error while answering. Try again.",
+                            ));
                         }
                         _ => {}
                     }
                 }
-                if let Some(text) = choice
-                    .get("delta")
+                if let Some(text) = delta
                     .and_then(|d| d.get("content"))
                     .and_then(|s| s.as_str())
                     && !text.is_empty()
                 {
                     return Ok(SseAction::Emit(text.to_string()));
+                }
+                // Reasoning deltas (OpenAI-compatible reasoning models, DeepSeek, OpenRouter, vLLM).
+                let has_reasoning = delta
+                    .and_then(|d| d.get("reasoning_content").or_else(|| d.get("reasoning")))
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|s| !s.is_empty());
+                if has_reasoning || delta.is_some() {
+                    return Ok(SseAction::Thinking);
                 }
             }
             Ok(SseAction::Continue)
@@ -119,7 +133,9 @@ pub(crate) async fn stream_openai(
                 .to_string(),
         ))
     } else if !saw_end {
-        Err("The mind connection ended before the reply finished.".to_string())
+        Err(MindError::network(
+            "The AI service ended the reply early. Try again.",
+        ))
     } else {
         Ok(StreamOutcome::Complete)
     }
@@ -132,8 +148,8 @@ pub(crate) async fn stream_anthropic(
     req: &MindRequest,
     limits: StreamLimits,
     cancel: CancellationToken,
-    tx: mpsc::Sender<String>,
-) -> Result<StreamOutcome, String> {
+    tx: mpsc::Sender<MindEvent>,
+) -> Result<StreamOutcome, MindError> {
     let base = effective_base(&cfg.base_url, ANTHROPIC_DEFAULT_BASE);
     let url = if base.ends_with("/v1/messages") {
         base
@@ -143,15 +159,34 @@ pub(crate) async fn stream_anthropic(
         format!("{base}/v1/messages")
     };
 
+    // Place an Anthropic ephemeral cache marker on the last user message so multi-turn
+    // wish prefixes are reused on subsequent rounds.
+    let last_user_idx = req
+        .messages
+        .iter()
+        .rposition(|m| m.role == MessageRole::User);
+
     let messages: Vec<_> = req
         .messages
         .iter()
-        .map(|m| {
+        .enumerate()
+        .map(|(idx, m)| {
             let role = match m.role {
                 MessageRole::User => "user",
                 MessageRole::Assistant => "assistant",
             };
-            serde_json::json!({"role": role, "content": m.content})
+            if Some(idx) == last_user_idx {
+                serde_json::json!({
+                    "role": role,
+                    "content": [{
+                        "type": "text",
+                        "text": m.content,
+                        "cache_control": { "type": "ephemeral" }
+                    }]
+                })
+            } else {
+                serde_json::json!({"role": role, "content": m.content})
+            }
         })
         .collect();
 
@@ -162,7 +197,11 @@ pub(crate) async fn stream_anthropic(
         "stream": true
     });
     if !req.system.is_empty() {
-        body["system"] = serde_json::Value::String(req.system.clone());
+        body["system"] = serde_json::json!([{
+            "type": "text",
+            "text": req.system,
+            "cache_control": { "type": "ephemeral" }
+        }]);
     }
 
     let mut rb = client
@@ -190,20 +229,28 @@ pub(crate) async fn stream_anthropic(
             let event_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
             match event_type {
                 "content_block_delta" => {
-                    if val
+                    let delta_type = val
                         .get("delta")
                         .and_then(|d| d.get("type"))
                         .and_then(|t| t.as_str())
-                        == Some("text_delta")
-                        && let Some(text) = val
+                        .unwrap_or("");
+                    if delta_type == "text_delta" {
+                        if let Some(text) = val
                             .get("delta")
                             .and_then(|d| d.get("text"))
                             .and_then(|s| s.as_str())
-                        && !text.is_empty()
-                    {
-                        return Ok(SseAction::Emit(text.to_string()));
+                            && !text.is_empty()
+                        {
+                            return Ok(SseAction::Emit(text.to_string()));
+                        }
+                        Ok(SseAction::Continue)
+                    } else {
+                        // thinking_delta / signature_delta / other active deltas.
+                        Ok(SseAction::Thinking)
                     }
-                    Ok(SseAction::Continue)
+                }
+                "ping" | "message_start" | "content_block_start" | "content_block_stop" => {
+                    Ok(SseAction::Thinking)
                 }
                 "message_delta" => {
                     if let Some(reason) = val
@@ -214,12 +261,14 @@ pub(crate) async fn stream_anthropic(
                         match reason {
                             "max_tokens" => truncated = true,
                             "refusal" => {
-                                return Err("The mind refused to answer this request.".to_string());
+                                return Err(MindError::fatal(
+                                    "The AI chose not to make that change. Try phrasing your wish differently.",
+                                ));
                             }
                             _ => {}
                         }
                     }
-                    Ok(SseAction::Continue)
+                    Ok(SseAction::Thinking)
                 }
                 "message_stop" => {
                     saw_stop = true;
@@ -230,8 +279,10 @@ pub(crate) async fn stream_anthropic(
                         .get("error")
                         .and_then(|e| e.get("message"))
                         .and_then(|m| m.as_str())
-                        .unwrap_or("Stream error from mind.");
-                    Err(format!("The mind reported an error: {msg}"))
+                        .unwrap_or("The AI service ran into an error while answering.");
+                    Err(MindError::fatal(format!(
+                        "The mind reported an error: {msg}"
+                    )))
                 }
                 _ => Ok(SseAction::Continue),
             }
@@ -246,7 +297,9 @@ pub(crate) async fn stream_anthropic(
                 .to_string(),
         ))
     } else if !saw_stop {
-        Err("The mind connection ended before the reply finished.".to_string())
+        Err(MindError::network(
+            "The AI service ended the reply early. Try again.",
+        ))
     } else {
         Ok(StreamOutcome::Complete)
     }
@@ -259,8 +312,8 @@ pub(crate) async fn stream_gemini(
     req: &MindRequest,
     limits: StreamLimits,
     cancel: CancellationToken,
-    tx: mpsc::Sender<String>,
-) -> Result<StreamOutcome, String> {
+    tx: mpsc::Sender<MindEvent>,
+) -> Result<StreamOutcome, MindError> {
     let base = effective_base(&cfg.base_url, GEMINI_DEFAULT_BASE);
     let model = cfg.model.strip_prefix("models/").unwrap_or(&cfg.model);
     let url = if base.ends_with("/v1beta") {
@@ -314,8 +367,10 @@ pub(crate) async fn stream_gemini(
                 let msg = err_obj
                     .get("message")
                     .and_then(|m| m.as_str())
-                    .unwrap_or("The mind returned an error mid-stream.");
-                return Err(format!("The mind reported an error: {msg}"));
+                    .unwrap_or("The AI service returned an error mid-reply.");
+                return Err(MindError::fatal(format!(
+                    "The mind reported an error: {msg}"
+                )));
             }
             if let Some(block) = val
                 .get("promptFeedback")
@@ -324,9 +379,12 @@ pub(crate) async fn stream_gemini(
                 && !block.is_empty()
                 && block != "BLOCK_REASON_UNSPECIFIED"
             {
-                return Err(format!("The mind blocked this prompt ({block})."));
+                return Err(MindError::fatal(format!(
+                    "The AI service blocked that wish ({block}). Try phrasing it differently."
+                )));
             }
             let mut combined = String::new();
+            let mut saw_thought = false;
             if let Some(cand) = val.get("candidates").and_then(|c| c.get(0)) {
                 if let Some(parts) = cand
                     .get("content")
@@ -334,6 +392,10 @@ pub(crate) async fn stream_gemini(
                     .and_then(|p| p.as_array())
                 {
                     for part in parts {
+                        if part.get("thought").and_then(|b| b.as_bool()) == Some(true) {
+                            saw_thought = true;
+                            continue;
+                        }
                         if let Some(t) = part.get("text").and_then(|t| t.as_str()) {
                             combined.push_str(t);
                         }
@@ -347,7 +409,9 @@ pub(crate) async fn stream_gemini(
                     match reason {
                         "MAX_TOKENS" => truncated = true,
                         "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => {
-                            return Err(format!("The mind blocked this reply ({reason})."));
+                            return Err(MindError::fatal(format!(
+                                "The AI service blocked that reply ({reason}). Try phrasing your wish differently."
+                            )));
                         }
                         _ => {}
                     }
@@ -355,6 +419,8 @@ pub(crate) async fn stream_gemini(
             }
             if !combined.is_empty() {
                 Ok(SseAction::Emit(combined))
+            } else if saw_thought {
+                Ok(SseAction::Thinking)
             } else {
                 Ok(SseAction::Continue)
             }
@@ -369,7 +435,9 @@ pub(crate) async fn stream_gemini(
                 .to_string(),
         ))
     } else if !saw_finish {
-        Err("The mind connection ended before the reply finished.".to_string())
+        Err(MindError::network(
+            "The AI service ended the reply early. Try again.",
+        ))
     } else {
         Ok(StreamOutcome::Complete)
     }

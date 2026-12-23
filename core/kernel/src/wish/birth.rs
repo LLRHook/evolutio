@@ -125,9 +125,10 @@ pub(super) async fn birth_candidate(
             litter: litter_tag,
         };
         if let Err(e) = store.append_life(born_life) {
+            tracing::error!("Failed recording life: {e}");
             state.emit(
                 "failed",
-                serde_json::json!({"wish": wish.id, "reason": format!("Failed recording life: {e}")}),
+                serde_json::json!({"wish": wish.id, "reason": "Could not save the new version to disk. Check that you have free disk space."}),
             );
             return;
         }
@@ -142,12 +143,13 @@ pub(super) async fn birth_candidate(
             });
         }
         if let Err(e) = store.set_current_life(&new_life_id, true) {
+            tracing::error!("Failed activating life: {e}");
             if winner.touches_frame {
                 store.clear_pending_watchdog();
             }
             state.emit(
                 "failed",
-                serde_json::json!({"wish": wish.id, "reason": format!("Failed activating life: {e}")}),
+                serde_json::json!({"wish": wish.id, "reason": "Could not switch to the new version on disk. Check that you have free disk space."}),
             );
             return;
         }

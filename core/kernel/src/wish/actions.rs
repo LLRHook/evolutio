@@ -10,7 +10,7 @@ use crate::paths::{
 };
 use crate::store::{Fate, atomic_write};
 
-const MAX_READ_BYTES: usize = 64 * 1024;
+const MAX_READ_BYTES: usize = 24 * 1024;
 const MAX_FIND_HITS: usize = 50;
 
 pub(crate) fn build_prompts(
@@ -19,6 +19,7 @@ pub(crate) fn build_prompts(
     wish_text: &str,
     variant_note: Option<&str>,
 ) -> (String, String) {
+    // Unchanging instructions first so providers can reuse the prompt prefix across rounds and wishes.
     let mut system = String::new();
     for name in ["self.md", "craft.md", "protocol.md", "world.md"] {
         let p = candidate_dir.join("mind").join(name);
@@ -33,24 +34,32 @@ pub(crate) fn build_prompts(
         system.push_str("You evolve the Evolutio game using the line-oriented tag protocol.");
     }
 
+    // Order user prompt from most stable to most specific so prefix caching hits cleanly.
     let mut user = String::new();
-    if let Ok(player_mem) = fs::read_to_string(candidate_dir.join("memory/player.md")) {
-        let trimmed = player_mem.trim();
-        if !trimmed.is_empty() {
-            user.push_str("## Player memory\n");
-            user.push_str(trimmed);
-            user.push_str("\n\n");
-        }
-    }
 
     let files = list_files_sorted(candidate_dir, "");
-    user.push_str("## Genome files\n");
-    for f in files.iter().take(120) {
-        if !f.starts_with("core/") {
-            user.push_str("- ");
-            user.push_str(f);
-            user.push('\n');
+    let mut has_core = false;
+    user.push_str(
+        "## Genome files (read only the files relevant to the wish; use <find> or <read path=\"...\" lines=\"1-120\"/> for larger files)\n",
+    );
+    let mut listed = 0usize;
+    for f in &files {
+        if f.starts_with("core/") {
+            has_core = true;
+            continue;
         }
+        if listed >= 120 {
+            break;
+        }
+        listed += 1;
+        user.push_str("- ");
+        user.push_str(&describe_genome_file(candidate_dir, f));
+        user.push('\n');
+    }
+    if has_core {
+        user.push_str(
+            "- core/ (Rust simulation and kernel — use <list path=\"core\"/> only when changing the engine or core)\n",
+        );
     }
     user.push('\n');
 
@@ -59,6 +68,15 @@ pub(crate) fn build_prompts(
         user.push_str("## Current game/laws.json\n```json\n");
         user.push_str(&laws_trim);
         user.push_str("\n```\n\n");
+    }
+
+    if let Ok(player_mem) = fs::read_to_string(candidate_dir.join("memory/player.md")) {
+        let trimmed = player_mem.trim();
+        if !trimmed.is_empty() {
+            user.push_str("## Player memory\n");
+            user.push_str(trimmed);
+            user.push_str("\n\n");
+        }
     }
 
     let recent_lives: Vec<String> = {
@@ -92,6 +110,135 @@ pub(crate) fn build_prompts(
     user.push('\n');
 
     (system, user)
+}
+
+/// Produces a compact, one-line summary for a file in the genome map:
+/// `path (N lines) — <one-line description from header comment>` or `path (binary, X KB)`.
+pub(crate) fn describe_genome_file(root: &Path, rel: &str) -> String {
+    let Ok(full) = resolve_under_root_no_symlinks(root, rel) else {
+        return rel.to_string();
+    };
+    let Ok(bytes) = fs::read(&full) else {
+        return rel.to_string();
+    };
+
+    if is_binary_asset(rel, &bytes) {
+        let kb = bytes.len().div_ceil(1024);
+        return format!("{rel} (binary, {kb} KB)");
+    }
+
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        let kb = bytes.len().div_ceil(1024);
+        return format!("{rel} (binary, {kb} KB)");
+    };
+
+    let line_count = text.lines().count();
+    let summary = extract_one_line_summary(rel, text);
+    if summary.is_empty() {
+        format!("{rel} ({line_count} lines)")
+    } else {
+        format!("{rel} ({line_count} lines) — {summary}")
+    }
+}
+
+fn is_binary_asset(rel: &str, bytes: &[u8]) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    if lower.ends_with(".wasm")
+        || lower.ends_with(".woff2")
+        || lower.ends_with(".woff")
+        || lower.ends_with(".png")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".ico")
+        || lower.ends_with(".ttf")
+        || lower.ends_with(".otf")
+    {
+        return true;
+    }
+    bytes.iter().take(512).any(|&b| b == 0)
+}
+
+fn extract_one_line_summary(rel: &str, text: &str) -> String {
+    let lower = rel.to_ascii_lowercase();
+    if lower.ends_with(".html") || lower.ends_with(".htm") {
+        for line in text.lines().take(20) {
+            let t = line.trim();
+            if let Some(inner) = t
+                .strip_prefix("<!--")
+                .and_then(|s| s.strip_suffix("-->"))
+                .map(str::trim)
+                && !inner.is_empty()
+            {
+                return truncate_summary(inner);
+            }
+            if let Some(start) = t.find("<title>")
+                && let Some(end) = t[start + 7..].find("</title>")
+            {
+                let title = t[start + 7..start + 7 + end].trim();
+                if !title.is_empty() {
+                    return truncate_summary(&format!("HTML page: {title}"));
+                }
+            }
+        }
+        return String::new();
+    }
+
+    if lower.ends_with(".json") {
+        if rel == "game/laws.json" {
+            return "Simulation laws and Rheinberg filter pairs (already shown below)".to_string();
+        }
+        return "JSON data".to_string();
+    }
+
+    if lower.ends_with(".md") {
+        for line in text.lines().take(10) {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let cleaned = t.trim_start_matches('#').trim();
+            if !cleaned.is_empty() {
+                return truncate_summary(cleaned);
+            }
+        }
+        return String::new();
+    }
+
+    // JS / CSS / Rust: look at leading comment line.
+    for line in text.lines().take(6) {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("//") {
+            let cleaned = rest.trim_start_matches(['/', '!', ' ']).trim();
+            if !cleaned.is_empty() {
+                return truncate_summary(cleaned);
+            }
+        } else if let Some(rest) = t.strip_prefix("/*") {
+            let cleaned = rest
+                .trim_end_matches("*/")
+                .trim_start_matches(['*', ' '])
+                .trim();
+            if !cleaned.is_empty() {
+                return truncate_summary(cleaned);
+            }
+        } else {
+            break;
+        }
+    }
+    String::new()
+}
+
+fn truncate_summary(s: &str) -> String {
+    let single: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.chars().count() > 130 {
+        let head: String = single.chars().take(127).collect();
+        format!("{head}...")
+    } else {
+        single
+    }
 }
 
 fn list_files_sorted(root: &Path, subpath: &str) -> Vec<String> {
@@ -145,8 +292,12 @@ pub(crate) fn exec_list(root: &Path, path: &str) -> (String, bool) {
     if files.is_empty() {
         (format!("<list path=\"{norm}\"> (empty)"), true)
     } else {
+        let lines: Vec<String> = files
+            .iter()
+            .map(|f| describe_genome_file(root, f))
+            .collect();
         (
-            format!("<list path=\"{norm}\">\n{}", files.join("\n")),
+            format!("<list path=\"{norm}\">\n{}", lines.join("\n")),
             true,
         )
     }
@@ -174,22 +325,33 @@ pub(crate) fn exec_read(root: &Path, path: &str, lines: Option<(usize, usize)>) 
         let e = end.min(total);
         let slice = &all_lines[s..e];
         let mut out = String::new();
+        let mut last_line = s;
+        let mut truncated = false;
         for (idx, line) in slice.iter().enumerate() {
-            if out.len() + line.len() > MAX_READ_BYTES {
-                out.push_str("\n... (truncated at size limit; request a smaller line range)");
+            if out.len() + line.len() > MAX_READ_BYTES && idx > 0 {
+                truncated = true;
                 break;
             }
-            out.push_str(&format!("{}: {line}\n", s + idx + 1));
+            last_line = s + idx + 1;
+            out.push_str(&format!("{last_line}: {line}\n"));
+        }
+        if truncated {
+            out.push_str(&format!(
+                "... (truncated at size limit; use <read path=\"{norm}\" lines=\"{}-{e}\"/> for the rest)",
+                last_line + 1
+            ));
         }
         (
-            format!("<read path=\"{norm}\" lines=\"{start}-{e}\" total_lines=\"{total}\">\n{out}"),
+            format!(
+                "<read path=\"{norm}\" lines=\"{start}-{last_line}\" total_lines=\"{total}\">\n{out}"
+            ),
             true,
         )
     } else if text.len() > MAX_READ_BYTES {
         let mut out = String::new();
         let mut shown = 0usize;
         for (idx, line) in all_lines.iter().enumerate() {
-            if out.len() + line.len() > MAX_READ_BYTES {
+            if out.len() + line.len() > MAX_READ_BYTES && idx > 0 {
                 break;
             }
             out.push_str(&format!("{}: {line}\n", idx + 1));
@@ -197,7 +359,7 @@ pub(crate) fn exec_read(root: &Path, path: &str, lines: Option<(usize, usize)>) 
         }
         (
             format!(
-                "<read path=\"{norm}\" lines=\"1-{shown}\" total_lines=\"{total}\" truncated=\"true\">\n{out}Use <read path=\"{norm}\" lines=\"{}-...\"/> for more.",
+                "<read path=\"{norm}\" lines=\"1-{shown}\" total_lines=\"{total}\" truncated=\"true\">\n{out}Use <read path=\"{norm}\" lines=\"{}-{total}\"/> or <find text=\"...\" path=\"{norm}\"/> for more.",
                 shown + 1
             ),
             true,
