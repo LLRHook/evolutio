@@ -208,9 +208,19 @@ try {
   console.log("PASS 4/5 coil asking state answered and wish born");
 
   // 4. Failed state + stirring + waiting-hidden + limit state!
-  // Trigger stirring via evo.suggest
+  // Wait for the newly born game iframe to settle and send evo:suggest from the active game (S7).
+  await waitFor(
+    "coil resting after ask-then-done birth",
+    async () => (await play.eval(`window.__evolutioFrame.coilState`)) === "resting",
+    10000,
+  );
   await play.eval(`(() => {
-    window.postMessage({ type: "evo:suggest", wishes: ["Let the hunters see in the dark", "Give prey camouflage"] }, location.origin);
+    const gw = document.getElementById("game-frame").contentWindow;
+    window.dispatchEvent(new MessageEvent("message", {
+      origin: location.origin,
+      source: gw,
+      data: { type: "evo:suggest", wishes: ["Let the hunters see in the dark", "Give prey camouflage"] },
+    }));
   })()`);
   await waitFor("coil stirring state", async () => (await play.eval(`window.__evolutioFrame.coilState`)) === "stirring");
   await play.eval(`document.getElementById("action-dismiss").click()`);
