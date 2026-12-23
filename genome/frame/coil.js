@@ -124,6 +124,11 @@ export class CoilView {
     }, 1000);
   }
 
+  // The player is typing, answering or deciding here, so the game must not take keys or run on.
+  get isModal() {
+    return this.state === "open" || this.state === "asking" || this.state === "save-held";
+  }
+
   setState(nextState, data = {}) {
     this.state = nextState;
     if (data.sayText !== undefined) this.sayText = data.sayText;
@@ -137,9 +142,8 @@ export class CoilView {
     this.render();
     clearInterval(this.foldTimer);
     if (nextState === "stirring") this._foldWhenIgnored(data.foldAfterSeconds || 25);
-    const isModal = nextState === "open" || nextState === "asking" || nextState === "save-held";
     const isBusy = nextState !== "resting" && nextState !== "blank";
-    this.handlers.onCoilActiveChange?.(isModal, isBusy);
+    this.handlers.onCoilActiveChange?.(this.isModal, isBusy);
 
     if (nextState === "working" && this.sayText) this.announce(this.sayText);
     if (nextState === "asking" && this.questionText) this.announce(this.questionText);

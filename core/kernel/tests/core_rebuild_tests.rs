@@ -1677,13 +1677,24 @@ fn launcher_never_goes_round_forever_and_closing_never_waits_forever() {
     let tmp = setup("#!/bin/sh\necho run >> \"$EV_RUNS\"\nexit 75\n");
     assert_eq!(runs_until_builtin_opens(&tmp), (true, 2));
 
-    // A core that crashes while nothing can be saved in `cores/`, as on a full disk.
+    // The same, but it says `ready` first, so its window would open and close again and again.
+    let tmp = setup(
+        "#!/bin/sh\necho run >> \"$EV_RUNS\"\necho ready > \"$EVOLUTIO_CORE_STATUS_FILE\"\nsleep 0.2\nexit 75\n",
+    );
+    assert_eq!(runs_until_builtin_opens(&tmp), (true, 2));
+
+    // While nothing can be saved in `cores/`, as on a full disk, the built-in core opens at once.
     let tmp = setup("#!/bin/sh\necho run >> \"$EV_RUNS\"\nexit 1\n");
     let cores = tmp.path().join("cores");
     fs::set_permissions(&cores, fs::Permissions::from_mode(0o555)).unwrap();
     let res = runs_until_builtin_opens(&tmp);
     fs::set_permissions(&cores, fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(res, (true, 1));
+    assert_eq!(res, (true, 0));
+    assert_eq!(
+        load_core_state(tmp.path()).active.as_deref(),
+        Some("core-bad"),
+        "the player's core comes back once there is space"
+    );
 
     // A background task that never ends does not hold up closing; one that ends is waited for.
     let t0 = Instant::now();
@@ -1692,4 +1703,116 @@ fn launcher_never_goes_round_forever_and_closing_never_waits_forever() {
     assert!(t0.elapsed() < Duration::from_secs(30));
     let quick = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(100)));
     assert!(join_within(quick, Duration::from_secs(30)));
+}
+
+/// `closed` counts only from a core that is really gone, also when the launcher was not there to
+/// hear it, and two copies opened at once never judge the same core.
+#[cfg(unix)]
+#[test]
+fn closed_means_gone_and_two_copies_never_judge_one_core() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = env!("CARGO_BIN_EXE_evolutio");
+    let setup = |script: Option<&str>, failures: u32| {
+        let tmp = TempDir::new().unwrap();
+        let p = core_binary_path(tmp.path(), "core-a");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        match script {
+            Some(s) => fs::write(&p, format!("#!/bin/sh\n{s}\n")).unwrap(),
+            None => drop(fs::copy(bin, &p).unwrap()),
+        }
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        let state = CoreState {
+            active: Some("core-a".into()),
+            failures,
+            ..CoreState::default()
+        };
+        save_core_state(tmp.path(), &state).unwrap();
+        tmp
+    };
+    let start = |tmp: &TempDir| {
+        Command::new(bin)
+            .args(["serve", "--data", tmp.path().to_str().unwrap()])
+            .env_remove("EVOLUTIO_CORE_CHILD")
+            .env("EVOLUTIO_NO_KEYCHAIN", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let ends_within = |child: &mut std::process::Child, secs: u64| {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        false
+    };
+    let judged = |tmp: &TempDir| {
+        let s = load_core_state(tmp.path());
+        (s.active.is_some(), s.failures)
+    };
+    let say_closed = "printf 'ready\\nclosed\\n' > \"$EVOLUTIO_CORE_STATUS_FILE\"";
+
+    // It says `closed` but stays: the launcher ends it, and the start counts as unfinished.
+    let stays = setup(Some(&format!("{say_closed}\nexec sleep 100")), 0);
+    let mut stays_child = start(&stays);
+    // It says `closed` and is then killed, as a frozen window would be.
+    let killed = setup(Some(&format!("{say_closed}\nkill -9 $$")), 0);
+    assert!(ends_within(&mut start(&killed), 30));
+    assert_eq!(judged(&killed), (true, 1));
+    // It ends by itself: a clean end.
+    let clean = setup(Some(&format!("{say_closed}\nexit 0")), 1);
+    assert!(ends_within(&mut start(&clean), 30));
+    assert_eq!(judged(&clean), (true, 0));
+
+    // The launcher was ended at log-out before it could read `closed`; the next start reads it.
+    let crash = "echo ready > \"$EVOLUTIO_CORE_STATUS_FILE\"\nsleep 0.1\nexit 1";
+    let after_logout = setup(Some(crash), 1);
+    let last_word = after_logout.path().join("cores/.status");
+    fs::write(&last_word, "ready\nclosed\n").unwrap();
+    assert!(ends_within(&mut start(&after_logout), 30));
+    assert_eq!(judged(&after_logout), (true, 1));
+    assert!(!last_word.exists());
+    // Without that word, this was the second unfinished start.
+    let after_crash = setup(Some(crash), 1);
+    fs::write(after_crash.path().join("cores/.status"), "ready\n").unwrap();
+    assert!(ends_within(&mut start(&after_crash), 30));
+    assert_eq!(judged(&after_crash), (false, 0));
+
+    // Two copies of a good core opened at the same moment, after one unfinished start.
+    for _ in 0..4 {
+        let tmp = setup(None, 1);
+        let mut copies = [start(&tmp), start(&tmp)];
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let left = loop {
+            let open = copies
+                .iter_mut()
+                .filter_map(|c| c.try_wait().unwrap().is_none().then_some(()))
+                .count();
+            if open < 2 || Instant::now() > deadline {
+                break open;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(
+            left, 1,
+            "one copy opens and the other says it is already open"
+        );
+        assert!(judged(&tmp).0, "a good core must not be switched off");
+        for c in &mut copies {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    assert!(
+        ends_within(&mut stays_child, 40),
+        "a core that never ends must not keep the world folder locked"
+    );
+    assert_eq!(judged(&stays), (true, 1));
 }

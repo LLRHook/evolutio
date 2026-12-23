@@ -22,7 +22,7 @@ for await (const chunk of evo.ask(prompt, { system })) { /* streamed text from t
 evo.suggest(["Wish one", "Wish two"]);     // invite the player with wishes that fit what just happened
 evo.filter({ field: "#5B1033", specimen: "#B9F3DA" }); // tell the frame which Rheinberg colours to wear
 evo.frameSpace.bottom;                     // live px reserved at bottom by coil/suggestions (CSS `--evo-frame-bottom`)
-evo.away;                                  // true while the player types a wish or looks at earlier versions and cannot play
+evo.away;                                  // true while the player types a wish, answers, looks at earlier versions or chooses between three, and cannot play
 evo.trial;                                 // true inside off-screen trials and litter previews
 ```
 

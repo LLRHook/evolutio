@@ -53,8 +53,9 @@ export class WishFlow {
     evo.on("litter", (ev) => {
       this.trials.clear();
       if (ev && ev.wish) this.activeWishId = ev.wish;
-      this.coil.setState("resting");
+      // Open first: the resting coil then knows the player is away from the game.
       this.litter.open(this.activeWishId, (ev && ev.candidates) || []);
+      this.coil.setState("resting");
     });
 
     evo.on("born", (ev) => {

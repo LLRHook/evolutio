@@ -38,7 +38,7 @@ Workspace root `Cargo.toml` is at the repo root. Pure Rust dependencies are pref
 - The native window keeps no browser storage between runs (evo.save is the only persistence), sends all traffic that is not loopback to a proxy that refuses it where the platform allows, and refuses navigation to anything except these two origins. Outside links open only through an authenticated keeper API call, from a fixed list of addresses built into the kernel or typed by the player on that page.
 - In the window, `POST /api/keeper {page}` makes the *kernel* navigate the window to the keeper, and the keeper's Done button returns to the game. In `serve` mode it answers `{opened:false}` and the frame tells the player to use the link in the terminal. `serve` is for development and says so: a browser tab cannot be stopped from leaving the page.
 - The recovery shortcut is handled by the native window, not by page script, and works while a page is stuck.
-- **A stuck page.** The game, the frame and a trial share a thread. If heartbeats stop, the kernel destroys the webview and makes a new one on the last good version. In `serve` it can only say so in the terminal.
+- **A stuck page.** The game, the frame and a trial share a thread. If six heartbeats in a row are missing (counted, never read off a clock, so waking the computer costs nothing), the kernel destroys the webview and makes a new one on the last good version. In `serve` it can only say so in the terminal.
 
 ## Store
 
@@ -151,7 +151,9 @@ All JSON under `/api/`, events on `GET /api/events` (server-sent).
 
 ```
 GET  /api/status                 {version, life, mind:{name}|null, wish|null, limits, mode}. wish includes its phase, any
-                                 pending question and any litter waiting, so a reloaded frame can carry on
+                                 pending question and any litter waiting, so a reloaded frame can carry on.
+                                 coreFallbackNotice is a sentence to show once after a switch to another core, or null
+POST /api/core-fallback-ack      the frame has shown coreFallbackNotice, so it can be forgotten
 POST /api/wish                   {text, litter}           -> {wish}
 POST /api/wish/stop              {wish}
 POST /api/wish/answer            {wish, text}
@@ -183,6 +185,8 @@ evo.keep(name, value)        evo.kept(name)             evo.cannotOpen(reason)
 evo.ask(prompt, {system})     // async iterator of text, for games that want to talk to the mind
 evo.suggest([wishes])         // the game offers wishes. The coil stirs
 evo.filter({field, specimen}) // tells the frame which colours to wear
+evo.away                      // true while the player types a wish, answers, looks at earlier versions or chooses
+                              // between three dishes; evo.on("away", ({away}) => ...) tells when it changes
 evo.trial                     // true when this copy is being tried out
 ```
 
@@ -208,7 +212,7 @@ Snapshots carry a version and stay readable by later engines. Rules in `game/rul
 
 ## Rebuilding the core
 
-The built-in binary is its own launcher. Before starting a rebuilt core it writes an unfinished-start count atomically to `cores/state.json` (always reloading fresh so a player's core change made while the child ran is never overwritten). The child reports progress through a single status file (`ready` on the first window page heartbeat, `healthy` after 5 minutes of continuous page-heartbeat and window-event-loop responsiveness, `closed` on normal window close, Keeper relaunch, or caught `SIGTERM`/`SIGINT`). Only `healthy` or `closed` clears the unfinished-start count; an "already open" exit (`76`) undoes the count for that start and lets the launcher show the message. At two unfinished starts in a row — or immediately if the rebuilt core crashes or does not report `ready` within 20 seconds — the launcher switches back to the previous working core (or built-in), keeps the reverted core available for one-click restore in Keeper -> Core, and shows a one-time plain notice in the game frame (cleared from disk only after the page confirms display). A rebuild:
+The built-in binary is its own launcher. Before starting a rebuilt core it writes an unfinished-start count atomically to `cores/state.json` (always reloading fresh so a player's core change made while the child ran is never overwritten). The child reports progress through a single status file (`ready` on the first window page heartbeat, `healthy` after 5 minutes of continuous page-heartbeat and window-event-loop responsiveness, `closed` once the window loop itself is closing, also after `SIGTERM`/`SIGINT`, so a frozen window never says it). Only `healthy`, or `closed` followed by the core ending by itself with exit code 0, clears the unfinished-start count. A core that is still there 10 seconds after `closed` is ended and stays counted; so does one that asks to be restarted (`75`) without a change of core. When the launcher was ended first, as at log-out, the next start reads the last word left in the status file. One launcher holds `cores/.launcher.lock` for as long as it looks after a core, so two copies never judge the same one, and if the count cannot be saved (a full or read-only disk) the built-in core opens at once and says why. An "already open" exit (`76`) undoes the count for that start and lets the launcher show the message. At two unfinished starts in a row — or immediately if the rebuilt core crashes or does not report `ready` within 20 seconds — the launcher switches back to the previous working core (or built-in), keeps the reverted core available for one-click restore in Keeper -> Core, and shows a one-time plain notice in the game frame (cleared from disk only after the page confirms display). A rebuild:
 
 1. asks in the keeper, showing every difference from the shipped or last-approved core in plain words and warning on every request that Rust compilation runs native code;
 2. finds cargo, or offers to download a private toolchain into the data folder;

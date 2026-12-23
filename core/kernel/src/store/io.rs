@@ -18,8 +18,8 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .ok_or_else(|| format!("path has no parent: {}", path.display()))?;
     fs::create_dir_all(parent).map_err(|e| format!("create parent dir: {e}"))?;
 
-    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", random_hex(6)));
+    // Not named after the file: a long name plus this ending would be too long for the disk.
+    let tmp_path = parent.join(format!(".evolutio.tmp.{}", random_hex(6)));
 
     let write_res: Result<(), String> = (|| {
         let mut f = File::create(&tmp_path)

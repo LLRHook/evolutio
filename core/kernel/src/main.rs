@@ -18,6 +18,7 @@ use evolutio::embed::embedded_initial_tree;
 use evolutio::paths::normalize_genome_path;
 use evolutio::protocol::{ProtocolEvent, ProtocolParser};
 use evolutio::store::{Store, check_data_dir_compatibility, now_epoch_ms};
+use evolutio::watch::{HealthyWatch, StuckPageWatch};
 use evolutio::window::{NativeBootInfo, run_native_window, show_startup_error};
 use evolutio::wish::request_save_before_transition;
 use evolutio::{RunMode, ServeWindowController, ServerConfig, start_servers};
@@ -415,7 +416,7 @@ fn spawn_window_healthy_monitor(
     tokio::spawn(async move {
         let target = healthy_duration();
         let tick = (target / 4).clamp(Duration::from_millis(250), Duration::from_secs(2));
-        let mut streak_start: Option<std::time::Instant> = None;
+        let mut watch = HealthyWatch::default();
 
         loop {
             tokio::select! {
@@ -428,14 +429,9 @@ fn spawn_window_healthy_monitor(
                         .await
                         .unwrap_or(false);
 
-                    if page_ok && loop_ok {
-                        let start = *streak_start.get_or_insert_with(std::time::Instant::now);
-                        if start.elapsed() >= target {
-                            signal_core_healthy();
-                            break;
-                        }
-                    } else {
-                        streak_start = None;
+                    if watch.tick(page_ok, loop_ok, std::time::Instant::now(), target) {
+                        signal_core_healthy();
+                        break;
                     }
                 }
             }
@@ -449,6 +445,7 @@ fn spawn_window_signal_watcher(
 ) {
     // Only a launched child core needs a SIGTERM handler (to mark `closed`); keeping default
     // SIGTERM in the built-in process ensures `run_launcher_loop` still responds to SIGTERM.
+    // The window loop says `closed` when it gets there: a frozen window never does, and counts.
     #[cfg(unix)]
     if std::env::var_os("EVOLUTIO_CORE_STATUS_FILE").is_some() {
         tokio::spawn(async move {
@@ -457,7 +454,6 @@ fn spawn_window_signal_watcher(
             tokio::select! {
                 _ = shutdown.cancelled() => {}
                 _ = tokio::signal::ctrl_c() => {
-                    signal_core_closed();
                     shutdown.cancel();
                     state.window_control.exit_for_relaunch();
                 }
@@ -468,7 +464,6 @@ fn spawn_window_signal_watcher(
                         std::future::pending::<()>().await;
                     }
                 } => {
-                    signal_core_closed();
                     shutdown.cancel();
                     state.window_control.exit_for_relaunch();
                 }
@@ -490,25 +485,18 @@ fn spawn_stuck_page_monitor(
     shutdown: tokio_util::sync::CancellationToken,
 ) {
     tokio::spawn(async move {
-        let mut last_recreate_ms = 0u64;
+        let mut watch = StuckPageWatch::default();
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                _ = tokio::time::sleep(StuckPageWatch::TICK) => {
                     if state.trial_waiting_hidden.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let sse_connected = state.sse_clients.load(Ordering::Relaxed) > 0;
+                    // Only a page that is still connected can be stuck (so we're not on keeper).
+                    let connected = state.sse_clients.load(Ordering::Relaxed) > 0;
                     let last_alive = state.frame_health.lock().unwrap().last_alive_ms;
-                    let now = now_epoch_ms();
-                    // Only treat as stuck when play SSE is still open (so we're not on keeper)
-                    // AND heartbeats were seen before AND have now stopped for >12 seconds.
-                    if sse_connected
-                        && last_alive > 0
-                        && now.saturating_sub(last_alive) > 12_000
-                        && now.saturating_sub(last_recreate_ms) > 15_000
-                    {
-                        last_recreate_ms = now;
+                    if watch.tick(connected, last_alive) {
                         tracing::warn!("Play page stopped sending heartbeats; recreating webview.");
                         state.window_control.recreate_play_url(state.play_auth_url());
                     }

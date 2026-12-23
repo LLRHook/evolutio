@@ -1,3 +1,4 @@
+use std::fs;
 use std::io::Write;
 
 use evolutio::embed::embedded_initial_tree;
@@ -437,6 +438,21 @@ fn seed_validation_refuses_conflicts_case_collisions_long_names_duplicates_and_e
             ],
         ),
         (
+            "capital sharp s ẞ/ss",
+            vec![
+                ("genome/game/ẞ.js", b"1".as_slice()),
+                ("genome/game/ss.js", b"2".as_slice()),
+            ],
+        ),
+        (
+            "Windows device name with a raised digit",
+            vec![("genome/game/COM¹.js", b"1".as_slice())],
+        ),
+        (
+            "Windows console name",
+            vec![("genome/game/conin$.js", b"1".as_slice())],
+        ),
+        (
             "folder case collision Rules/rules",
             vec![
                 ("genome/game/Rules/a.js", b"1".as_slice()),
@@ -600,5 +616,39 @@ fn seed_validation_refuses_conflicts_case_collisions_long_names_duplicates_and_e
             own_html,
             "failed seed grow must restore player's genome/ files immediately"
         );
+    }
+}
+
+/// Names that are allowed must also reach the disk: the longest ones, a folder where the version
+/// before had a file, and a file where it had a folder. Then the way back.
+#[test]
+fn allowed_names_reach_the_disk_and_the_earlier_version_returns() {
+    let longest = format!("genome/game/{}.js", "a".repeat(237));
+    let entry = |p: &'static str| (p, tar::EntryType::Regular, b"x".as_slice(), None);
+    for (what, path) in [
+        ("240-byte name", longest.as_str()),
+        (
+            "a folder named like a shipped file",
+            "genome/game/main.js/x.js",
+        ),
+        ("a file named like a shipped folder", "genome/game/rules"),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let mut store = Store::open(tmp.path().to_path_buf()).unwrap();
+        let before = store.current_life_id().to_string();
+        let gz = build_raw_tar_gz(&[
+            entry("genome/game/index.html"),
+            (path, tar::EntryType::Regular, b"new", None),
+        ]);
+        let parsed = parse_untrusted_seed(&gz).unwrap();
+        grow_seed_into_store(&mut store, parsed, false).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(fs::read(tmp.path().join(path)).unwrap(), b"new", "{what}");
+
+        store.set_current_life(&before, true).unwrap();
+        let shipped = embedded_initial_tree().unwrap();
+        for (rel, bytes) in shipped.iter().filter(|(rel, _)| rel.starts_with("game/")) {
+            let on_disk = fs::read(tmp.path().join("genome").join(rel)).unwrap();
+            assert!(on_disk == *bytes, "{what}: {rel} must be back");
+        }
     }
 }

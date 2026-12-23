@@ -29,6 +29,18 @@ impl Store {
         for (rel, sha) in tree {
             let dest = resolve_under_root_no_symlinks(target_dir, rel)
                 .map_err(|e| format!("path error for {rel}: {e}"))?;
+            // The version shown until now may have a file where this one has a folder, or the reverse.
+            if dest.is_dir() {
+                fs::remove_dir_all(&dest).map_err(|e| format!("replace folder: {e}"))?;
+            }
+            for above in dest.ancestors().skip(1) {
+                if above == target_dir {
+                    break;
+                }
+                if above.is_file() {
+                    fs::remove_file(above).map_err(|e| format!("replace file: {e}"))?;
+                }
+            }
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).map_err(|e| format!("create parent dir: {e}"))?;
             }

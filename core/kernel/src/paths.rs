@@ -4,7 +4,8 @@ use percent_encoding::percent_decode_str;
 
 const WINDOWS_RESERVED: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "COM9", "COM¹", "COM²", "COM³", "CONIN$", "CONOUT$", "LPT¹", "LPT²", "LPT³", "LPT1", "LPT2",
+    "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,7 +195,12 @@ pub fn resolve_under_root_no_symlinks(
                     return Err(PathError::Symlink);
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // Nothing there, or a file where this path has a folder: no link to follow either way.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
             Err(_) => return Err(PathError::InvalidChars),
         }
     }

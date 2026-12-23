@@ -12,6 +12,7 @@ pub mod security;
 pub mod seeds;
 pub mod store;
 pub mod vendor;
+pub mod watch;
 pub mod watcher;
 pub mod window;
 pub mod wish;

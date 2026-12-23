@@ -28,6 +28,9 @@ pub const DEFAULT_ALIVE_TIMEOUT_SECS: u64 = 20;
 /// Default seconds of continuous page-heartbeat + window-loop health before a rebuilt core
 /// marks itself `healthy` and clears its unfinished-start count (5 minutes; adjustable for tests).
 pub const DEFAULT_HEALTHY_SECS: u64 = 300;
+/// How long a core may take to end after it said `closed`. Closing a good core takes at most about
+/// 6 seconds, even with a stuck background task.
+const CLOSING_LIMIT: Duration = Duration::from_secs(10);
 const MAX_COMPILER_DIAG_BYTES: usize = 8 * 1024;
 const RUST_TOOLCHAIN_VERSION: &str = "1.100.1";
 const RUSTUP_VERSION: &str = "1.29.4";
@@ -566,11 +569,16 @@ pub fn activate_existing_core(data_dir: &Path, core_id: &str) -> Result<CoreStat
 /// Reads any pending one-time fallback notice WITHOUT clearing it from disk.
 /// Cleared only by `clear_fallback_notice` after the game frame confirms it was shown (D4).
 pub fn peek_fallback_notice(data_dir: &Path) -> Option<String> {
-    load_core_state(data_dir).fallback_notice
+    let unsaved = UNSAVED_NOTICE.lock().unwrap().clone();
+    unsaved.or_else(|| load_core_state(data_dir).fallback_notice)
 }
+
+/// The same notice when it could not be saved because the disk refuses writes.
+static UNSAVED_NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Clears `fallback_notice` from `cores/state.json` after the game frame confirms display (D4).
 pub fn clear_fallback_notice(data_dir: &Path) -> Result<(), String> {
+    *UNSAVED_NOTICE.lock().unwrap() = None;
     with_core_state_lock(data_dir, || {
         let mut cur = load_core_state(data_dir);
         if cur.fallback_notice.take().is_some() {
@@ -704,6 +712,10 @@ fn read_core_status(path: &Path) -> CoreStatusProgress {
 /// Cleans up leftover `toolchain.staging-*` folders inside our locked `data_dir` and stale
 /// `evolutio-cmd-*` folders in the system temp directory that are not in use by any running copy.
 pub fn cleanup_stale_startup_dirs(data_dir: &Path) {
+    // Left behind when Evolutio was closed during a rebuild.
+    if let Ok(_no_build_running) = build_staging_mutex().try_lock() {
+        let _ = fs::remove_dir_all(cores_dir(data_dir).join("staging"));
+    }
     if let Ok(rd) = fs::read_dir(data_dir) {
         for entry in rd.flatten() {
             let name = entry.file_name();
@@ -843,6 +855,10 @@ pub fn run_launcher_if_needed(data_dir: &Path, raw_args: &[String]) -> Option<i3
     run_launcher_loop(data_dir, raw_args)
 }
 
+/// How often (every 50 ms) a start looks again before it says "already open": a little longer than
+/// a core takes to notice that its launcher is gone.
+const LOCK_ATTEMPTS: u32 = 24;
+
 /// Non-blocking check (with a brief grace window for a copy that is mid-exit) whether another
 /// Evolutio process already holds `<data_dir>/.lock`. Called by the launcher before touching
 /// `cores/state.json` so opening a second copy never counts as an unfinished start or reverts
@@ -852,7 +868,7 @@ fn is_data_dir_already_open(data_dir: &Path) -> bool {
     if !lock_path.exists() {
         return false;
     }
-    for attempt in 0..12 {
+    for attempt in 0..LOCK_ATTEMPTS {
         match fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -864,7 +880,7 @@ fn is_data_dir_already_open(data_dir: &Path) -> bool {
                     return false;
                 }
                 Err(_) => {
-                    if attempt == 11 {
+                    if attempt + 1 == LOCK_ATTEMPTS {
                         return true;
                     }
                     std::thread::sleep(Duration::from_millis(50));
@@ -874,6 +890,32 @@ fn is_data_dir_already_open(data_dir: &Path) -> bool {
         }
     }
     true
+}
+
+/// Held by a launcher for as long as it looks after a rebuilt core, so two copies opened at the
+/// same moment never both count a start or judge the same core. `Err` means another launcher has
+/// it; `Ok(None)` means the lock file cannot be used here (a read-only disk, for instance).
+fn hold_launcher_lock(cores: &Path) -> Result<Option<fs::File>, ()> {
+    let Ok(file) = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(cores.join(".launcher.lock"))
+    else {
+        return Ok(None);
+    };
+    for attempt in 0..LOCK_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(_)) => return Ok(None),
+        }
+    }
+    Err(())
 }
 
 /// Runs the supervisor loop after a rebuilt core is active (either at startup or after an
@@ -886,16 +928,33 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
     let _ = fs::create_dir_all(&cores);
     let mut launch_args = relaunch_args(raw_args);
     let is_serve_mode = launch_args.iter().any(|a| a == "serve");
+    let launcher_lock = hold_launcher_lock(&cores);
 
     loop {
-        if is_data_dir_already_open(data_dir) {
+        if launcher_lock.is_err() || is_data_dir_already_open(data_dir) {
             let msg = "Evolutio is already open for this world folder. Close the other Evolutio window before starting another one.";
             eprintln!("Evolutio could not start: {msg}");
+            drop(launcher_lock);
             if !is_serve_mode {
                 crate::window::show_startup_error("Evolutio could not start", msg);
             }
             return Some(ALREADY_OPEN_EXIT_CODE);
         }
+
+        // At log-out the launcher is ended before it can read the last word of its core. If the
+        // window loop had said `closed` by then, that start was a clean one.
+        let status_file = cores.join(".status");
+        let err_file = cores.join(".error");
+        if read_core_status(&status_file).closed
+            && let Some(id) = load_core_state(data_dir).active
+        {
+            let _ = update_launcher_core_state(data_dir, &id, |s| {
+                s.failures = 0;
+                s.unproven = false;
+            });
+        }
+        let _ = fs::remove_file(&status_file);
+        let _ = fs::remove_file(&err_file);
 
         let state = load_core_state(data_dir);
         let Some(active_id) = state.active.clone() else {
@@ -924,15 +983,20 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
         // Decision A (B1): Record the unfinished start on disk BEFORE spawning the child,
         // using our fresh-reload launcher helper (B2).
         let mut recorded_failures: u32 = 0;
-        let _ = update_launcher_core_state(data_dir, &active_id, |s| {
+        let counted = update_launcher_core_state(data_dir, &active_id, |s| {
             s.failures = s.failures.saturating_add(1);
             recorded_failures = s.failures;
         });
-
-        let status_file = cores.join(format!(".status-{}", random_hex(6)));
-        let err_file = cores.join(format!(".error-{}", random_hex(6)));
-        let _ = fs::remove_file(&status_file);
-        let _ = fs::remove_file(&err_file);
+        if let Err(e) = counted {
+            // Without the count a broken core could come back for ever, and the core could not
+            // tell the launcher that it works either.
+            tracing::warn!(
+                "Could not record the start of {active_id} ({e}); using the built-in core."
+            );
+            let notice = "Evolutio could not write to its folder, so it opened with the core it came with. Your disk may be full. Free up some space and open Evolutio again to get your own core back.";
+            *UNSAVED_NOTICE.lock().unwrap() = Some(notice.to_string());
+            return None;
+        }
 
         let mut cmd = Command::new(&bin_path);
         cmd.args(&launch_args)
@@ -993,10 +1057,22 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
 
         if became_ready {
             let mut cleared_this_run = false;
+            let mut closed_at: Option<Instant> = None;
 
             let exit_status = loop {
                 let progress = read_core_status(&status_file);
-                if (progress.healthy || progress.closed) && !cleared_this_run {
+                // A core that says `closed` but stays would keep the world folder locked, and no
+                // later start could get in. Ending it here leaves the start counted as unfinished.
+                if progress.closed
+                    && closed_at.get_or_insert_with(Instant::now).elapsed() > CLOSING_LIMIT
+                {
+                    tracing::warn!(
+                        "Rebuilt core {active_id} did not end after closing; ending it."
+                    );
+                    let _ = child.kill();
+                    closed_at = Some(Instant::now());
+                }
+                if progress.healthy && !cleared_this_run {
                     cleared_this_run = true;
                     let _ = update_launcher_core_state(data_dir, &active_id, |s| {
                         s.failures = 0;
@@ -1024,12 +1100,8 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
             };
 
             if exit_code == RELAUNCH_EXIT_CODE {
-                if !cleared_this_run {
-                    let _ = update_launcher_core_state(data_dir, &active_id, |s| {
-                        s.failures = 0;
-                        s.unproven = false;
-                    });
-                }
+                // Switching cores resets the count itself. If the same core is still active, this
+                // start stays counted, so a core that keeps asking to be restarted is replaced.
                 tracing::info!("Relaunching into updated core...");
                 launch_args = relaunch_args(&launch_args);
                 continue;
@@ -1041,6 +1113,7 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
                         s.failures = s.failures.saturating_sub(1);
                     });
                 }
+                drop(launcher_lock);
                 if !is_serve_mode {
                     let msg = child_err
                         .unwrap_or_else(|| "Evolutio is already open for this data folder.".into());
@@ -1049,7 +1122,8 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
                 return Some(ALREADY_OPEN_EXIT_CODE);
             }
 
-            if final_progress.healthy || final_progress.closed {
+            // `closed` counts only from a core that then ended by itself, without an error.
+            if final_progress.healthy || (final_progress.closed && exit_code == 0) {
                 if !cleared_this_run {
                     let _ = update_launcher_core_state(data_dir, &active_id, |s| {
                         s.failures = 0;
@@ -1102,6 +1176,7 @@ pub fn run_launcher_loop(data_dir: &Path, raw_args: &[String]) -> Option<i32> {
             let _ = update_launcher_core_state(data_dir, &active_id, |s| {
                 s.failures = s.failures.saturating_sub(1);
             });
+            drop(launcher_lock);
             if !is_serve_mode {
                 let msg = child_err
                     .unwrap_or_else(|| "Evolutio is already open for this data folder.".into());
@@ -1159,6 +1234,9 @@ fn spawn_parent_death_guard() {
                 loop {
                     std::thread::sleep(Duration::from_millis(150));
                     if std::os::unix::process::parent_id() != expected {
+                        // At log-out both are asked to end at once: leave the window loop a moment
+                        // to say `closed`.
+                        std::thread::sleep(Duration::from_millis(400));
                         std::process::exit(0);
                     }
                 }
@@ -1242,7 +1320,7 @@ pub fn describe_core_permission_details(
     ];
     if !build_scripts.is_empty() {
         warnings.push(format!(
-            "Includes a Rust build script ({}) that runs native code on your computer during compilation.",
+            "Includes a Rust build script ({}) that runs native code on your computer during compilation. It can also read files that are not listed here and build them in, now and in later rebuilds.",
             build_scripts.join(", ")
         ));
     }
@@ -1524,6 +1602,38 @@ fn find_system_cargo() -> Option<PathBuf> {
     None
 }
 
+/// Runs a small program that prints one line. `None` if it fails or takes longer than `limit`:
+/// a broken Rust installation must not leave a wish waiting for ever.
+fn first_line_within(mut cmd: Command, limit: Duration) -> Option<String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut line = String::new();
+    let out = child.stdout.take()?;
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(out), &mut line).ok()?;
+    Some(line.trim().to_string())
+}
+
 fn probe_rustc_sysroot(
     cargo_path: &Path,
     rustup_home: Option<&Path>,
@@ -1552,11 +1662,7 @@ fn probe_rustc_sysroot(
         cmd.env("CARGO_HOME", ch);
     }
     cmd.env_remove("RUSTC");
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let sysroot = first_line_within(cmd, Duration::from_secs(20))?;
     if sysroot.is_empty() {
         None
     } else {
@@ -2338,4 +2444,58 @@ pub fn trim_compiler_errors(raw: &str, max_bytes: usize) -> String {
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_never_follows_links() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cand = tmp.path().join("candidate");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(cand.join("core/vita/src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(cand.join("core/Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(cand.join("core/vita/src/lib.rs"), "// mine\n").unwrap();
+        fs::write(outside.join("other.rs"), "// not named in the request\n").unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("other.rs"),
+            cand.join("core/vita/src/linked.rs"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, cand.join("core/vita/src/linked")).unwrap();
+
+        let staging = tmp.path().join("staging");
+        prepare_workspace_staging(&cand, &staging, None).unwrap();
+        assert!(staging.join("core/vita/src/lib.rs").is_file());
+        assert!(!staging.join("core/vita/src/linked.rs").exists());
+        assert!(!staging.join("core/vita/src/linked").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn small_programs_have_a_time_limit() {
+        let sh = |script: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", script]);
+            c
+        };
+        assert_eq!(
+            first_line_within(sh("echo /some/where"), Duration::from_secs(20)).as_deref(),
+            Some("/some/where")
+        );
+        assert_eq!(
+            first_line_within(sh("exit 1"), Duration::from_secs(20)),
+            None
+        );
+        let t0 = Instant::now();
+        assert_eq!(
+            first_line_within(sh("exec sleep 60"), Duration::from_millis(300)),
+            None
+        );
+        assert!(t0.elapsed() < Duration::from_secs(20));
+    }
 }

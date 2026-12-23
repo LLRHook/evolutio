@@ -21,7 +21,7 @@ pub const MAX_GENOME_FILE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_WORLD_BIN_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 pub const MAX_PORTRAIT_BYTES: usize = 512 * 1024;
-// Leave headroom for atomic `.tmp.<hex>` suffixes so 255-byte filesystems never hit ENAMETOOLONG.
+// Common filesystems stop at 255.
 pub const MAX_PATH_COMPONENT_BYTES: usize = 240;
 pub const MAX_PATH_DEPTH: usize = 32;
 pub const MAX_PATH_TOTAL_BYTES: usize = 512;
@@ -32,12 +32,9 @@ fn unicode_fold_path(path: &str) -> String {
     let nfc = ComposingNormalizerBorrowed::new_nfc();
     let step1 = nfc.normalize(path);
     let mut folded = String::with_capacity(step1.len());
-    for ch in step1.chars() {
-        for up in ch.to_uppercase() {
-            for lo in up.to_lowercase() {
-                folded.push(lo);
-            }
-        }
+    // Lower case first, so that `ẞ` becomes `ß` and then `ss` like every other spelling of it.
+    for ch in step1.chars().flat_map(char::to_lowercase) {
+        folded.extend(ch.to_uppercase().flat_map(char::to_lowercase));
     }
     nfc.normalize(&folded).into_owned()
 }

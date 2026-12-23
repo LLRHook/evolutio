@@ -1152,3 +1152,36 @@ async fn endless_thinking_only_stream_hits_overall_cap() {
     srv.abort();
     srv2.abort();
 }
+
+/// Another copy of Evolutio tidies the temporary folder when it opens. It must leave alone the
+/// working folder of an AI tool that is running.
+#[tokio::test]
+async fn working_folder_of_a_running_command_mind_survives_a_clean_up() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (at, go) = (tmp.path().join("at"), tmp.path().join("go"));
+    let script = "import os, sys, time\nsys.stdin.read()\nopen(sys.argv[1] + '.new', 'w').write(os.getcwd())\nos.rename(sys.argv[1] + '.new', sys.argv[1])\nend = time.time() + 20\nwhile not os.path.exists(sys.argv[2]) and time.time() < end: time.sleep(0.02)\nprint('done')";
+    let mut c = cfg(MindKind::Command, String::new(), "");
+    c.command = "python3".into();
+    c.args = vec![
+        "-c".into(),
+        script.into(),
+        at.to_string_lossy().into_owned(),
+        go.to_string_lossy().into_owned(),
+    ];
+    let running = tokio::spawn(async move {
+        collect_stream(&reqwest::Client::new(), &c, None, StreamLimits::default()).await
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !at.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let folder = std::path::PathBuf::from(std::fs::read_to_string(&at).unwrap());
+    evolutio::core_rebuild::cleanup_stale_startup_dirs(tmp.path());
+    let survived = folder.is_dir();
+    std::fs::write(&go, b"").unwrap();
+    let (res, out) = running.await.unwrap();
+    assert_eq!(res.unwrap(), StreamOutcome::Complete);
+    assert!(out.contains("done"));
+    assert!(survived, "the folder of a running tool was deleted");
+    assert!(!folder.exists(), "and it goes when the tool has ended");
+}

@@ -91,8 +91,8 @@ async function boot() {
     onClose: () => {
       coilRoot.inert = false;
       coilRoot.removeAttribute("aria-hidden");
-      stage.setGameInert(false);
       if (coil.state === "open") coil.setState("resting");
+      stage.setGameInert(playerIsAway());
     },
   });
 
@@ -149,10 +149,13 @@ async function boot() {
     onOpenKeeper: (page) => void flow.openKeeper(page),
     onLayoutChange: () => requestAnimationFrame(publishFrameSpace),
     onCoilActiveChange: (isModal, isBusy) => {
-      stage.setGameInert(isModal || lineage.isOpen || litter.isOpen);
+      stage.setGameInert(playerIsAway());
       stage.sendToGame({ type: "evo:coil-active", active: Boolean(isBusy || isModal) });
     },
   });
+
+  // Typing a wish, answering, looking at earlier versions, or choosing between three dishes.
+  const playerIsAway = () => coil.isModal || lineage.isOpen || litter.isOpen;
 
   if (coilRoot && typeof ResizeObserver !== "undefined") {
     new ResizeObserver(publishFrameSpace).observe(coilRoot);
@@ -235,7 +238,7 @@ async function boot() {
       if (stage.active && stage.active.getAttribute("src") !== gameUrl) {
         stage.active.src = gameUrl;
       }
-      stage.setGameInert(false);
+      stage.setGameInert(playerIsAway());
     },
     onPauseForYield: async () => {
       stage.sendToGame({ type: "evo:save-request" });
@@ -279,7 +282,7 @@ async function boot() {
     if (stage.active && stage.active.getAttribute("src") !== gameUrl) {
       stage.active.src = gameUrl;
     }
-    stage.setGameInert(false);
+    stage.setGameInert(playerIsAway());
   }
 
   const sendHeartbeat = () =>

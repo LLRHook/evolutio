@@ -1,6 +1,7 @@
 // A game with something to lose can hold still while its player types a wish (evo.away).
 // Covers: a plain world never pauses; with HOLD_WHILE_AWAY the world stops for the coil and the
-// version tree, goes on again afterwards, and does not stop for suggestions or a working mind.
+// version tree, three dishes and a question, goes on again afterwards, does not stop for
+// suggestions or a working mind, and stays stopped when a new game or a new page arrives.
 import fs from "node:fs";
 import path from "node:path";
 import { sleep, startHarness, waitFor } from "./_harness.mjs";
@@ -61,7 +62,38 @@ try {
   await tab.eval(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
   await waitFor("version tree closed", () => tab.eval(`document.getElementById("lineage-overlay").hidden`), 5000);
   await expect("the game goes on after the version tree", true);
-  console.log("SUITE_AWAY PASSED (8/8).");
+
+  // A new game that arrives while the player is typing waits too, from its first moment.
+  await tab.eval(`document.getElementById("coil-open-btn").click()`);
+  await inGame("(w.__old = true)");
+  await tab.eval(`window.__evolutioFrame.swapStageForTest("/game/?v=arrives")`);
+  await waitFor("arriving game", async () => (await inGame("!w.__old && g.stage === 'lit'")) === true, 20000);
+  await expect("a game that arrives while a wish is typed holds still", false);
+  await coil("resting");
+  await expect("and goes on afterwards", true);
+
+  // Three dishes to choose from, announced by the kernel as it really does it.
+  const dishes = path.join(WORK, "three.sh");
+  fs.writeFileSync(dishes, `#!/bin/sh\ncat > /dev/null\nprintf '<write path="game/note.txt">%s</write>\\n<done title="T">A note.</done>\\n' "$$"\n`, { mode: 0o755 });
+  await h.addCommandMind({ name: "three", command: dishes, args: [] });
+  await tab.eval(`(async () => { const { evo } = await import("/bridge/evo.js"); await evo.wish("three", { litter: 3 }); })()`);
+  await waitFor("three dishes", () => tab.eval(`!document.getElementById("litter-overlay").hidden`), 60000);
+  await expect("the game holds still while three dishes wait for a choice", false);
+  await tab.eval(`document.getElementById("litter-cancel").click()`);
+  await waitFor("dishes gone", () => tab.eval(`document.getElementById("litter-overlay").hidden && window.__evolutioFrame.coilState === "resting"`), 10000);
+  await expect("the game goes on after the choice", true);
+
+  // The page comes back while a mind waits for an answer.
+  const asks = path.join(WORK, "asks.sh");
+  fs.writeFileSync(asks, `#!/bin/sh\ncat > /dev/null\nprintf '<ask>Which colour?</ask>\\n'\n`, { mode: 0o755 });
+  await h.addCommandMind({ name: "asks", command: asks, args: [] });
+  await tab.eval(`(async () => { const { evo } = await import("/bridge/evo.js"); await evo.wish("ask", {}); })()`);
+  await waitFor("a question", () => tab.eval(`window.__evolutioFrame.coilState === "asking"`), 20000);
+  await expect("the game holds still while a question waits", false);
+  await tab.eval(`window.__before = true; location.reload()`).catch(() => {});
+  await waitFor("the page is back", async () => (await tab.eval(`!window.__before && window.__evolutioFrame?.coilState === "asking"`).catch(() => false)) && (await inGame("g.stage === 'lit'")), 30000);
+  await expect("the game still holds after the page was reloaded", false);
+  console.log("SUITE_AWAY PASSED (14/14).");
 } finally {
   await h.cleanup();
 }

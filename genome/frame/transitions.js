@@ -36,7 +36,10 @@ export class StageTransitions {
     this.swapSeq = 0;
 
     if (this.active) {
-      this.active.addEventListener("load", () => this._attachShortcuts(this.active));
+      this.active.addEventListener("load", () => {
+        this._attachShortcuts(this.active);
+        this.tellAway();
+      });
     }
   }
 
@@ -67,9 +70,16 @@ export class StageTransitions {
   setGameInert(flag) {
     if (!this.active) return;
     this.active.inert = Boolean(flag);
-    if (flag) this.active.setAttribute("tabindex", "-1");
-    else this.active.removeAttribute("tabindex");
-    this.tellAway();
+    this._followInert(this.active);
+    if (this.swapping) this._followInert(this.staging);
+  }
+
+  // A game that is just arriving takes over whether the player is away from the one it replaces.
+  _followInert(iframe) {
+    iframe.inert = this.active.inert;
+    if (iframe.inert) iframe.setAttribute("tabindex", "-1");
+    else iframe.removeAttribute("tabindex");
+    iframe.contentWindow?.postMessage({ type: "evo:away", away: iframe.inert }, location.origin);
   }
 
   // Lets a game hold still while the player types a wish or looks at earlier versions.
@@ -155,7 +165,7 @@ export class StageTransitions {
       finished = true;
       next.classList.add("incoming", "active");
       next.removeAttribute("aria-hidden");
-      next.removeAttribute("tabindex");
+      this._followInert(next);
       this._attachShortcuts(next);
 
       const fadeMs = this.pendingSwap ? 20 : reduced ? 120 : 420;
@@ -163,6 +173,7 @@ export class StageTransitions {
         prev.classList.remove("active", "incoming");
         prev.setAttribute("aria-hidden", "true");
         prev.tabIndex = -1;
+        prev.inert = false;
         prev.src = "about:blank";
 
         next.id = "game-frame";
@@ -182,7 +193,10 @@ export class StageTransitions {
       }, fadeMs);
     };
 
-    next.onload = () => setTimeout(finishSwap, reduced ? 20 : 90);
+    next.onload = () => {
+      if (!finished && seq === this.swapSeq) this._followInert(next);
+      setTimeout(finishSwap, reduced ? 20 : 90);
+    };
     next.src = url;
     setTimeout(finishSwap, 1600);
   }
