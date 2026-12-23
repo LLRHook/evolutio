@@ -174,17 +174,24 @@ try {
   console.log("PASS B1c HTTP 500 on load showed cannot-open screen and preserved latest.bin untouched");
 
   // --- B1d: Damaged latest.bin with good previous.bin restores previous; both damaged stops cleanly ---
+  // Silence outgoing iframe pagehide autosave before corrupting files on disk.
+  await tab.eval(`(() => { const w = document.getElementById("game-frame")?.contentWindow; if (w) w.fetch = () => new Promise(() => {}); })()`).catch(() => {});
+  await tab.send("Page.navigate", { url: "about:blank" });
+  await sleep(250);
   fs.writeFileSync(path.join(saveDir, "previous.bin"), goodLatestBytes);
   fs.writeFileSync(path.join(saveDir, "latest.bin"), Buffer.from("CORRUPT_GARBAGE_BYTES_NOT_A_SAVE"));
-  await tab.send("Page.reload", {});
+  await tab.send("Page.navigate", { url: `${h.playOrigin}/frame/` });
   await waitFor(
     "B1d recovered from good previous.bin",
     () => tab.eval(`(document.getElementById("game-frame")?.contentWindow?.__evolutioGame?.creatures || 0) >= 500`),
     15000,
   );
+  await tab.eval(`(() => { const w = document.getElementById("game-frame")?.contentWindow; if (w) w.fetch = () => new Promise(() => {}); })()`).catch(() => {});
+  await tab.send("Page.navigate", { url: "about:blank" });
+  await sleep(250);
   fs.writeFileSync(path.join(saveDir, "latest.bin"), Buffer.from("CORRUPT_LATEST"));
   fs.writeFileSync(path.join(saveDir, "previous.bin"), Buffer.from("CORRUPT_PREVIOUS"));
-  await tab.send("Page.reload", {});
+  await tab.send("Page.navigate", { url: `${h.playOrigin}/frame/` });
   await waitFor(
     "B1d both damaged shows cannot-open and does not overwrite",
     () => tab.eval(`(() => {

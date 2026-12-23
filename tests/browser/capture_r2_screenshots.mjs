@@ -39,7 +39,7 @@ try {
 
   // 1. Pre-first-light hint on blank field (1400x860)
   await tab.setViewport(1400, 860);
-  await waitFor("blank stage", () => tab.eval(`window.__evolutioFrame?.stage === "blank"`), 15000);
+  await waitFor("blank stage and game ready", () => tab.eval(`window.__evolutioFrame?.stage === "blank" && Boolean(document.getElementById("game-frame")?.contentWindow?.__evolutioGame)`), 15000);
   await tab.eval(`document.getElementById("game-frame").contentWindow.__evolutioGame.showHintForTest("touch-cell", "Touch the cell to begin, or type a wish below.")`);
   await sleep(300);
   await tab.screenshot(path.join(SHOTS, "r2-04-hint-first-light-1400x860.png"));
