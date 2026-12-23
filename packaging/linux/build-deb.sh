@@ -56,6 +56,7 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
 Depends: libgtk-3-0, libwebkit2gtk-4.1-0
+Recommends: gstreamer1.0-plugins-good
 Maintainer: Evolutio Contributors <131478441+LLRHook@users.noreply.github.com>
 Description: A game about evolution that rebuilds itself from your wishes
  Evolutio pairs a real WebAssembly artificial life simulation with any AI

@@ -57,6 +57,27 @@ try {
   );
   console.log("PASS Hints (1/2) pre-first-light hint appeared quietly after stillness");
 
+  // --- The first wish: the drawn line itself can be clicked, and typing at once writes ---
+  const line = JSON.parse(await tab.eval(`(() => {
+    const r = document.querySelector("#coil-form .coil-svg").getBoundingClientRect();
+    return JSON.stringify({ x: r.left + 150, y: r.top + 54 });
+  })()`));
+  for (const dy of [0, 5]) {
+    await tab.eval(`document.activeElement?.blur()`);
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      await tab.send("Input.dispatchMouseEvent", { type, x: line.x, y: line.y + dy, button: "left", clickCount: 1 });
+    }
+    const got = await tab.eval(`document.activeElement?.id + "|" + window.__evolutioFrame.stage`);
+    if (got !== "wish-input|blank") throw new Error(`a click ${dy} px below the writing line gave ${got}`);
+  }
+  await tab.eval(`document.activeElement.blur()`);
+  await tab.eval(`document.getElementById("game-frame").contentWindow.dispatchEvent(new KeyboardEvent("keydown", { key: "f", bubbles: true, cancelable: true }))`);
+  await tab.send("Input.insertText", { text: "ish" });
+  const typed = await tab.eval(`document.getElementById("wish-input").value + "|" + window.__evolutioFrame.stage`);
+  if (typed !== "fish|blank") throw new Error(`typing on the first screen gave ${typed}`);
+  await tab.eval(`(() => { const i = document.getElementById("wish-input"); i.value = ""; i.dispatchEvent(new Event("input", { bubbles: true })); i.blur(); })()`);
+  console.log("PASS the first screen: the drawn line takes a click, and typing at once writes the wish");
+
   // --- S10: Keyboard-only first light (Enter), hidden Stop-following, feed (F), meet (M), lineage focus restore ---
   const closeHiddenInitially = await tab.eval(`(() => {
     const btn = document.getElementById("game-frame").contentDocument.getElementById("creature-close");

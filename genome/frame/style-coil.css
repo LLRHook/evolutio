@@ -146,6 +146,15 @@
   align-items: flex-end;
   width: 100%;
   min-height: 58px;
+  cursor: text;
+  pointer-events: auto;
+}
+
+/* The drawn line is what people aim at when they want to write, so it belongs to the field. */
+.coil-input-row::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 -9px;
 }
 
 .coil-input {

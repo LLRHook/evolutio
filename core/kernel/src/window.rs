@@ -32,10 +32,6 @@ impl WindowController for NativeWindowController {
         self.proxy.send_event(WindowCommand::Navigate(url)).is_ok()
     }
 
-    fn open_play_url(&self, url: String) -> bool {
-        self.proxy.send_event(WindowCommand::Navigate(url)).is_ok()
-    }
-
     fn recreate_play_url(&self, url: String) -> bool {
         self.proxy.send_event(WindowCommand::Recreate(url)).is_ok()
     }
@@ -114,12 +110,16 @@ where
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let _native_menu = install_native_menu(&window, state.clone(), proxy.clone());
 
-    let show = {
-        let (state, keeper) = (state.clone(), keeper_origin.clone());
-        move |url: &str| {
+    // Set when the window is told to show a page, and again when a page really loads: the Back
+    // button of a mouse moves between the game and Keeper without asking the kernel.
+    let show: Arc<dyn Fn(&str) + Send + Sync> = {
+        let (state, play, keeper) = (state.clone(), play_origin.clone(), keeper_origin.clone());
+        Arc::new(move |url: &str| {
             let is_keeper = is_origin_url(url, &keeper);
-            state.keeper_shown.store(is_keeper, Ordering::Relaxed);
-        }
+            if is_keeper || is_origin_url(url, &play) {
+                state.keeper_shown.store(is_keeper, Ordering::Relaxed);
+            }
+        })
     };
     show(&initial_url);
     let mut webview: Option<WebView> = Some(create_webview(
@@ -129,6 +129,7 @@ where
         &keeper_origin,
         proxy_port,
         &data_dir,
+        show.clone(),
     )?);
 
     let mut closing = false;
@@ -158,6 +159,7 @@ where
                     &keeper_origin,
                     proxy_port,
                     &data_dir,
+                    show.clone(),
                 ) {
                     Ok(new_wv) => {
                         webview = Some(new_wv);
@@ -212,6 +214,7 @@ fn create_webview(
     keeper_origin: &str,
     proxy_port: Option<u16>,
     data_dir: &Path,
+    show: Arc<dyn Fn(&str) + Send + Sync>,
 ) -> Result<WebView, String> {
     let nav_play = play_origin.to_string();
     let nav_keeper = keeper_origin.to_string();
@@ -243,6 +246,7 @@ fn create_webview(
         .with_navigation_handler(move |target: String| {
             is_origin_url(&target, &nav_play) || is_origin_url(&target, &nav_keeper)
         })
+        .with_on_page_load_handler(move |_, url| show(&url))
         .with_new_window_req_handler(|_target: String, _features| NewWindowResponse::Deny);
 
     #[cfg(target_os = "linux")]

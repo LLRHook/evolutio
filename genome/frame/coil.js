@@ -434,10 +434,27 @@ export class CoilView {
     this.handlers.onLayoutChange?.();
   }
 
+  /** Before the first light, typing anywhere writes the wish. Returns true when it took the key. */
+  typeFirst(ev) {
+    if (this.state !== "blank" || ev.key.length !== 1 || ev.key === " ") return false;
+    if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.isComposing) return false;
+    const input = this.root.querySelector("#wish-input");
+    if (!input || ev.target === input) return false;
+    input.focus();
+    input.setRangeText(ev.key, input.value.length, input.value.length, "end");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    return true;
+  }
+
   _wireForm(onSubmit) {
     const form = this.root.querySelector("#coil-form");
     const input = this.root.querySelector("#wish-input");
     if (!form || !input) return;
+    form.querySelector(".coil-input-row").addEventListener("pointerdown", (ev) => {
+      if (ev.target.closest("textarea, button")) return;
+      ev.preventDefault();
+      input.focus();
+    });
     const doSubmit = () => {
       const text = input.value.trim();
       if (!text) return;

@@ -84,8 +84,9 @@ async function runNativeCase({ name, disp, beforeOpen, setupGenome, afterBoot })
   }
 }
 
-async function sendBroadwayShortcut(bwPort, evidenceDir) {
-  const prof = path.join(evidenceDir, "L4-bw-chrome");
+// Reaches the private display the way a person would: a browser that shows it, a mouse and a keyboard.
+async function onDisplay(bwPort, evidenceDir, act) {
+  const prof = path.join(evidenceDir, `L4-bw-chrome-${bwPort}`);
   fs.rmSync(prof, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
   fs.mkdirSync(prof, { recursive: true });
   const ch = spawn(
@@ -126,31 +127,41 @@ async function sendBroadwayShortcut(bwPort, evidenceDir) {
         ws.addEventListener("message", onMsg);
         ws.send(JSON.stringify({ id: myId, method, params }));
       });
-    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: 500, y: 350, button: "left", clickCount: 1 });
-    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: 500, y: 350, button: "left", clickCount: 1 });
-    await sleep(300);
-    await send("Input.dispatchKeyEvent", {
-      type: "rawKeyDown",
-      key: "Backspace",
-      code: "Backspace",
-      windowsVirtualKeyCode: 8,
-      nativeVirtualKeyCode: 8,
-      modifiers: 10,
-    });
-    await send("Input.dispatchKeyEvent", {
-      type: "keyUp",
-      key: "Backspace",
-      code: "Backspace",
-      windowsVirtualKeyCode: 8,
-      nativeVirtualKeyCode: 8,
-      modifiers: 10,
-    });
+    const press = async (key, windowsVirtualKeyCode, modifiers = 0) => {
+      for (const type of ["rawKeyDown", "keyUp"]) {
+        await send("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode, modifiers });
+      }
+      await sleep(120);
+    };
+    await act({ send, press });
     await sleep(800);
     ws.close();
   } finally {
     ch.kill("SIGKILL");
     fs.rmSync(prof, { recursive: true, maxRetries: 10, retryDelay: 200, force: true });
   }
+}
+
+async function sendBroadwayShortcut(bwPort, evidenceDir) {
+  await onDisplay(bwPort, evidenceDir, async ({ send, press }) => {
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: 500, y: 350, button: "left", clickCount: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: 500, y: 350, button: "left", clickCount: 1 });
+    await sleep(300);
+    await press("Backspace", 8, 10);
+  });
+}
+
+// Keeper's Done button is the sixth thing the Tab key reaches: five sections come before it.
+async function pressDone(bwPort, evidenceDir) {
+  await onDisplay(bwPort, evidenceDir, async ({ send, press }) => {
+    // The blank margin of the page: gives the window the keyboard.
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      await send("Input.dispatchMouseEvent", { type, x: 250, y: 200, button: "left", clickCount: 1 });
+    }
+    await sleep(300);
+    for (let i = 0; i < 6; i++) await press("Tab", 9);
+    await press("Enter", 13);
+  });
 }
 
 const sink = await startOutsideSink();
@@ -249,19 +260,26 @@ if (!evo.trial) {
       console.log("PASS native: a game whose page crashed is opened again");
     },
   });
+  async function doneBringsTheGame(what, bwPort, logs) {
+    const before = beats(logs);
+    await pressDone(bwPort, EVIDENCE_DIR);
+    await waitFor(`${what}: the game after Done`, () => beats(logs) > before, 10000);
+    console.log(`PASS native Done brings the game back (${what})`);
+  }
   const recovery = runNativeCase({
     name: "b17",
     disp: 86,
     setupGenome: async ({ bwPort }) => {
       await sendBroadwayShortcut(bwPort, EVIDENCE_DIR);
     },
-    afterBoot: async ({ logs }) => {
+    afterBoot: async ({ logs, bwPort }) => {
       await waitFor(
         "B17 native recovery shortcut",
         () => /native recovery shortcut triggered/.test(logs()) && /recreating native webview/.test(logs()),
         10000,
       );
       await staysInKeeper("B17 recovery", logs);
+      await doneBringsTheGame("Recovery", bwPort, logs);
       console.log("PASS native B17: GTK Ctrl+Shift+Backspace triggered native recovery, and it stays open");
     },
   });
@@ -284,8 +302,9 @@ if (!evo.trial) setTimeout(() => evo.openKeeper("minds"), 4000);
       fs.writeFileSync(lives, JSON.stringify(first) + "\n");
       fs.rmSync(path.join(dataDir, "genome"), { recursive: true });
     },
-    afterBoot: async ({ logs }) => {
+    afterBoot: async ({ logs, bwPort }) => {
       await staysInKeeper("Keeper opened from the game", logs);
+      await doneBringsTheGame("Keeper opened from the game", bwPort, logs);
       console.log("PASS native Keeper opened from the game stays open while the player types");
     },
   });
@@ -669,7 +688,7 @@ ${targetId ? `if (!evo.trial) setTimeout(() => evo.goTo(${JSON.stringify(targetI
     }
   }
 
-  console.log("L1_NATIVE_ADAPTED PASSED (9/9).");
+  console.log("L1_NATIVE_ADAPTED PASSED (11/11).");
 } finally {
   sink.srv.close();
 }

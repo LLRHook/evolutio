@@ -38,7 +38,11 @@ const ALLOWED_EXTERNAL_PREFIXES: &[&str] = &[
 ];
 
 pub async fn api_done(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let returned = state.window_control.open_play_url(state.play_home_url());
+    // The game's cookie is not sent when the window comes from Keeper, which is another site, and
+    // after Recovery there is none. So the game page is made anew and signed in.
+    let returned = state
+        .window_control
+        .recreate_play_url(state.play_auth_url());
     Json(serde_json::json!({"returned": returned}))
 }
 

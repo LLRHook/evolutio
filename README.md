@@ -12,6 +12,7 @@ Download the latest build for your system from the Releases page:
   - AppImage: `chmod +x Evolutio-*.AppImage && ./Evolutio-*.AppImage`
     The AppImage does not bundle WebKitGTK; it uses your system's WebKitGTK 4.1 and GTK 3 libraries (Debian / Ubuntu: `libwebkit2gtk-4.1-0 libgtk-3-0`; Fedora: `webkit2gtk4.1 gtk3`; Arch Linux: `webkit2gtk-4.1 gtk3`). If either library is missing, Evolutio prints the exact install command at start.
   - Debian / Ubuntu: `sudo apt install ./evolutio_*_amd64.deb` then launch **Evolutio**.
+  - Sound needs GStreamer's "good" plug-ins (Debian / Ubuntu: `gstreamer1.0-plugins-good`; Fedora: `gstreamer1-plugins-good`; Arch Linux: `gst-plugins-good`). Without them the game runs silently.
 - **Windows**: `Evolutio-<version>-windows-x86_64-setup.exe` (installer) or `Evolutio-<version>-windows-x86_64-portable.zip`.
   - Uses the **Microsoft Edge WebView2 Runtime** (already included with Windows 11 and updated Windows 10; if missing on an older Windows 10 install, Evolutio shows a message directing you to install it from Microsoft).
 - **macOS**: `Evolutio-<version>-macos-arm64.dmg` (Apple Silicon) or `Evolutio-<version>-macos-x86_64.dmg` (Intel), or the matching `.app.zip`.

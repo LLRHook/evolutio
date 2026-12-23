@@ -25,11 +25,12 @@ function contrastRatio(rgbA, rgbB) {
 }
 
 export class StageTransitions {
-  constructor({ onToggleCoil, onEscape } = {}) {
+  constructor({ onToggleCoil, onEscape, onType } = {}) {
     this.active = document.getElementById("game-frame");
     this.staging = document.getElementById("game-staging");
     this.onToggleCoil = onToggleCoil || null;
     this.onEscape = onEscape || null;
+    this.onType = onType || null;
     this.lawsCache = null;
     this.swapping = false;
     this.pendingSwap = null;
@@ -58,6 +59,9 @@ export class StageTransitions {
             if (this.onToggleCoil) this.onToggleCoil();
           } else if (ev.key === "Escape" && !ev.defaultPrevented) {
             if (this.onEscape) this.onEscape();
+          } else if (this.onType?.(ev)) {
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
           }
         },
         true,

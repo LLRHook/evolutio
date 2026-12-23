@@ -42,6 +42,7 @@ async function boot() {
   const stage = new StageTransitions({
     onToggleCoil: () => toggleCoil(),
     onEscape: () => handleEscape(),
+    onType: (ev) => coil.typeFirst(ev),
   });
 
   if (evo.trial) {
@@ -212,6 +213,8 @@ async function boot() {
       toggleCoil();
     } else if (ev.key === "Escape") {
       handleEscape();
+    } else if (coil.typeFirst(ev)) {
+      ev.preventDefault();
     }
   });
 

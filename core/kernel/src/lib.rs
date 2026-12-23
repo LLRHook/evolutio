@@ -55,7 +55,6 @@ pub struct SseEvent {
 
 pub trait WindowController: Send + Sync {
     fn open_keeper_url(&self, url: String) -> bool;
-    fn open_play_url(&self, url: String) -> bool;
     fn recreate_play_url(&self, url: String) -> bool;
     fn open_external_url(&self, url: String) -> bool;
     fn exit_for_relaunch(&self) -> bool {
@@ -72,9 +71,6 @@ pub struct ServeWindowController;
 
 impl WindowController for ServeWindowController {
     fn open_keeper_url(&self, _url: String) -> bool {
-        false
-    }
-    fn open_play_url(&self, _url: String) -> bool {
         false
     }
     fn recreate_play_url(&self, _url: String) -> bool {
@@ -339,10 +335,6 @@ impl AppState {
             "http://127.0.0.1:{}/_auth?token={}&next=/frame/",
             self.play_guard.port, token
         )
-    }
-
-    pub fn play_home_url(&self) -> String {
-        format!("http://127.0.0.1:{}/frame/", self.play_guard.port)
     }
 }
 

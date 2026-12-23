@@ -33,9 +33,6 @@ impl WindowController for RecordingWindowController {
     fn open_keeper_url(&self, _url: String) -> bool {
         true
     }
-    fn open_play_url(&self, _url: String) -> bool {
-        true
-    }
     fn recreate_play_url(&self, _url: String) -> bool {
         self.recreates.fetch_add(1, Ordering::Relaxed);
         true
