@@ -6,8 +6,22 @@ const isTrial =
 
 const listeners = new Map();
 const saveHandlers = new Set();
+const frameSpace = { bottom: 96 };
 let eventSource = null;
 let knownLifeId = "";
+
+function applyFrameSpace(bottom) {
+  const px = Math.max(0, Math.round(Number(bottom) || 0));
+  frameSpace.bottom = px;
+  if (typeof document !== "undefined" && document.documentElement) {
+    document.documentElement.style.setProperty("--evo-frame-bottom", `${px}px`);
+  }
+  dispatch("frame-space", { bottom: px });
+}
+
+if (typeof document !== "undefined" && document.documentElement) {
+  document.documentElement.style.setProperty("--evo-frame-bottom", `${frameSpace.bottom}px`);
+}
 
 async function ensureKnownLife() {
   if (knownLifeId) return knownLifeId;
@@ -96,6 +110,8 @@ window.addEventListener("message", (ev) => {
     dispatch("suggest", ev.data.wishes);
   } else if (ev.data.type === "evo:filter") {
     dispatch("filter", ev.data.filter);
+  } else if (ev.data.type === "evo:frame-space") {
+    applyFrameSpace(ev.data.bottom);
   }
 });
 
@@ -121,6 +137,7 @@ async function postJson(path, body) {
 
 export const evo = {
   trial: isTrial,
+  frameSpace,
 
   async status() {
     const res = await fetch("/api/status", { credentials: "same-origin" });
