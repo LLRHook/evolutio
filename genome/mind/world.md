@@ -33,9 +33,9 @@ world.time;                                // elapsed simulation ticks
 world.laws(patch);                         // hot-update numeric laws
 
 // Zero-copy typed array views into Wasm memory:
-world.segments;                            // Float32Array, stride 8: x, y, radius, angle, kind, hue, energy, creatureIndex
-world.creatures;                           // typed views: id, species, x, y, vx, vy, energy, age, generation, firstSegment, count
-world.field(name);                         // { data: Float32Array, width, height } for "light", "nutrient", "waste"
+world.segments;                            // Float32Array, stride 10: x, y, radius, angle, kind, hue, energy, creatureIndex, parent, flex
+world.creatures;                           // typed views: count, id, species, x, y, vx, vy, energy, age, generation, firstSegment, segmentCount
+world.field(name);                         // { data: Float32Array, width, height } for "light", "nutrient", "waste", "flowX", "flowY"
 world.species();                           // [{ id, name, parent, population, firstSeen, traits }]
 
 // Direct interaction with the water and creatures:
@@ -45,22 +45,28 @@ world.push(i, fx, fy);
 world.feed(x, y, amount);
 world.stir(x, y, dx, dy);
 world.pick(x, y);                          // creature index at (x, y), or -1
-world.inspect(i);                          // readable genome, segments and current senses
+world.inspect(i);                          // readable genome, segments, senses and motor outputs
 
 // Persistence and events:
 const bytes = world.snapshot();            // versioned Uint8Array snapshot
 const restored = await Vita.restore(bytes, laws);
-world.events();                            // births, deaths, kills, new species since last call
+world.events();                            // births, deaths, kills, new_species, extinct, milestone since last call
 ```
+
+## Game & frame file map
+
+- `game/main.js` — table of contents connecting `renderer.js`, `camera.js`, `input.js`, `creature-info.js`, `turning-points.js`, `sound.js`, `rules.js`, `save.js`, `palette.js`, `laws.json`, `vita.js`.
+- `frame/main.js` — connects `coil.js`, `lineage.js`, `litter.js`, `trial.js`, `style.css`.
+- Each file starts with a short header comment explaining what it owns and what is safe to change.
 
 ## Plug-in rules (`game/rules/*.js`)
 
-Rules run between simulation steps. Each module exports:
+Any `.js` file in `game/rules/` loads automatically via `GET /api/rules` and runs between simulation steps:
 
 ```js
 export default {
   name: "fear-of-light",
-  every: 4,                                // run every N ticks
+  every: 4,                                // run every N ticks (set enabled: false to disable)
   apply(world) { /* inspect fields/creatures and apply pushes, feeding, or laws */ }
 };
 ```
