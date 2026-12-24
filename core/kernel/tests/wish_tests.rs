@@ -42,6 +42,15 @@ impl WindowController for RecordingWindowController {
     }
 }
 
+/// A game page is open: it has sent a heartbeat and keeps its event stream. With only the heartbeat
+/// it would count as gone after 2.5 s, which a slow computer takes to get here.
+fn open_page(state: &evolutio::AppState, life: &str) {
+    state.record_frame_alive(Some(life));
+    state
+        .sse_clients
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn write_script(dir: &TempDir, name: &str, body: &str) -> String {
     let path = dir.path().join(name);
     fs::write(&path, body).unwrap();
@@ -138,7 +147,7 @@ else:
         .unwrap()
         .current_life_id()
         .to_string();
-    running.state.record_frame_alive(Some(&init_life));
+    open_page(&running.state, &init_life);
 
     let ps = running.state.clone();
     tokio::spawn(async move {
@@ -220,9 +229,7 @@ async fn b3_stuck_trial_recreates_webview_and_stops_after_one_mind_call() {
         .unwrap()
         .current_life_id()
         .to_string();
-    running.state.record_frame_alive(Some(&init_life));
-    // A frozen page keeps its event stream open; without one it would count as gone.
-    running.state.sse_clients.fetch_add(1, Ordering::Relaxed);
+    open_page(&running.state, &init_life);
     // Age heartbeat past 2.5s so stopped heartbeats register as stuck!
     running.state.frame_health.lock().unwrap().last_alive_ms -= 3000;
 
@@ -280,7 +287,7 @@ async fn b4_hidden_window_waits_without_failing_then_births_on_one_mind_call() {
         .unwrap()
         .current_life_id()
         .to_string();
-    running.state.record_frame_alive(Some(&init_life));
+    open_page(&running.state, &init_life);
 
     let ps = running.state.clone();
     tokio::spawn(async move {
@@ -369,7 +376,7 @@ async fn b5_persistent_watchdog_survives_restart_and_rolls_back() {
             .unwrap()
             .current_life_id()
             .to_string();
-        running.state.record_frame_alive(Some(&prev_life));
+        open_page(&running.state, &prev_life);
 
         let ps = running.state.clone();
         let mut probe_rx = ps.events_tx.subscribe();
@@ -472,7 +479,7 @@ else:
         .unwrap()
         .current_life_id()
         .to_string();
-    running.state.record_frame_alive(Some(&init_life));
+    open_page(&running.state, &init_life);
 
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -794,7 +801,7 @@ sys.stdout.flush()
         .unwrap()
         .current_life_id()
         .to_string();
-    running.state.record_frame_alive(Some(&init_life));
+    open_page(&running.state, &init_life);
 
     let ps = running.state.clone();
     tokio::spawn(async move {
@@ -1106,7 +1113,7 @@ async fn l5_keeper_limit_above_120s_reaches_wish_and_emits_thinking_sign_of_life
         .unwrap()
         .current_life_id()
         .to_string();
-    running.state.record_frame_alive(Some(&init_life));
+    open_page(&running.state, &init_life);
 
     let ps = running.state.clone();
     tokio::spawn(async move {
@@ -1201,7 +1208,7 @@ print('<write path="game/slow_work.js">\nexport const savedWork = 7;\n</write>\n
         .unwrap()
         .current_life_id()
         .to_string();
-    running.state.record_frame_alive(Some(&init_life));
+    open_page(&running.state, &init_life);
 
     // Both candidate AND baseline known-good life fail with noPictureTimeout (simulating overloaded CPU).
     let ps = running.state.clone();
@@ -1331,7 +1338,7 @@ else:
         .unwrap()
         .current_life_id()
         .to_string();
-    running.state.record_frame_alive(Some(&init_life));
+    open_page(&running.state, &init_life);
 
     let allow_pass = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let allow_pass_c = allow_pass.clone();
@@ -1490,7 +1497,7 @@ else:
         .unwrap()
         .current_life_id()
         .to_string();
-    running.state.record_frame_alive(Some(&init_life));
+    open_page(&running.state, &init_life);
 
     let ps = running.state.clone();
     tokio::spawn(async move {
@@ -1666,7 +1673,7 @@ print('<change path="game/crlf_note.txt">\n<old>\nline one\nline two\n</old>\n<n
         .unwrap()
         .current_life_id()
         .to_string();
-    running.state.record_frame_alive(Some(&life_id));
+    open_page(&running.state, &life_id);
     let ps = running.state.clone();
     tokio::spawn(async move {
         let mut rx = ps.events_tx.subscribe();

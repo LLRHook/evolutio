@@ -10,6 +10,15 @@ use evolutio::{RunMode, ServeWindowController, ServerConfig, start_servers};
 use reqwest::header::{COOKIE, ORIGIN, REFERER};
 use tempfile::TempDir;
 
+/// A game page is open: it has sent a heartbeat and keeps its event stream. With only the heartbeat
+/// it would count as gone after 2.5 s, which a slow computer takes to get here.
+fn open_page(state: &evolutio::AppState, life: &str) {
+    state.record_frame_alive(Some(life));
+    state
+        .sse_clients
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn base_cfg(dir: &TempDir, watcher: bool) -> ServerConfig {
     ServerConfig {
         data_dir: dir.path().to_path_buf(),
@@ -410,7 +419,7 @@ async fn hand_edit_watcher_ignores_dotfiles_and_detects_offline_edits() {
     });
 
     // Connect frame -> watcher detects the offline edit automatically!
-    running.state.record_frame_alive(Some(&initial_id));
+    open_page(&running.state, &initial_id);
 
     let hand_ev = tokio::time::timeout(Duration::from_secs(20), async {
         loop {

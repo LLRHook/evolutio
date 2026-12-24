@@ -1,2 +1,6 @@
 [alias]
 xtask = "run --package xtask --"
+
+# A fresh Windows has no Visual C++ runtime, so it is built into the game.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

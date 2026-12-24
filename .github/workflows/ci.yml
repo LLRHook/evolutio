@@ -99,8 +99,12 @@ jobs:
       - name: Build WebAssembly engine
         run: cargo xtask wasm
 
+      - name: Allow the private full disk one test makes
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
       - name: Build release binary
         run: cargo xtask build --release

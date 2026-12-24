@@ -12,6 +12,15 @@ use evolutio::{RunMode, ServeWindowController, ServerConfig, start_servers};
 use reqwest::header::{COOKIE, ORIGIN};
 use tempfile::TempDir;
 
+/// A game page is open: it has sent a heartbeat and keeps its event stream. With only the heartbeat
+/// it would count as gone after 2.5 s, which a slow computer takes to get here.
+fn open_page(state: &evolutio::AppState, life: &str) {
+    state.record_frame_alive(Some(life));
+    state
+        .sse_clients
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn test_cfg(dir: &TempDir) -> ServerConfig {
     ServerConfig {
         data_dir: dir.path().to_path_buf(),
@@ -418,7 +427,7 @@ async fn birth_holds_on_refused_save_silent_game_and_survives_restart() {
             .unwrap()
             .current_life_id()
             .to_string();
-        srv.state.record_frame_alive(Some(&life0));
+        open_page(&srv.state, &life0);
 
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -562,7 +571,7 @@ async fn birth_holds_on_refused_save_silent_game_and_survives_restart() {
             .unwrap()
             .current_life_id()
             .to_string();
-        srv.state.record_frame_alive(Some(&parent_before_silent));
+        open_page(&srv.state, &parent_before_silent);
 
         // Responder answers trials ONLY — NEVER answers saveRequest (silent game)!
         let ps = srv.state.clone();
@@ -1022,7 +1031,7 @@ async fn round2_world_safety_epoch_hand_edit_checkpoints_watchdog_disk_err_queue
                 }
             }
         });
-        srv.state.record_frame_alive(Some(&own_id));
+        open_page(&srv.state, &own_id);
         tokio::time::sleep(Duration::from_millis(1300)).await;
         fs::write(gd.join("game/hand_test.js"), "export const h = 1;\n").unwrap();
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -1185,7 +1194,7 @@ async fn round2_world_safety_epoch_hand_edit_checkpoints_watchdog_disk_err_queue
             .unwrap()
             .current_life_id()
             .to_string();
-        srv2.state.record_frame_alive(Some(&cur_id2));
+        open_page(&srv2.state, &cur_id2);
         tokio::time::sleep(Duration::from_millis(250)).await;
         enqueue_wish(&srv2.state, "after held".into(), 1).await;
         tokio::time::sleep(Duration::from_millis(200)).await;

@@ -14,6 +14,12 @@ if (-not (Test-Path $BinPath)) {
     throw "Binary not found at $BinPath"
 }
 
+# A player's computer may not have the Visual C++ runtime; the game must not need it.
+$BinText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes((Resolve-Path $BinPath).Path))
+if ($BinText -match '(?i)VCRUNTIME140') {
+    throw "$BinPath needs VCRUNTIME140.dll, which a fresh Windows does not have"
+}
+
 $CargoToml = Get-Content (Join-Path $Root "Cargo.toml") -Raw
 if ($CargoToml -match '(?ms)\[workspace\.package\].*?version\s*=\s*"([^"]+)"') {
     $Version = $Matches[1]
