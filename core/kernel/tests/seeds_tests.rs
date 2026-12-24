@@ -3,8 +3,8 @@ use std::io::Write;
 
 use evolutio::embed::embedded_initial_tree;
 use evolutio::seeds::{
-    ExportSeedOptions, MAX_SEED_COMPRESSED_BYTES, export_current_seed, grow_seed_into_store,
-    parse_untrusted_seed, save_seed_file,
+    ExportSeedOptions, MAX_SEED_COMPRESSED_BYTES, current_export_info, export_current_seed,
+    grow_seed_into_store, parse_untrusted_seed, save_seed_file,
 };
 use evolutio::store::{Fate, Life, Store, now_iso8601};
 use flate2::Compression;
@@ -73,6 +73,32 @@ fn a_saved_seed_never_replaces_a_file_and_never_claims_a_file_that_is_not_there(
     );
     assert_eq!(fs::read(home.join("reef.evolutio")).unwrap(), b"one");
     assert!(save_seed_file(b"one", "reef.evolutio", &[(gone, "Downloads folder")]).is_err());
+}
+
+#[test]
+fn an_older_core_nobody_changed_is_no_change_in_a_seed() {
+    let tmp = TempDir::new().unwrap();
+    let mut store = Store::open(tmp.path().to_path_buf()).unwrap();
+    let options = ExportSeedOptions {
+        include_world: false,
+        include_player_memory: false,
+        title: None,
+        note: None,
+    };
+    let mut life = store.current_life().clone();
+    let sha = store.put_object(b"// as another release had it\n").unwrap();
+    life.tree.insert("core/vita/src/species.rs".into(), sha);
+    for (id, core_modified) in [("life-old-release", false), ("life-own-core", true)] {
+        life.id = id.into();
+        life.core_modified = core_modified;
+        store.append_life(life.clone()).unwrap();
+        store.set_current_life(id, true).unwrap();
+        let changed = &current_export_info(&store).core_changed_files;
+        assert_eq!(changed.is_empty(), !core_modified, "{id}: {changed:?}");
+        let (bytes, _, _) = export_current_seed(&store, &options).unwrap();
+        let seed = parse_untrusted_seed(&bytes).unwrap();
+        assert_eq!(seed.inspection.includes_core_changes, core_modified, "{id}");
+    }
 }
 
 #[test]

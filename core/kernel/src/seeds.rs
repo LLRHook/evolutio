@@ -146,7 +146,7 @@ pub fn current_export_info(store: &Store) -> SeedExportInfo {
         .and_then(|sha| store.get_object(sha).ok())
         .is_some_and(|b| !String::from_utf8_lossy(&b).trim().is_empty());
     let embedded = embedded_initial_tree().unwrap_or_default();
-    let core_changed_files = diff_changed_core_files(store, &life.tree, &embedded);
+    let core_changed_files = diff_changed_core_files(store, life, &embedded);
     SeedExportInfo {
         life: life.id.clone(),
         title: life.title.clone(),
@@ -159,13 +159,18 @@ pub fn current_export_info(store: &Store) -> SeedExportInfo {
     }
 }
 
+/// The core files the player's game changed. A core nobody changed may still differ from this
+/// program's: it is the one of the release that made the version.
 fn diff_changed_core_files(
     store: &Store,
-    tree: &BTreeMap<String, String>,
+    life: &Life,
     embedded: &BTreeMap<String, Vec<u8>>,
 ) -> Vec<String> {
     let mut changed = Vec::new();
-    for (path, sha) in tree {
+    if !life.core_modified && life.custom_core_id.is_none() {
+        return changed;
+    }
+    for (path, sha) in &life.tree {
         if !path.starts_with("core/") {
             continue;
         }
@@ -188,7 +193,7 @@ pub fn export_current_seed(
 ) -> Result<(Vec<u8>, String, SeedManifest), String> {
     let life = store.current_life();
     let embedded = embedded_initial_tree()?;
-    let core_changed_files = diff_changed_core_files(store, &life.tree, &embedded);
+    let core_changed_files = diff_changed_core_files(store, life, &embedded);
     let core_changed_set: BTreeSet<&str> = core_changed_files.iter().map(String::as_str).collect();
 
     let mut world_omitted_reason: Option<String> = None;

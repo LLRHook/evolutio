@@ -943,10 +943,14 @@ sys.stdout.flush()
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
 
     // --- Part C: Keeper -> Limits time limit actually reaches a wish, and gives plain error ---
+    let started = tmp.path().join("slow_silent_started");
     let sleep_script = write_script(
         &tmp,
         "slow_silent.py",
-        "import sys, time; sys.stdin.read(); time.sleep(10); print('<done title=\"Late\">Late</done>')\n",
+        &format!(
+            "import sys, time; open({:?}, 'w').close(); sys.stdin.read(); time.sleep(10); print('<done title=\"Late\">Late</done>')\n",
+            started.to_string_lossy()
+        ),
     );
     {
         // Legacy saved mind with timeout_secs: 120 must follow the Keeper -> Limits value (5s)!
@@ -987,8 +991,16 @@ sys.stdout.flush()
         .unwrap();
     assert_eq!(lim_resp.status(), 200);
 
-    let start_to = std::time::Instant::now();
     let w_to = enqueue_wish(&running.state, "silent timeout check".into(), 1).await;
+    // The limit is for the mind, not for copying the files before it is asked.
+    for _ in 0..400 {
+        if started.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(started.exists(), "the mind must be asked");
+    let start_to = std::time::Instant::now();
     let fail_reason = tokio::time::timeout(Duration::from_secs(25), async {
         loop {
             let ev = events.recv().await.unwrap();
@@ -1308,7 +1320,7 @@ except FileNotFoundError:
 open({rf:?}, "a").write(f"{{n+1}}\n")
 
 if "<resume>" in prompt:
-    open({rsf:?}, "w").write(prompt)
+    open({rsf:?}, "w", encoding="utf-8", errors="replace").write(prompt)
     # Read the file created in the previous attempt to confirm it is still on disk!
     if "export const partialWork = 99;" in prompt:
         print('<write path="game/fixed.js">\nexport const ok = true;\n</write>\n<done title="Resumed">Fixed from saved work.</done>')
@@ -1587,8 +1599,18 @@ with open({log:?}, "a") as f:
     );
     configure_command_mind(&running.state, &litter_script);
     let w3 = enqueue_wish(&running.state, "three builds".into(), 3).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    for _ in 0..400 {
+        let asked = fs::read_to_string(&log_file).unwrap_or_default();
+        if asked.matches("asked").count() == 3
+            && running.state.pending_core_build.lock().await.is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let logged = fs::read_to_string(&log_file).unwrap_or_default();
+    assert_eq!(logged.matches("asked").count(), 3, "{logged:?}");
     assert!(
         !logged.contains("declined"),
         "unanswered queued litter build requests must NEVER be marked declined: {logged:?}"
@@ -1745,12 +1767,15 @@ print('<change path="game/crlf_note.txt">\n<old>\nline one\nline two\n</old>\n<n
             .unwrap();
     }
     let w_hang = enqueue_wish(&running.state, "hang".into(), 1).await;
-    let t0 = std::time::Instant::now();
-    tokio::time::timeout(Duration::from_secs(25), async {
+    let t0 = tokio::time::timeout(Duration::from_secs(25), async {
+        let mut spoke = None;
         loop {
             let ev = evs.recv().await.unwrap();
+            if ev.event == "say" && ev.data["wish"] == w_hang && ev.data["text"] == "hi" {
+                spoke = Some(std::time::Instant::now());
+            }
             if ev.event == "failed" && ev.data["wish"] == w_hang {
-                break;
+                break spoke.expect("the mind must have spoken before it hung");
             }
         }
     })
