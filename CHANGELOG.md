@@ -2,7 +2,7 @@
 
 All notable changes to Evolutio are recorded here.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-24
 
 ### Added
 - **Living artificial-life world (`core/vita` + `genome/game`)**: A deterministic WebAssembly simulation of evolving segmented creatures with muscles, eyes, touch, chemosensors, fields, predation, shell armour, and species naming, presented under a WebGL2 Rheinberg microscope with gentle sound and direct feed, stir, inspect, and follow interactions.

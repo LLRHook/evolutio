@@ -77,6 +77,9 @@ async function runNativeCase({ name, disp, beforeOpen, setupGenome, afterBoot })
     }
     const result = await afterBoot({ dataDir, homeDir, openedFile, logs: () => logs, bwPort, app });
     return { result, logs };
+  } catch (err) {
+    console.log(`The app's last words (${name}):\n${logs.split("\n").slice(-25).join("\n")}`);
+    throw err;
   } finally {
     app.kill("SIGKILL");
     bw.kill("SIGKILL");
@@ -264,9 +267,20 @@ if (!evo.trial) {
     },
   });
   async function doneBringsTheGame(what, bwPort, logs) {
-    const before = beats(logs);
-    await pressInKeeper(DONE, bwPort, EVIDENCE_DIR);
-    await waitFor(`${what}: the game after Done`, () => beats(logs) > before, 10000);
+    const before = [beats(logs), made(logs)];
+    // The log tells whether Done was pressed at all: on a busy machine the remote display may lose
+    // a key. Once it was pressed, the game must come back; that is never tried again.
+    for (let i = 1; ; i++) {
+      await pressInKeeper(DONE, bwPort, EVIDENCE_DIR);
+      try {
+        await waitFor(`${what}: Done pressed`, () => made(logs) > before[1], 2500);
+        break;
+      } catch (err) {
+        if (i === 3) throw err;
+        console.log(`note: ${what}: Done was not reached, pressing again`);
+      }
+    }
+    await waitFor(`${what}: the game after Done`, () => beats(logs) > before[0], 10000);
     console.log(`PASS native Done brings the game back (${what})`);
   }
   const recovery = runNativeCase({
