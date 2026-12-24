@@ -217,7 +217,12 @@ fn build_all(extra_args: &[String]) -> Result<(), String> {
 
     let root = repo_root()?;
     let tgt = target_dir(&root);
-    let encoded_flags = remapped_rustflags(&root, &tgt);
+    let mut encoded_flags = remapped_rustflags(&root, &tgt);
+    // A fresh Windows has no Visual C++ runtime, so it is built into the game. Not in
+    // .cargo/config.toml: Cargo ignores flags there when these are given.
+    if cfg!(all(windows, target_env = "msvc")) {
+        encoded_flags.push_str("\x1f-Ctarget-feature=+crt-static");
+    }
     let mut cmd = Command::new(cargo_bin());
     cmd.current_dir(&root)
         .env("CARGO_ENCODED_RUSTFLAGS", &encoded_flags)
