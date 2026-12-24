@@ -5,6 +5,7 @@ const KEEPER_CSS: &str = include_str!("../../assets/keeper/keeper.css");
 const KEEPER_JS: &str = include_str!("../../assets/keeper/keeper.js");
 const FONT_WOFF2: &[u8] = include_bytes!("../../assets/fonts/FamiljenGrotesk.woff2");
 const FONT_LICENSE: &str = include_str!("../../assets/fonts/OFL.txt");
+const LICENSE: &str = include_str!(concat!(env!("OUT_DIR"), "/LICENSE"));
 const THIRD_PARTY_LICENSES: &str = include_str!(concat!(env!("OUT_DIR"), "/THIRD-PARTY-LICENSES"));
 
 pub async fn serve_css() -> Response {
@@ -39,6 +40,10 @@ pub async fn serve_font() -> Response {
 
 pub async fn serve_font_license() -> Response {
     licence_page("SIL Open Font Licence", FONT_LICENSE)
+}
+
+pub async fn serve_license() -> Response {
+    licence_page("Licence", LICENSE)
 }
 
 pub async fn serve_third_party_licenses() -> Response {
@@ -89,7 +94,7 @@ fn render_shell(active_page: &str, title: &str, body_html: &str) -> Html<String>
     <p id="status-line" class="status-line" role="status" aria-live="polite"></p>
     {body_html}
     <footer class="colophon">
-      Typeface: Familjen Grotesk (<a href="/fonts/OFL.txt">SIL Open Font Licence</a>) &middot; <a href="/third-party-licenses">Third-party licences</a>.
+      Evolutio is free to use, change and share (<a href="/license">MIT licence</a>) &middot; Typeface: Familjen Grotesk (<a href="/fonts/OFL.txt">SIL Open Font Licence</a>) &middot; <a href="/third-party-licenses">Third-party licences</a>.
     </footer>
   </main>
   <script src="/keeper.js"></script>

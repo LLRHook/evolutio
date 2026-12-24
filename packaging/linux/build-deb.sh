@@ -44,6 +44,7 @@ for sz in 16 32 48 64 128 256 512; do
   fi
 done
 install -m 0644 "$ROOT/core/kernel/assets/fonts/OFL.txt" "$DATA/usr/share/doc/evolutio/FamiljenGrotesk-OFL.txt"
+install -m 0644 "$ROOT/LICENSE" "$DATA/usr/share/doc/evolutio/copyright"
 install -m 0644 "$ROOT/THIRD-PARTY-LICENSES" "$DATA/usr/share/doc/evolutio/THIRD-PARTY-LICENSES"
 
 INSTALLED_KB="$(du -sk "$DATA" | awk '{print $1}')"

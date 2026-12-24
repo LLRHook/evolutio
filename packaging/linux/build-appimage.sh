@@ -42,6 +42,7 @@ install -m 0644 "$ROOT/packaging/icons/evolutio-256.png" "$APPDIR/usr/share/icon
 install -m 0644 "$ROOT/packaging/icon.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/evolutio.svg"
 ln -sf evolutio.png "$APPDIR/.DirIcon"
 install -m 0644 "$ROOT/core/kernel/assets/fonts/OFL.txt" "$APPDIR/usr/share/doc/evolutio/FamiljenGrotesk-OFL.txt"
+install -m 0644 "$ROOT/LICENSE" "$APPDIR/usr/share/doc/evolutio/LICENSE"
 install -m 0644 "$ROOT/THIRD-PARTY-LICENSES" "$APPDIR/usr/share/doc/evolutio/THIRD-PARTY-LICENSES"
 
 cat > "$APPDIR/AppRun" <<'EOF'

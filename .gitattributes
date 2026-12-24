@@ -19,6 +19,7 @@
 *.svg text eol=lf
 *.ps1 text eol=lf
 *.iss text eol=lf
+LICENSE text eol=lf
 THIRD-PARTY-LICENSES text eol=lf
 
 *.png binary -eol

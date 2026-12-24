@@ -6,7 +6,7 @@ Evolutio is a living dish of artificial creatures that evolve on their own and r
 
 ## How to start
 
-Download the latest build for your system from the Releases page:
+Download the latest build for your system from the [Releases page](https://github.com/LLRHook/evolutio/releases/latest):
 
 - **Linux**: `Evolutio-<version>-x86_64.AppImage` (portable) or `evolutio_<version>_amd64.deb` (Debian / Ubuntu).
   - AppImage: `chmod +x Evolutio-*.AppImage && ./Evolutio-*.AppImage`
@@ -75,7 +75,7 @@ Because an AI writes code that runs inside your game, Evolutio separates the gam
 
 - **Lineage**: Open the coil and choose **Lineage** to see every version of your game as a growing tree of round portraits. Click any earlier version to return to it and branch in a new direction. Nothing later is erased.
 - **Emergency recovery**: Press **Ctrl+Shift+Backspace** (**Cmd+Shift+Backspace** on macOS) at any time, even if a change broke the screen or froze the game, or launch **Recover Evolutio** (Linux desktop action) / **Evolutio Recovery** (Windows Start menu) / `evolutio --recover`. In **Recovery** you can return to any earlier version or bring back an earlier saved moment of your world (the moment you replace is kept too).
-- **Seeds**: Open **Seeds** in the Keeper to export your game as a single `.evolutio` file, saved in your Downloads folder (with or without your living world; your personal notes in `memory/player.md` are never exported unless you explicitly check the box) or grow a seed someone shared with you.
+- **Seeds**: Open **Seeds** in the Keeper to export your game as a single `.evolutio` file, saved in your Downloads folder, or your home folder if there is none (with or without your living world; your personal notes in `memory/player.md` are never exported unless you explicitly check the box) or grow a seed someone shared with you.
 
 ---
 
@@ -113,8 +113,8 @@ Further technical docs: [docs/DESIGN.md](docs/DESIGN.md), [docs/ARCHITECTURE.md]
 
 ---
 
-## Licensing and third-party notices
+## Licence and third-party notices
 
-A project licence for Evolutio itself has not been published yet; all rights remain with the project owner until a licence is added.
+Evolutio is released under the [MIT licence](LICENSE): use it, change it and share it, as long as its copyright notice stays with the copies.
 
 Full licence texts and notices for all bundled third-party Rust crates and the Familjen Grotesk typeface (SIL Open Font License 1.1) are collected in [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES), shipped inside every release package, and linked from the Keeper footer.

@@ -1614,6 +1614,7 @@ async fn round2_crlf_closed_stdout_retry_count_and_ask_error() {
             || rel.ends_with(".md")
             || rel.ends_with(".txt")
             || rel.ends_with(".svg")
+            || rel.ends_with("LICENSE")
             || rel.ends_with("THIRD-PARTY-LICENSES");
         if is_text {
             assert!(

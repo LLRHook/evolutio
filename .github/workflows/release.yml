@@ -94,10 +94,12 @@ jobs:
           rm -rf "$WORK"
           mkdir -p "$WORK/deb" "$WORK/appimage"
           (cd "$WORK/deb" && ar x "$DEB_ABS" && tar -xzf data.tar.gz)
+          test -f "$WORK/deb/usr/share/doc/evolutio/copyright"
           test -f "$WORK/deb/usr/share/doc/evolutio/THIRD-PARTY-LICENSES"
           "$WORK/deb/usr/bin/evolutio" --version
           "$WORK/deb/usr/bin/evolutio" --self-test
           (cd "$WORK/appimage" && "$APPIMAGE_ABS" --appimage-extract >/dev/null)
+          test -f "$WORK/appimage/squashfs-root/usr/share/doc/evolutio/LICENSE"
           test -f "$WORK/appimage/squashfs-root/usr/share/doc/evolutio/THIRD-PARTY-LICENSES"
           "$WORK/appimage/squashfs-root/AppRun" --version
           "$WORK/appimage/squashfs-root/AppRun" --self-test
@@ -199,6 +201,7 @@ jobs:
           mkdir -p "$WORK"
           ditto -x -k "$ZIP_ABS" "$WORK"
           codesign --verify --deep --strict --verbose=2 "$WORK/Evolutio.app"
+          test -f "$WORK/Evolutio.app/Contents/Resources/LICENSE"
           test -f "$WORK/Evolutio.app/Contents/Resources/THIRD-PARTY-LICENSES"
 
       - name: Upload macOS artifacts

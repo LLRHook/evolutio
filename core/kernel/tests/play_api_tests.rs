@@ -269,6 +269,19 @@ async fn portrait_put_stores_png_for_known_life_and_rejects_trial_and_bad_bytes(
         .await
         .unwrap();
     assert!(minds_html.contains("/third-party-licenses"));
+    assert!(minds_html.contains(r#"href="/license""#));
+    let own = client
+        .get(format!("{keeper_origin}/license"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        own.contains("MIT License") && own.contains("Permission is hereby granted"),
+        "Keeper /license must serve Evolutio's own licence"
+    );
 
     srv.shutdown.cancel();
 }

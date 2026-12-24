@@ -44,25 +44,21 @@ fn main() {
         add_file(&mut builder, &workspace_lock, Path::new("core/Cargo.lock"));
     }
 
-    // Embed THIRD-PARTY-LICENSES into OUT_DIR for Keeper `/third-party-licenses` AND into
-    // `core/THIRD-PARTY-LICENSES` so in-game kernel rebuilds compile cleanly from staged core/.
-    let licenses_src = [
-        repo_root.join("THIRD-PARTY-LICENSES"),
-        repo_root.join("core/THIRD-PARTY-LICENSES"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file());
-    let out_licenses = out_dir.join("THIRD-PARTY-LICENSES");
-    if let Some(src) = licenses_src {
-        println!("cargo:rerun-if-changed={}", src.display());
-        fs::copy(&src, &out_licenses).expect("copy THIRD-PARTY-LICENSES to OUT_DIR");
-        add_file(&mut builder, &src, Path::new("core/THIRD-PARTY-LICENSES"));
-    } else {
-        fs::write(
-            &out_licenses,
-            b"Third-party licence texts are bundled in THIRD-PARTY-LICENSES.\n",
-        )
-        .expect("write fallback THIRD-PARTY-LICENSES");
+    // Embed the licence texts into OUT_DIR for their Keeper pages AND into `core/`, so in-game
+    // kernel rebuilds compile cleanly from staged core/ and keep the notices.
+    for name in ["LICENSE", "THIRD-PARTY-LICENSES"] {
+        let src = [repo_root.join(name), repo_root.join("core").join(name)]
+            .into_iter()
+            .find(|p| p.is_file());
+        let out = out_dir.join(name);
+        if let Some(src) = src {
+            println!("cargo:rerun-if-changed={}", src.display());
+            fs::copy(&src, &out).expect("copy licence text to OUT_DIR");
+            add_file(&mut builder, &src, &Path::new("core").join(name));
+        } else {
+            fs::write(&out, format!("The text belongs in the file {name}.\n"))
+                .expect("write fallback licence text");
+        }
     }
 
     let encoder = builder.into_inner().expect("finish tar");

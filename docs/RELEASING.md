@@ -14,7 +14,7 @@ Run a full privacy and secret check over the repository and Git history before p
 
 1. Confirm no API keys, tokens, credentials, private emails, hostnames, or local filesystem paths appear in tracked files or commit messages.
 2. Confirm `THIRD-PARTY-LICENSES` is up to date with `Cargo.lock` (`bash packaging/generate-licenses.sh`) and bundled in every release package alongside `core/kernel/assets/fonts/OFL.txt`.
-3. Confirm a licence decision has been made by the project owner before publishing if you intend to grant reuse rights; until then, do not add or imply a licence file.
+3. Confirm `LICENSE` (MIT) is bundled in every release package.
 
 ## Pre-release verification
 

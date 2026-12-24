@@ -69,6 +69,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/keeper.js", get(pages::serve_js))
         .route("/fonts/FamiljenGrotesk.woff2", get(pages::serve_font))
         .route("/fonts/OFL.txt", get(pages::serve_font_license))
+        .route("/license", get(pages::serve_license))
         .route(
             "/third-party-licenses",
             get(pages::serve_third_party_licenses),
