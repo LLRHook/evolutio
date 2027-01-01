@@ -1,18 +1,28 @@
 use std::collections::BTreeMap;
 use std::fs;
+#[cfg(unix)]
 use std::io::{BufRead, BufReader};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use evolutio::core_rebuild::{
-    CoreBuildArtifact, CoreBuildKind, CoreState, DEFAULT_ALIVE_TIMEOUT_SECS, activate_rebuilt_core,
-    activate_rebuilt_core_for_tree, classify_core_changes, core_binary_path, core_tree_hash,
-    detect_build_capabilities, detect_toolchain, install_private_toolchain, load_core_state,
-    run_core_build, save_core_state, sync_core_for_life, trim_compiler_errors,
+    CoreBuildArtifact, CoreBuildKind, DEFAULT_ALIVE_TIMEOUT_SECS, activate_rebuilt_core_for_tree,
+    classify_core_changes, core_binary_path, core_tree_hash, detect_build_capabilities,
+    detect_toolchain, install_private_toolchain, load_core_state, run_core_build,
+    sync_core_for_life, trim_compiler_errors,
 };
+#[cfg(unix)]
+use evolutio::core_rebuild::{CoreState, activate_rebuilt_core, save_core_state};
 use evolutio::embed::embedded_initial_tree;
+#[cfg(unix)]
 use evolutio::security::KEEPER_TOKEN_HEADER;
-use evolutio::store::{Fate, Life, Store, StoreMeta, now_iso8601, sha256_hex};
+use evolutio::store::{Fate, Life, now_iso8601};
+#[cfg(unix)]
+use evolutio::store::{Store, StoreMeta, sha256_hex};
+#[cfg(unix)]
 use reqwest::header::{COOKIE, ORIGIN};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;

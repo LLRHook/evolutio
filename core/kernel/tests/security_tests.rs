@@ -6,7 +6,7 @@ use evolutio::paths::{normalize_genome_path, normalize_http_subpath};
 use evolutio::proxy::start_refusing_proxy;
 use evolutio::security::{KEEPER_CSP, KEEPER_TOKEN_HEADER, PLAY_COOKIE_NAME, PLAY_CSP};
 use evolutio::{RunMode, ServeWindowController, ServerConfig, start_servers};
-use reqwest::header::{COOKIE, HOST, ORIGIN};
+use reqwest::header::{COOKIE, ORIGIN};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -452,7 +452,10 @@ async fn two_origins_tokens_cookies_host_origin_csp_and_boundary_hardening() {
         let sym_resp = client
             .get(format!("{play_base}/at/cand-symlink/game/escape.txt"))
             .header(COOKIE, &play_cookie)
-            .header(HOST, format!("127.0.0.1:{}", running.play_addr.port()))
+            .header(
+                reqwest::header::HOST,
+                format!("127.0.0.1:{}", running.play_addr.port()),
+            )
             .send()
             .await
             .unwrap();
