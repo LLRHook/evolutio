@@ -5,8 +5,8 @@
 
 use crate::fields::{Fields, MAX_GRID, MIN_GRID};
 use crate::genome::{
-    BRAIN_INPUTS, BRAIN_OUTPUTS, BrainGenome, Genome, MAX_HIDDEN, MIN_HIDDEN, SegmentGene,
-    SegmentKind,
+    BRAIN_INPUTS, BRAIN_OUTPUTS, BrainGenome, Genome, MAX_HIDDEN, MIN_HIDDEN, MIN_TAPER_RADIUS,
+    SegmentGene, SegmentKind,
 };
 use crate::laws::Laws;
 use crate::math::{Rng, crc32};
@@ -558,7 +558,7 @@ pub fn decode_snapshot(bytes: &[u8], laws_patch: Option<&str>) -> Option<World> 
             let svy = r.f32()?;
             let angle = r.f32()?;
             let omega = r.f32()?;
-            let base_radius = r.f32()?.clamp(2.0, 20.0);
+            let base_radius = r.f32()?.clamp(MIN_TAPER_RADIUS, 20.0);
             let rest_angle = r.f32()?;
             let spacing = r.f32()?.clamp(0.4, 1.5);
             let stiffness = r.f32()?.clamp(0.2, 3.0);

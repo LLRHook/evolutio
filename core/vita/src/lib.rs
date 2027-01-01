@@ -167,6 +167,32 @@ mod tests {
     }
 
     #[test]
+    fn a_tapered_tail_keeps_its_shape_and_future_after_loading() {
+        let mut original = World::new(7, Laws::default());
+        let mut worm = Genome::first_cell();
+        worm.segments[0].radius = 3.2;
+        worm.segments[0].repeat = 5;
+        worm.segments[0].scale = 0.7;
+        let body = serde_json::to_string(&worm).unwrap();
+        let index = original.spawn_json(&body, 620.0, 450.0);
+        assert!(index >= 0);
+        original.step(12);
+        let tail = &original.creatures[index as usize].segs;
+        assert!(tail.iter().any(|segment| segment.base_radius < 2.0));
+
+        let snapshot = encode_snapshot(&original);
+        let mut restored = decode_snapshot(&snapshot, None).unwrap();
+        let copied = &restored.creatures[index as usize].segs;
+        for (before, after) in tail.iter().zip(copied) {
+            assert_eq!(before.base_radius, after.base_radius);
+        }
+        assert!(encode_snapshot(&restored) == snapshot);
+        original.step(240);
+        restored.step(240);
+        assert_eq!(original.state_hash(), restored.state_hash());
+    }
+
+    #[test]
     fn deterministic_repeat_and_exact_snapshot_restore() {
         let mut a = World::new(42, Laws::default());
         let mut b = World::new(42, Laws::default());
