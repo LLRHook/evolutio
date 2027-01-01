@@ -11,6 +11,9 @@ pub const BRAIN_OUTPUTS: usize = 4;
 pub const MAX_HIDDEN: usize = 10;
 pub const MIN_HIDDEN: usize = 2;
 
+/// Repeated segments can taper below the smallest root segment.
+pub(crate) const MIN_TAPER_RADIUS: f32 = 1.6;
+
 /// The eight heritable segment kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -442,7 +445,7 @@ impl Genome {
                           channel_offset: usize,
                           hue_shift: f32| {
             let mut cur_parent = parent_idx;
-            let mut cur_r = base_r.clamp(1.6, 20.0);
+            let mut cur_r = base_r.clamp(MIN_TAPER_RADIUS, 20.0);
             let reps = g.repeat.clamp(1, 8) as usize;
             let base_gain = g.muscle_gain * gain_sign;
 
@@ -483,7 +486,7 @@ impl Genome {
                 });
                 nodes.push((idx, sign));
                 cur_parent = idx as i16;
-                cur_r = (cur_r * g.scale).clamp(1.6, 20.0);
+                cur_r = (cur_r * g.scale).clamp(MIN_TAPER_RADIUS, 20.0);
             }
         };
 
@@ -511,7 +514,7 @@ impl Genome {
                 nodes.push((idx0, 1));
                 let reps = g.repeat.clamp(1, 8) as usize;
                 let mut cur_parent = idx0 as i16;
-                let mut cur_r = (g.radius * g.scale).clamp(1.6, 20.0);
+                let mut cur_r = (g.radius * g.scale).clamp(MIN_TAPER_RADIUS, 20.0);
                 for k in 1..reps {
                     if out.len() >= cap {
                         break;
@@ -537,7 +540,7 @@ impl Genome {
                     });
                     nodes.push((idx, 1));
                     cur_parent = idx as i16;
-                    cur_r = (cur_r * g.scale).clamp(1.6, 20.0);
+                    cur_r = (cur_r * g.scale).clamp(MIN_TAPER_RADIUS, 20.0);
                 }
                 gene_nodes.push(nodes);
                 continue;

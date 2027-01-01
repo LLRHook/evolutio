@@ -1553,25 +1553,23 @@ fn detect_windows_msvc_linker() -> bool {
     }
     let vswhere =
         PathBuf::from(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
-    if vswhere.is_file() {
-        if let Ok(out) = Command::new(vswhere)
-            .args([
-                "-latest",
-                "-products",
-                "*",
-                "-requires",
-                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-                "-property",
-                "installationPath",
-            ])
-            .output()
-        {
-            if out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
-                return true;
-            }
-        }
+    if !vswhere.is_file() {
+        return false;
     }
-    false
+    Command::new(vswhere)
+        .args([
+            "-latest",
+            "-products",
+            "*",
+            "-requires",
+            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            "-property",
+            "installationPath",
+        ])
+        .output()
+        .is_ok_and(|out| {
+            out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+        })
 }
 
 fn find_system_cargo() -> Option<PathBuf> {
@@ -2448,6 +2446,7 @@ pub fn trim_compiler_errors(raw: &str, max_bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
     #[cfg(unix)]

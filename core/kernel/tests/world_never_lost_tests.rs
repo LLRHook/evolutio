@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -803,9 +804,10 @@ finally:
 #[tokio::test]
 async fn round2_world_safety_epoch_hand_edit_checkpoints_watchdog_disk_err_queue_and_switch() {
     use evolutio::wish::{
-        ProbeReport, arm_frame_watchdog, deliver_birth_decision, deliver_probe_report,
-        deliver_save_answer, enqueue_wish,
+        ProbeReport, deliver_birth_decision, deliver_probe_report, deliver_save_answer,
     };
+    #[cfg(unix)]
+    use evolutio::wish::{arm_frame_watchdog, enqueue_wish};
 
     // 1. Finding 8: Restoring a moment bumps saveEpoch and refuses stale outgoing PUT /api/save with 409.
     {

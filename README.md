@@ -87,13 +87,25 @@ Evolutio is a small Rust workspace paired with plain browser ES modules (no Node
 core/
   vita/      Deterministic artificial-life simulation (native + wasm32)
   kernel/    Native window (tao + wry), dual-origin loopback servers, store, minds, wish loop, keeper, core rebuilds, seeds
-  xtask/     Build helper (`cargo xtask wasm`, `cargo xtask build`)
+  xtask/     Build helper (`cargo xtask wasm`, `cargo xtask skies`, `cargo xtask build`)
 genome/
   game/      WebGL2 Rheinberg renderer, rules, sound, controls, save wrapper
   frame/     The coil, first light, lineage tree, litter dishes, trial host
   bridge/    `evo.js` bridge between game/frame and kernel
   mind/      Guides and protocol read by the connected AI
   memory/    What the game has learned about its player
+```
+
+### Try two skies
+
+Watch the same creatures for twenty seconds under two different lights. Pick **Brighter** or **Dimmer** for the second world, or **Same** to check that both sides stay in step. Drag the time slider back to see where the two groups first diverge. Try it with all five starting worlds.
+
+Build the comparison with the Rust setup below. Open `dist/two-skies.html` in a recent browser. The whole game is in that one file, including the engine and its licence notices. It works offline, uses no AI and leaves your saved world alone. A simpler drawing mode is available automatically without WebGL 2.
+
+```bash
+cargo xtask skies
+# Optional check with Node 22 or later
+node tests/browser/check_skies.mjs
 ```
 
 ### Building from source

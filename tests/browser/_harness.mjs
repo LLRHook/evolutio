@@ -27,6 +27,29 @@ export async function waitFor(label, fn, limitMs = 30000, intervalMs = 200) {
   );
 }
 
+// A close request is acknowledged before the old page has necessarily gone
+// away. A replacement play frame tries to claim the window lock only once.
+export async function closeSuiteTab(tab, port, request = fetch) {
+  const id = tab.targetId;
+  if (!id) throw new Error("The test tab has no target id");
+  tab.close();
+  const root = `http://127.0.0.1:${port}/json`;
+  const reply = await request(`${root}/close/${encodeURIComponent(id)}`, {
+    signal: AbortSignal.timeout(3000),
+  });
+  if (!reply.ok) throw new Error(`The browser could not close the test tab (HTTP ${reply.status})`);
+  await reply.text();
+  await waitFor("the previous test tab to close", async () => {
+    const res = await request(`${root}/list`, { signal: AbortSignal.timeout(2000) });
+    if (!res.ok) throw new Error(`The browser could not list its test tabs (HTTP ${res.status})`);
+    const tabs = await res.json();
+    if (!Array.isArray(tabs) || tabs.some((t) => typeof t?.id !== "string")) {
+      throw new Error("Unexpected list of browser tabs");
+    }
+    return !tabs.some((t) => t.id === id);
+  }, 3000, 50);
+}
+
 export class CdpClient {
   constructor(wsUrl) {
     this.ws = new WebSocket(wsUrl);

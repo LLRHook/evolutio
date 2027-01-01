@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Two skies · Evolutio</title>
+  <style>/* theme */</style>
+  <script type="importmap">{"imports":{__MODULES__}}</script>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="title">
+        <svg width="53" height="46" viewBox="0 0 53 46" fill="none" aria-hidden="true">
+          <path d="M4 41C17 35 15 8 31 6C54 2 55 37 34 36C17 35 20 13 33 14C45 15 43 30 34 28C28 27 30 21 34 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+        <span>Evolutio</span>
+      </div>
+      <button id="new" type="button" disabled>New pair</button>
+    </header>
+    <h1>Two skies</h1>
+    <p class="intro">One world, copied twice. Change the light in the second and see where their paths divide.</p>
+    <div id="loading" role="status">Opening the two worlds…</div>
+    <noscript>Open this page in a browser with JavaScript and WebAssembly enabled to play.</noscript>
+    <section class="dishes" aria-label="Living worlds" hidden>
+      <figure>
+        <button type="button" class="lens" aria-label="First world close view" aria-pressed="false" aria-describedby="lens-hint">
+          <canvas width="420" height="420" id="left" aria-label="First world in steady light"></canvas>
+        </button>
+        <figcaption><span>Steady light</span><strong id="left-count"></strong></figcaption>
+      </figure>
+      <figure>
+        <button type="button" class="lens" aria-label="Second world close view" aria-pressed="false" aria-describedby="lens-hint">
+          <canvas width="420" height="420" id="right" aria-label="Second world in the light you select"></canvas>
+        </button>
+        <figcaption><span id="right-sky">Brighter</span><strong id="right-count"></strong></figcaption>
+      </figure>
+    </section>
+    <p id="result" aria-live="polite" aria-atomic="true"></p>
+    <section id="controls" aria-label="Playback" hidden>
+      <div class="rail">
+        <button id="run" class="action" type="button">Play</button>
+        <label class="visually-hidden" for="time">Time in both worlds</label>
+        <input type="range" id="time" min="0" max="1200" value="0" step="1">
+        <span id="clock" aria-hidden="true">0 / 20 s</span>
+        <button id="end" type="button">See the end</button>
+      </div>
+      <div class="choices" role="group" aria-label="Light in the second world">
+        <span>Second sky</span>
+        <button data-power="0.78" aria-pressed="false">Dimmer</button>
+        <button data-power="1" aria-pressed="false">Same</button>
+        <button data-power="1.22" aria-pressed="true">Brighter</button>
+      </div>
+      <p class="aside" id="lens-hint">Tap a world to see the same spot up close in both. Tap again to pull back.</p>
+    </section>
+    <details>
+      <summary>How it works</summary>
+      <p>Each pair starts with a different tiny world. After a head start, both dishes get an exact copy. The first keeps its light. The second gets up to 22% more or less for the entire run, even when you change it halfway through.</p>
+      <p>Choose the same light and check if the worlds match. Each second advances sixty steps. You can pause, jump to the end, or play those same steps again. The lenses follow the group at the same scale. The numbers include every living creature.</p>
+      <p>This is a game with imaginary creatures. It runs entirely here. Closing the page forgets the pair. Your saved worlds stay separate.</p>
+    </details>
+    <footer>
+      <span id="pair"></span>
+      <details>
+        <summary>Credits</summary>
+        <pre><!-- notices --></pre>
+      </details>
+    </footer>
+  </main>
+  <script type="application/octet-stream" id="engine">__ENGINE__</script>
+  <script type="application/octet-stream" id="laws">__LAWS__</script>
+  <script type="module">/* play */</script>
+</body>
+</html>

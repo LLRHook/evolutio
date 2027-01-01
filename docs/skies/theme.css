@@ -1,0 +1,84 @@
+@font-face {
+  font-family: "Familjen Grotesk";
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("data:font/woff2;base64,__FONT__") format("woff2");
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+html { min-height: 100%; background: var(--field-edge, Canvas); color: var(--specimen, CanvasText) }
+body {
+  margin: 0; font: 18px/1.35 "Familjen Grotesk", sans-serif;
+  min-height: 100vh; text-align: center;
+  background: radial-gradient(ellipse at 50% 39%,var(--field-center),var(--field-edge) 82%);
+}
+main { width: min(94%, 1050px); margin: auto; padding: 20px 0 24px }
+header, footer, .title, .rail, .choices, figcaption { display: flex; align-items: center }
+header, footer, figcaption { justify-content: space-between }
+.title { gap: 6px; font-size: 1.2rem; font-weight: 600 }
+h1 { margin: 0 auto 6px; font-size: clamp(44px,7vw,74px); line-height: 1.04; font-weight: 500; letter-spacing: -.035em }
+p { margin: .4em auto; text-wrap: balance }
+.intro { font-size: clamp(1.02rem,2.5vw,1.26rem); max-width: 44ch }
+#loading { margin: 32px auto }
+button, summary { color: inherit; cursor: pointer; font: inherit; min-height: 44px; touch-action: manipulation }
+button { background: none; font-weight: 500; border: none; padding: 9px 18px; border-radius: 2em; line-height: 1.15 }
+button:hover, summary:hover, #new { text-decoration: underline; text-underline-offset: .25em }
+button.action, button[aria-pressed=true] { color: var(--field); background: var(--specimen) }
+button:disabled { opacity: .65; cursor: default }
+:focus-visible { outline: 2px solid currentColor; outline-offset: 5px }
+button.action:focus-visible, button[aria-pressed=true]:focus-visible { outline-color: var(--specimen) }
+.dishes { display: flex; justify-content: center; gap: clamp(15px,7vw,88px); margin: 22px auto 0 }
+figure { width: min(43%, max(300px,43vh),420px); margin: 0; min-width: 0 }
+.lens { display: block; padding: 0; width: 100%; border-radius: 50%; cursor: zoom-in }
+button.lens[aria-pressed=true] { cursor: zoom-out; background: transparent }
+.lens:focus-visible, button.lens[aria-pressed=true]:focus-visible { outline: 2px solid var(--specimen) }
+canvas { display: block; width: 100%; height: auto; aspect-ratio: 1; border-radius: 50% }
+figcaption { max-width: 92%; margin: 12px auto 0; gap: 4px; line-height: 1.25 }
+strong { font-weight: 600; font-variant-numeric: tabular-nums }
+#result { margin: 12px auto; font-weight: 500; min-height: 1.35em; font-size: 1.14rem }
+#controls { width: min(100%,795px); margin: 12px auto 24px }
+.rail { gap: 16px; justify-content: center }
+#run { min-width: 92px }
+#end { padding-inline: 8px }
+#time { flex: 1; height: 40px; min-width: 40px; accent-color: var(--specimen); cursor: pointer; margin: 0 }
+#clock { font-variant-numeric: tabular-nums; min-width: 88px }
+.choices { flex-wrap: wrap; gap: 6px; justify-content: center; margin: 15px auto 8px }
+.choices span { margin-right: 20px; font-weight: 600 }
+.aside, details, footer { font-size: 1rem }
+.aside { margin-top: 14px }
+details { max-width: 60ch; margin: 0 auto }
+summary { width: fit-content; margin: 0 auto; padding-block: 10px }
+details p { text-align: left; text-wrap: pretty; margin-bottom: .75em }
+footer { margin-top: 12px; flex-wrap: wrap; justify-content: center; gap: 18px }
+footer details { margin: 0; min-width: 0 }
+footer details[open] { width: 100% }
+pre { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; text-align: left }
+.visually-hidden { position: absolute; height: 1px; width: 1px; overflow: hidden; clip-path: inset(50%) }
+@media (max-height: 790px) and (min-width: 720px) {
+  main { padding: 8px 0 }
+  h1 { font-size: 46px; margin-top: -14px }
+  figure { width: min(41%, max(210px,38vh)) }
+  .dishes { margin-top: 14px }
+  .intro { max-width: 64ch; font-size: 1.05rem }
+  .choices { margin-top: 6px }
+}
+@media (max-width: 660px) {
+  main { padding: 10px 0 16px }
+  header { margin-bottom: 14px }
+  .title { font-size: 18px }
+  .title svg { width: 38px }
+  .intro { max-width: 33ch }
+  .dishes { gap: 10px; margin-top: 25px }
+  figure { width: calc(50% - 5px) }
+  figcaption { flex-direction: column; font-size: 16px; max-width: 100% }
+  #result { font-size: 1.03rem; margin: 16px auto }
+  .rail { flex-wrap: wrap; gap: 8px; font-size: 16px }
+  #time { flex-basis: 95%; order: -1; margin: 0 8px }
+  #clock { min-width: 68px }
+  #run { min-width: 76px; padding: 9px 12px }
+  .choices { margin-top: 22px }
+  .choices span { flex-basis: 100%; margin: 0 0 4px }
+  .choices button { padding: 9px 12px; font-size: 16px }
+  #new { font-size: 16px; padding: 7px }
+  .aside { max-width: 35ch }
+}
