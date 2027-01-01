@@ -3,7 +3,7 @@
 // and effects.js, plus square portrait capture for the lineage tree.
 // Safe to change: field upload cadence or portrait size. Edit shaders in game/shaders/.
 
-import { hexToRgb } from "./palette.js";
+import { hexToRgb } from "./colors.js";
 import { BodyGeometryBuilder, FLOATS_PER_CAPSULE } from "./body-geometry.js";
 import { WaterEffects } from "./effects.js";
 import { createInstancedVao, createProgram } from "./shaders/gl-helpers.js";
@@ -141,7 +141,8 @@ export class WorldRenderer {
     if (!light || !nutrient || !waste) return;
 
     const w = light.width, h = light.height, len = w * h;
-    if (!this.fieldBytes || this.fieldW !== w || this.fieldH !== h) {
+    const resized = !this.fieldBytes || this.fieldW !== w || this.fieldH !== h;
+    if (resized) {
       this.fieldW = w;
       this.fieldH = h;
       this.fieldBytes = new Uint8Array(len * 4);
@@ -158,6 +159,10 @@ export class WorldRenderer {
 
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.fieldTex);
+    if (!resized) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, out);
+      return;
+    }
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, out);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -188,7 +193,8 @@ export class WorldRenderer {
     const reducedMotion = Boolean(state.reducedMotion);
 
     this.fieldTick++;
-    if (!this.fieldBytes || this.fieldTick % 4 === 0) {
+    // A paused view can jump to another moment and then stop drawing.
+    if (state.refreshFields || !this.fieldBytes || this.fieldTick % 4 === 0) {
       this._uploadFields(world);
     }
 

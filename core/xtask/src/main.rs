@@ -1,3 +1,5 @@
+mod skies;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,6 +14,7 @@ fn main() -> ExitCode {
 
     let res = match cmd {
         "wasm" => build_wasm(),
+        "skies" => build_wasm().and_then(|()| skies::build(&repo_root()?)),
         "build" => build_all(&args[1..]),
         "-h" | "--help" | "help" => {
             print_usage();
@@ -31,6 +34,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     println!("Usage:");
+    println!("  cargo xtask skies             Build the standalone Two skies game in dist/");
     println!("  cargo xtask wasm              Build core/vita to genome/engine/vita.wasm");
     println!(
         "  cargo xtask build [args...]   Build vita.wasm, then build evolutio with embedded assets"
