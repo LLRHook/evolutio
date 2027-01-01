@@ -200,8 +200,9 @@ fn store_skips_damaged_middle_line_keeps_later_lives_and_files_before_current() 
 
     // B8: Files-first, current-last — if materialization fails (e.g. symlink in genome/), current MUST NOT move!
     #[cfg(unix)]
+    let mut reopened = reopened;
+    #[cfg(unix)]
     {
-        let mut reopened = reopened;
         let symlink_dest = tmp.path().join("outside");
         fs::write(&symlink_dest, b"x").unwrap();
         let target_in_genome = reopened.genome_dir().join("game/main.js");
