@@ -24,7 +24,6 @@ pub struct Fields {
     pub flow_y: Vec<f32>,
     /// Accumulated photosynthetic area per cell for self-shading.
     pub shade: Vec<f32>,
-    scratch: Vec<f32>,
 }
 
 impl Fields {
@@ -46,7 +45,6 @@ impl Fields {
             flow_x: vec![0.0; len],
             flow_y: vec![0.0; len],
             shade: vec![0.0; len],
-            scratch: vec![0.0; len],
         };
         f.recompute_light(laws);
         f
@@ -299,20 +297,8 @@ impl Fields {
             let nut_d = (laws.nutrient_diffusion * diff_scale).min(0.24);
             let wst_d = (laws.waste_diffusion * diff_scale).min(0.24);
 
-            diffuse_grid(
-                &mut self.nutrient,
-                &mut self.scratch,
-                self.width,
-                self.height,
-                nut_d,
-            );
-            diffuse_grid(
-                &mut self.waste,
-                &mut self.scratch,
-                self.width,
-                self.height,
-                wst_d,
-            );
+            diffuse_grid(&mut self.nutrient, self.width, nut_d);
+            diffuse_grid(&mut self.waste, self.width, wst_d);
 
             let w2n = (laws.waste_to_nutrient * diff_scale).min(0.5);
             let inflow = laws.nutrient_inflow * 2.0;
@@ -331,30 +317,82 @@ impl Fields {
     }
 }
 
-fn diffuse_grid(grid: &mut [f32], scratch: &mut [f32], w: usize, h: usize, rate: f32) {
-    if rate <= 0.0 || w < 3 || h < 3 {
+fn diffuse_grid(grid: &mut [f32], w: usize, rate: f32) {
+    if rate <= 0.0 {
         return;
     }
     let center = 1.0 - 4.0 * rate;
-    // Interior
-    for y in 0..h {
-        let ym = y.saturating_sub(1) * w;
-        let y0 = y * w;
-        let yp = (y + 1).min(h - 1) * w;
+    // Only the left and upper neighbours have already been overwritten.
+    // Keep their old values and repeat the edge cells at the dish walls.
+    let above = &mut [0.0; MAX_GRID][..w];
+    above.copy_from_slice(&grid[..w]);
+    let mut rows = grid.chunks_exact_mut(w).peekable();
+    while let Some(row) = rows.next() {
+        let below = rows.peek();
+        let mut left = row[0];
         for x in 0..w {
-            let xm = x.saturating_sub(1);
-            let xp = (x + 1).min(w - 1);
-            let c = grid[y0 + x];
-            let sum = grid[y0 + xm] + grid[y0 + xp] + grid[ym + x] + grid[yp + x];
-            scratch[y0 + x] = c * center + sum * rate;
+            let c = row[x];
+            let right = row.get(x + 1).copied().unwrap_or(c);
+            let down = below.map_or(c, |next| next[x]);
+            let sum = left + right + above[x] + down;
+            row[x] = c * center + sum * rate;
+            above[x] = c;
+            left = c;
         }
     }
-    grid.copy_from_slice(scratch);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::Rng;
+
+    #[test]
+    fn in_place_diffusion_matches_an_unchanged_source_grid_bit_for_bit() {
+        let mut rng = Rng::new(37);
+        for w in MIN_GRID..=MAX_GRID {
+            let h = MIN_GRID + rng.usize_below(MAX_GRID - MIN_GRID + 1);
+            let mut grid: Vec<_> = (0..w * h).map(|_| rng.range_f32(0.0, 8.0)).collect();
+            for rate in [0.0, 0.24, rng.range_f32(0.0, 0.24)] {
+                let old = grid.clone();
+                diffuse_grid(&mut grid, w, rate);
+                for y in 0..h {
+                    for x in 0..w {
+                        let i = y * w + x;
+                        let sum = old[y * w + x.saturating_sub(1)]
+                            + old[y * w + (x + 1).min(w - 1)]
+                            + old[y.saturating_sub(1) * w + x]
+                            + old[(y + 1).min(h - 1) * w + x];
+                        let expected = old[i] * (1.0 - 4.0 * rate) + sum * rate;
+                        assert_eq!(
+                            grid[i].to_bits(),
+                            expected.to_bits(),
+                            "{w}x{h} at ({x}, {y}), rate {rate}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resizing_the_dish_preserves_the_grid_across_restore() {
+        use crate::{World, decode_snapshot, encode_snapshot};
+
+        // A live resize changes the cell size, but keeps the original grid.
+        let mut world = World::new(17, Laws::default());
+        world.step(31);
+        world.patch_laws_json(r#"{"world_width":600,"world_height":500}"#);
+        world.feed(0.0, 0.0, 4.0);
+        world.stir(600.0, 500.0, 1.0, -2.0);
+        let mut restored = decode_snapshot(&encode_snapshot(&world), None).unwrap();
+        world.step(64);
+        for _ in 0..64 {
+            restored.step(1);
+        }
+        assert_eq!(world.state_hash(), restored.state_hash());
+        assert_eq!(encode_snapshot(&world), encode_snapshot(&restored));
+    }
 
     #[test]
     fn diffusion_conserves_mass_approximately() {
