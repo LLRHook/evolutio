@@ -8,7 +8,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { CdpClient, sleep, waitFor } from "./_harness.mjs";
+import { CdpClient, closeSuiteTab, sleep, waitFor } from "./_harness.mjs";
 
 const BIN = process.argv[2] ? path.resolve(process.argv[2]) : "";
 const EVIDENCE_DIR = process.argv[3] ? path.resolve(process.argv[3]) : "";
@@ -195,15 +195,8 @@ try {
     return cdp;
   }
 
-  async function closeTab(cdp) {
-    if (!cdp) return;
-    try {
-      cdp.close();
-    } catch {}
-    if (cdp.targetId) {
-      await fetch(`http://127.0.0.1:${cdpPort}/json/close/${cdp.targetId}`).catch(() => {});
-    }
-    await sleep(150);
+  function closeTab(cdp) {
+    return closeSuiteTab(cdp, cdpPort);
   }
 
   // Register scripted mind via Keeper API.
